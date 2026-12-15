@@ -54,18 +54,37 @@ const MAX_TEXTO_ATTACHMENTS: u64 = 16_000_000;
 const MAX_CLAVE_CACHE: usize = 500;
 const MAX_RESPUESTA_CACHE: usize = 5_000_000;
 const MAX_TEXTO_SEARCH_CACHE: u64 = 128_000_000;
+const MAX_OCID_FAVORITO: usize = 300;
+const MAX_TITULO_FAVORITO: usize = 500;
+const MAX_ENTIDAD_FAVORITA: usize = 300;
+const MAX_FECHA_FAVORITA: usize = 200;
+const MAX_TIPO_FAVORITO: usize = 200;
+const MAX_TEXTO_FAVORITES: u64 = 16_000_000;
 /// Tope de filas por tabla en la BD importada.
 const MAX_FILAS_TABLA: i64 = 100_000;
 /// Tope para leer el manifiesto en memoria (1 MB).
 const MAX_MANIFIESTO_BYTES: usize = 1_000_000;
-/// Tablas permitidas en la BD importada (las 6 de la app).
-const TABLAS_PERMITIDAS: [&str; 6] = [
+/// Tablas base presentes desde la v0.1.0 (siempre exigidas).
+const TABLAS_BASE: [&str; 6] = [
     "settings",
     "user_cpcs",
     "alerts",
     "pipeline_cards",
     "attachments",
     "search_cache",
+];
+/// Tablas permitidas en la BD importada: las 6 base + `favorites`.
+/// `favorites` es OPCIONAL al importar (un respaldo v0.1.0/v0.1.1 no la
+/// trae): si falta se compara solo la firma de las base; si está, su firma
+/// debe ser exacta a la canónica. `Store::open_en` la crea vacía al aplicar.
+const TABLAS_PERMITIDAS: [&str; 7] = [
+    "settings",
+    "user_cpcs",
+    "alerts",
+    "pipeline_cards",
+    "attachments",
+    "search_cache",
+    "favorites",
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -420,8 +439,8 @@ fn firma_tabla(conn: &rusqlite::Connection, tabla: &str) -> Result<String, Comma
     Ok(sig)
 }
 
-/// Firmas canónicas de las 6 tablas: ESQUEMA aplicado sobre una BD en
-/// memoria con el mismo SQLite bundled (SEC-3).
+/// Firmas canónicas de las tablas permitidas: ESQUEMA aplicado sobre una
+/// BD en memoria con el mismo SQLite bundled (SEC-3).
 fn firmas_canonicas() -> Result<Vec<(String, String)>, CommandError> {
     let conn = rusqlite::Connection::open_in_memory().map_err(|_| invalido())?;
     conn.execute_batch(ESQUEMA).map_err(|_| invalido())?;
@@ -482,9 +501,10 @@ fn validar_bd_staged(ruta_db: &Path, manifiesto: &Manifest) -> Result<usize, Com
         }
     }
 
-    // Objetos del esquema: solo las 6 tablas (índices automáticos de
-    // UNIQUE y sqlite_sequence se toleran). Vistas/triggers/otras tablas
-    // o índices creados a mano → respaldo inválido.
+    // Objetos del esquema: solo las tablas permitidas (6 base + favorites,
+    // opcional; índices automáticos de UNIQUE y sqlite_sequence se
+    // toleran). Vistas/triggers/otras tablas o índices creados a mano →
+    // respaldo inválido.
     {
         let mut stmt = conn
             .prepare("SELECT type, name FROM sqlite_master")
@@ -517,8 +537,29 @@ fn validar_bd_staged(ruta_db: &Path, manifiesto: &Manifest) -> Result<usize, Com
         }
     }
 
+    // ¿Está la tabla opcional `favorites`? (respaldo pre-favoritos: no).
+    let hay_favorites: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'favorites'",
+            [],
+            |f| {
+                let _uno: i64 = f.get(0)?;
+                Ok(())
+            },
+        )
+        .map(|()| true)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(false),
+            otro => Err(otro),
+        })
+        .map_err(|_| invalido())?;
+
     // Conteos por tabla (nombres constantes, sin interpolación de entrada).
-    for tabla in TABLAS_PERMITIDAS {
+    let mut tablas_presentes: Vec<&str> = TABLAS_BASE.to_vec();
+    if hay_favorites {
+        tablas_presentes.push("favorites");
+    }
+    for tabla in &tablas_presentes {
         let conteo: i64 = conn
             .query_row(&format!("SELECT COUNT(*) FROM {tabla}"), [], |f| f.get(0))
             .map_err(|_| invalido())?;
@@ -530,12 +571,18 @@ fn validar_bd_staged(ruta_db: &Path, manifiesto: &Manifest) -> Result<usize, Com
     // SEC-3: la firma del esquema debe ser EXACTA a la canónica (ESQUEMA
     // aplicado sobre una BD en memoria): columnas (orden incluido), tipos
     // normalizados, NOT NULL, defaults, PKs, ocultas e índices por tabla.
+    // `favorites` es opcional: sin ella se comparan solo las 6 base; con
+    // ella, las 7 firmas deben coincidir exactas.
     {
         let mut staged: Vec<(String, String)> = Vec::new();
-        for tabla in TABLAS_PERMITIDAS {
+        for tabla in &tablas_presentes {
             staged.push((tabla.to_string(), firma_tabla(&conn, tabla)?));
         }
-        if staged != firmas_canonicas()? {
+        let canonicas: Vec<(String, String)> = firmas_canonicas()?
+            .into_iter()
+            .filter(|(nombre, _)| tablas_presentes.contains(&nombre.as_str()))
+            .collect();
+        if staged != canonicas {
             return Err(invalido());
         }
     }
@@ -707,6 +754,59 @@ fn validar_bd_staged(ruta_db: &Path, manifiesto: &Manifest) -> Result<usize, Com
             sumar_presupuesto(&mut presupuesto, clave.len(), MAX_TEXTO_SEARCH_CACHE)?;
             sumar_presupuesto(&mut presupuesto, respuesta.len(), MAX_TEXTO_SEARCH_CACHE)?;
             sumar_presupuesto(&mut presupuesto, guardada_en.len(), MAX_TEXTO_SEARCH_CACHE)?;
+        }
+    }
+    // Favoritos (solo si la tabla está): materialización tipada con topes.
+    // Los opcionales pueden ser NULL; monto, si viene, finito y >= 0.
+    if hay_favorites {
+        let mut stmt = conn
+            .prepare(
+                "SELECT ocid, titulo, entidad, monto_usd, fecha, tipo_proceso, creado_en FROM favorites",
+            )
+            .map_err(|_| invalido())?;
+        let mut filas = stmt.query([]).map_err(|_| invalido())?;
+        let mut presupuesto: u64 = 0;
+        while let Some(fila) = filas.next().map_err(|_| invalido())? {
+            let ocid: String = fila.get(0).map_err(|_| invalido())?;
+            let titulo: Option<String> = fila.get(1).map_err(|_| invalido())?;
+            let entidad: Option<String> = fila.get(2).map_err(|_| invalido())?;
+            let monto: Option<f64> = fila.get(3).map_err(|_| invalido())?;
+            let fecha: Option<String> = fila.get(4).map_err(|_| invalido())?;
+            let tipo: Option<String> = fila.get(5).map_err(|_| invalido())?;
+            let creado_en: String = fila.get(6).map_err(|_| invalido())?;
+            exigir_largo(&ocid, MAX_OCID_FAVORITO)?;
+            if let Some(t) = &titulo {
+                exigir_largo(t, MAX_TITULO_FAVORITO)?;
+            }
+            if let Some(e) = &entidad {
+                exigir_largo(e, MAX_ENTIDAD_FAVORITA)?;
+            }
+            if let Some(m) = monto {
+                if !m.is_finite() || m < 0.0 {
+                    return Err(invalido());
+                }
+            }
+            if let Some(f) = &fecha {
+                exigir_largo(f, MAX_FECHA_FAVORITA)?;
+            }
+            if let Some(t) = &tipo {
+                exigir_largo(t, MAX_TIPO_FAVORITO)?;
+            }
+            exigir_rfc3339(&creado_en)?;
+            sumar_presupuesto(&mut presupuesto, ocid.len(), MAX_TEXTO_FAVORITES)?;
+            if let Some(t) = &titulo {
+                sumar_presupuesto(&mut presupuesto, t.len(), MAX_TEXTO_FAVORITES)?;
+            }
+            if let Some(e) = &entidad {
+                sumar_presupuesto(&mut presupuesto, e.len(), MAX_TEXTO_FAVORITES)?;
+            }
+            if let Some(f) = &fecha {
+                sumar_presupuesto(&mut presupuesto, f.len(), MAX_TEXTO_FAVORITES)?;
+            }
+            if let Some(t) = &tipo {
+                sumar_presupuesto(&mut presupuesto, t.len(), MAX_TEXTO_FAVORITES)?;
+            }
+            sumar_presupuesto(&mut presupuesto, creado_en.len(), MAX_TEXTO_FAVORITES)?;
         }
     }
     let rutas_manifiesto: HashSet<&str> = manifiesto
@@ -2128,6 +2228,70 @@ mod tests {
             .unwrap();
         }
         let (err, destino) = importar_solo_bd(&dir, "esquema.zip", &ruta_db);
+        assert_eq!(err.codigo, "INVALID_BACKUP");
+        assert!(!destino.join("pending-import.json").exists());
+    }
+
+    /// BD estilo v0.1.0/v0.1.1: solo las 6 tablas originales (se crea vía
+    /// Store y se tumba `favorites` por una conexión lateral).
+    fn bd_sin_favorites(dir: &tempfile::TempDir, nombre: &str) -> PathBuf {
+        let ruta_db = dir.path().join(nombre);
+        {
+            let store = Store::open_en(&ruta_db).unwrap();
+            store
+                .create_card(
+                    "OCID-VIEJA",
+                    "Tarjeta de respaldo viejo",
+                    None,
+                    "interesado",
+                    "",
+                    "",
+                )
+                .unwrap();
+        }
+        let conn = rusqlite::Connection::open(&ruta_db).unwrap();
+        conn.execute_batch("DROP TABLE favorites;").unwrap();
+        drop(conn);
+        ruta_db
+    }
+
+    #[test]
+    fn import_acepta_bd_vieja_sin_favorites() {
+        // Compat: un respaldo de versión anterior (sin `favorites`) importa
+        // OK; al aplicar, open_en crea la tabla vacía.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta_db = bd_sin_favorites(&dir, "vieja.sqlite3");
+        let zip_path = zip_con_bd(&dir, "vieja.zip", &ruta_db, Vec::new(), &[]);
+        let destino = dir.path().join("destino-vieja");
+        fs::create_dir_all(&destino).unwrap();
+
+        let outcome = validar_e_instalar_staging(&zip_path, &destino).unwrap();
+        assert_eq!(outcome.tarjetas, 1);
+        assert!(destino.join("pending-import.json").is_file());
+
+        assert_eq!(aplicar_pendiente(&destino), ApplyResult::Aplicado);
+        let viva = Store::open_en(&destino.join(DB_NOMBRE)).unwrap();
+        assert_eq!(viva.list_cards().unwrap().len(), 1);
+        assert!(viva.list_favorites().unwrap().is_empty());
+    }
+
+    #[test]
+    fn import_rechaza_favorites_esquema_distinto() {
+        // `favorites` presente pero con esquema ajeno → firma no canónica.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta_db = dir.path().join("fav-mala.sqlite3");
+        {
+            let store = Store::open_en(&ruta_db).unwrap();
+            store
+                .create_card("OCID-FAVMALA", "Tarjeta", None, "interesado", "", "")
+                .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&ruta_db).unwrap();
+            conn.execute_batch("DROP TABLE favorites; CREATE TABLE favorites(x TEXT);")
+                .unwrap();
+        }
+        let (err, destino) = importar_solo_bd(&dir, "fav-mala.zip", &ruta_db);
         assert_eq!(err.codigo, "INVALID_BACKUP");
         assert!(!destino.join("pending-import.json").exists());
     }

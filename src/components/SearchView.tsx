@@ -61,7 +61,7 @@ export function SearchView() {
       params = paramsExplicitos;
     } else {
       const construidos = construirParams(
-        { ano, texto, entidad, proveedor, tipo: tipoFiltro },
+        { ano, texto, entidad, proveedor, tipo: tipoFiltro, metodo: "" },
         paginaDestino,
       );
       if (construidos === null) {

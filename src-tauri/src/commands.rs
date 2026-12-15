@@ -26,7 +26,7 @@ use crate::alerts::{
     ConfigRevision, OutcomeRevision, SETTING_INTERVALO, SETTING_MAX_PAGINAS, SETTING_ULTIMA,
 };
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
-use crate::store::{Alert, Attachment, PipelineCard, Store, StoreError};
+use crate::store::{Alert, Attachment, Favorite, NuevoFavorite, PipelineCard, Store, StoreError};
 
 /// Nombre constante del archivo de BD local (nunca viene del frontend).
 const NOMBRE_BD: &str = "compraspublicasec.sqlite3";
@@ -726,6 +726,42 @@ pub fn move_card(
 #[tauri::command]
 pub fn list_cards(state: State<'_, AppState>) -> Result<Vec<PipelineCard>, CommandError> {
     con_store(&state, |s| s.list_cards())
+}
+
+// ---------------------------------------------------------------------------
+// Favoritos locales (vista Ínfimas; sin cuenta ni red)
+// ---------------------------------------------------------------------------
+
+/// Lista los favoritos guardados (más recientes primero, según el store).
+#[tauri::command]
+pub fn list_favorites(state: State<'_, AppState>) -> Result<Vec<Favorite>, CommandError> {
+    con_store(&state, |s| s.list_favorites())
+}
+
+/// Alterna un favorito por OCID: si ya estaba, lo quita (`Ok(false)`); si
+/// no, guarda el snapshot recibido (`Ok(true)`). El `creado_en` lo estampa
+/// el store; el monto se valida como el de las tarjetas.
+#[tauri::command]
+pub fn toggle_favorite(
+    state: State<'_, AppState>,
+    ocid: String,
+    titulo: Option<String>,
+    entidad: Option<String>,
+    monto_usd: Option<f64>,
+    fecha: Option<String>,
+    tipo_proceso: Option<String>,
+) -> Result<bool, CommandError> {
+    let monto = validar_monto(monto_usd)?;
+    con_store(&state, |s| {
+        s.toggle_favorite(&NuevoFavorite {
+            ocid,
+            titulo,
+            entidad,
+            monto_usd: monto,
+            fecha,
+            tipo_proceso,
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------

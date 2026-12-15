@@ -7,7 +7,7 @@
  * wire con Tauri, no estilo JS.
  */
 
-/** Parámetros de búsqueda `{ year, page?, search?, buyer?, supplier?, tipo? }`. */
+/** Parámetros de búsqueda `{ year, page?, search?, buyer?, supplier?, tipo?, metodo? }`. */
 export interface SearchParams {
   year: number;
   page?: number | null;
@@ -15,6 +15,8 @@ export interface SearchParams {
   buyer?: string | null;
   supplier?: string | null;
   tipo?: string | null;
+  /** Código OCP de método (`method`), p. ej. `"direct"` para ínfimas. */
+  metodo?: string | null;
 }
 
 /** Resumen de un proceso tal como lo devuelve la búsqueda SERCOP. */
@@ -28,12 +30,35 @@ export interface ProcesoResumen {
   monto_usd: number | null;
   fecha_fin: string | null;
   cpc_codes: string[];
+  /** Proveedor adjudicatario (`suppliers`), si la búsqueda lo trae. */
+  proveedor: string | null;
+  /** Fecha del proceso (`date`), si la búsqueda la trae. */
+  fecha: string | null;
+  /** Provincia (`region`), si la búsqueda la trae. */
+  provincia: string | null;
+  /** Cantón (`locality`), si la búsqueda la trae. */
+  canton: string | null;
 }
 
 /** Una página de resultados de búsqueda. */
 export interface ProcesoPagina {
   procesos: ProcesoResumen[];
   pagina: number;
+  /** Total oficial de resultados, si el payload lo trae. */
+  total: number | null;
+  /** Total oficial de páginas, si el payload lo trae. */
+  paginas: number | null;
+}
+
+/** Favorito local (snapshot) de la vista Ínfimas. */
+export interface Favorite {
+  ocid: string;
+  titulo: string | null;
+  entidad: string | null;
+  monto_usd: number | null;
+  fecha: string | null;
+  tipo_proceso: string | null;
+  creado_en: string;
 }
 
 /** Resultado de una búsqueda, con procedencia del dato. */

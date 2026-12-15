@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { CpcAlertsView } from "./components/CpcAlertsView";
+import { InfimasView } from "./components/InfimasView";
 import { PipelineView } from "./components/PipelineView";
 import { SearchView } from "./components/SearchView";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar, type Vista } from "./components/Sidebar";
 
 /**
- * Carcasa: sidebar fija + área principal. «Buscar», «Mis CPC y alertas»,
- * «Pipeline» y «Ajustes» son funcionales.
+ * Carcasa: sidebar fija + área principal. «Buscar», «Ínfimas», «Mis CPC y
+ * alertas», «Pipeline» y «Ajustes» son funcionales.
  */
 function App() {
   const [vista, setVista] = useState<Vista>("buscar");
@@ -18,6 +19,8 @@ function App() {
       <main className="flex min-w-0 flex-1 flex-col">
         {vista === "buscar" ? (
           <SearchView />
+        ) : vista === "infimas" ? (
+          <InfimasView />
         ) : vista === "alertas" ? (
           <CpcAlertsView />
         ) : vista === "pipeline" ? (

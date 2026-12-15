@@ -67,6 +67,8 @@ pub fn run() {
             commands::update_card,
             commands::move_card,
             commands::list_cards,
+            commands::list_favorites,
+            commands::toggle_favorite,
             commands::attach_file,
             commands::list_attachments,
             commands::open_attachment,

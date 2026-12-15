@@ -1,5 +1,5 @@
-/** Vistas disponibles en la carcasa de la app. Solo `buscar` es real en esta fase. */
-export type Vista = "buscar" | "alertas" | "pipeline" | "ajustes";
+/** Vistas disponibles en la carcasa de la app. */
+export type Vista = "buscar" | "infimas" | "alertas" | "pipeline" | "ajustes";
 
 interface SidebarProps {
   vista: Vista;
@@ -8,6 +8,7 @@ interface SidebarProps {
 
 const ITEMS: ReadonlyArray<{ id: Vista; label: string }> = [
   { id: "buscar", label: "Buscar" },
+  { id: "infimas", label: "Ínfimas" },
   { id: "alertas", label: "Mis CPC y alertas" },
   { id: "pipeline", label: "Pipeline" },
   { id: "ajustes", label: "Ajustes" },

@@ -31,11 +31,13 @@ import {
   getProcess,
   importBackup,
   listAttachments,
+  listFavorites,
   moveCard,
   notificarNovedades,
   openAttachment,
   reiniciarApp,
   searchProcesses,
+  toggleFavorite,
   seleccionarArchivoAdjunto,
   seleccionarArchivoRespaldo,
   seleccionarDestinoRespaldo,
@@ -325,6 +327,68 @@ describe("adjuntos (attach/list/open/delete)", () => {
 
     expect(mockInvoke).toHaveBeenCalledWith("delete_attachment", {
       attachmentId: 9,
+    });
+  });
+});
+
+describe("favoritos (list/toggle)", () => {
+  it("listFavorites llama a list_favorites sin argumentos", async () => {
+    const favs = [
+      {
+        ocid: "ocid-1",
+        titulo: "T",
+        entidad: "E",
+        monto_usd: 10,
+        fecha: "2026-02-04T00:00:00-05:00",
+        tipo_proceso: "Contratacion directa",
+        creado_en: "2026-12-15T00:00:00Z",
+      },
+    ];
+    mockInvoke.mockResolvedValue(favs);
+
+    const result = await listFavorites();
+
+    expect(result).toEqual(favs);
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(mockInvoke).toHaveBeenCalledWith("list_favorites");
+  });
+
+  it("toggleFavorite envía el snapshot completo con conversión camelCase", async () => {
+    mockInvoke.mockResolvedValue(true);
+
+    const result = await toggleFavorite({
+      ocid: "ocid-1",
+      titulo: "Orden de compra",
+      entidad: "MINISTERIO X",
+      montoUsd: 103723.2,
+      fecha: "2026-02-04T00:00:00-05:00",
+      tipoProceso: "Catálogo electrónico - Compra directa",
+    });
+
+    expect(result).toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith("toggle_favorite", {
+      ocid: "ocid-1",
+      titulo: "Orden de compra",
+      entidad: "MINISTERIO X",
+      montoUsd: 103723.2,
+      fecha: "2026-02-04T00:00:00-05:00",
+      tipoProceso: "Catálogo electrónico - Compra directa",
+    });
+  });
+
+  it("toggleFavorite mínimo: lo omitido va como null explícito", async () => {
+    mockInvoke.mockResolvedValue(false);
+
+    const result = await toggleFavorite({ ocid: "ocid-2" });
+
+    expect(result).toBe(false);
+    expect(mockInvoke).toHaveBeenCalledWith("toggle_favorite", {
+      ocid: "ocid-2",
+      titulo: null,
+      entidad: null,
+      montoUsd: null,
+      fecha: null,
+      tipoProceso: null,
     });
   });
 });

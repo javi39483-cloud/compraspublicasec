@@ -15,9 +15,10 @@
 //!   monto desde `amount` (con respaldo en `budget`), aceptando número JSON
 //!   o string numérico. La búsqueda NO trae estado, fecha de fin ni CPC:
 //!   `estado`/`fecha_fin` quedan en `None` y `cpc_codes` vacío (el parser
-//!   tolera esas claves si algún día aparecen). El payload sí trae `total`
-//!   y `pages`, pero el tipo Fase 1 `ProcesoPagina` expone solo `procesos`
-//!   y `pagina` (decisión de alcance; se puede ampliar después).
+//!   tolera esas claves si algún día aparecen). El payload trae `total`
+//!   y `pages`, expuestos en `ProcesoPagina.total/paginas` cuando vienen.
+//!   Los ítems además traen `suppliers`/`date`/`region`/`locality`,
+//!   expuestos como `proveedor`/`fecha`/`provincia`/`canton`.
 //! - `GET /record`: claves de nivel superior `uri`, `license`, `version`,
 //!   `releases`, `publisher`, `publishedDate` (la fixture reducida omite
 //!   `extensions` y `publicationPolicy`). No hay `compiledRelease`: el
@@ -74,6 +75,8 @@ pub struct SearchParams {
     pub supplier: Option<String>,
     #[serde(default)]
     pub tipo: Option<String>,
+    #[serde(default)]
+    pub metodo: Option<String>,
 }
 
 /// Resumen de un proceso tal como lo devuelve la búsqueda.
@@ -90,6 +93,14 @@ pub struct ProcesoResumen {
     pub monto_usd: Option<f64>,
     pub fecha_fin: Option<String>,
     pub cpc_codes: Vec<String>,
+    /// Proveedor adjudicatario (`suppliers`), si la búsqueda lo trae.
+    pub proveedor: Option<String>,
+    /// Fecha del proceso (`date`, ISO), si la búsqueda la trae.
+    pub fecha: Option<String>,
+    /// Provincia (`region`), si la búsqueda la trae.
+    pub provincia: Option<String>,
+    /// Cantón (`locality`), si la búsqueda la trae.
+    pub canton: Option<String>,
 }
 
 impl ProcesoResumen {
@@ -145,13 +156,14 @@ pub struct DocumentoProceso {
 }
 
 /// Una página de resultados de búsqueda.
-///
-/// El payload real trae `total` y `pages`, pero el tipo Fase 1 expone solo
-/// esta página de procesos y su número (ver nota de módulo).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProcesoPagina {
     pub procesos: Vec<ProcesoResumen>,
     pub pagina: u32,
+    /// Total oficial de resultados (`total` del payload), si viene.
+    pub total: Option<u64>,
+    /// Total oficial de páginas (`pages` del payload), si viene.
+    pub paginas: Option<u32>,
 }
 
 /// Resultado de una búsqueda, con procedencia del dato.
@@ -262,13 +274,14 @@ pub(crate) fn clave_busqueda(p: &SearchParams) -> String {
         format!("{}:{}", valor.len(), valor)
     }
     format!(
-        "search:{}:{}:{}:{}:{}:{}",
+        "search:{}:{}:{}:{}:{}:{}:{}",
         p.year,
         p.page.unwrap_or(1),
         segmento(&texto_o_vacio(&p.search)),
         segmento(&texto_o_vacio(&p.buyer)),
         segmento(&texto_o_vacio(&p.supplier)),
         segmento(&texto_o_vacio(&p.tipo)),
+        segmento(&texto_o_vacio(&p.metodo)),
     )
 }
 
@@ -426,6 +439,7 @@ impl SercopClient {
             ("buyer", &p.buyer),
             ("supplier", &p.supplier),
             ("type", &p.tipo),
+            ("method", &p.metodo),
         ] {
             if let Some(v) = valor {
                 let v = v.trim();
@@ -708,6 +722,10 @@ fn resumen_desde(item: &Value) -> Option<ProcesoResumen> {
             .or_else(|| texto(item.get("endDate")))
             .or_else(|| texto_en(item, &["tenderPeriod", "endDate"])),
         cpc_codes,
+        proveedor: texto_recortado(item.get("suppliers")),
+        fecha: texto_recortado(item.get("date")),
+        provincia: texto_recortado(item.get("region")),
+        canton: texto_recortado(item.get("locality")),
     })
 }
 
@@ -733,9 +751,16 @@ fn parsear_pagina(cuerpo: &str, pagina_fallback: u32) -> Result<ProcesoPagina, E
         .and_then(|v| v.as_u64())
         .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(pagina_fallback);
+    let total = raiz.get("total").and_then(|v| v.as_u64());
+    let paginas = raiz
+        .get("pages")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok());
     Ok(ProcesoPagina {
         procesos: items.iter().filter_map(resumen_desde).collect(),
         pagina,
+        total,
+        paginas,
     })
 }
 
@@ -988,6 +1013,7 @@ mod tests {
             buyer: None,
             supplier: None,
             tipo: None,
+            metodo: None,
         }
     }
 
@@ -1041,9 +1067,13 @@ mod tests {
             buyer: None,
             supplier: Some("   ".to_string()),
             tipo: None,
+            metodo: None,
         };
-        assert_eq!(clave_busqueda(&p), "search:2026:1:9:sunitinib:0::0::0:");
-        assert_eq!(clave_busqueda(&params_base()), "search:2026:1:0::0::0::0:");
+        assert_eq!(clave_busqueda(&p), "search:2026:1:9:sunitinib:0::0::0::0:");
+        assert_eq!(
+            clave_busqueda(&params_base()),
+            "search:2026:1:0::0::0::0::0:"
+        );
         assert_eq!(clave_record(OCID), format!("record:{OCID}"));
     }
 
@@ -1156,6 +1186,22 @@ mod tests {
         assert_eq!(p.fecha_fin, None);
         assert_eq!(p.monto_usd, Some(103723.2));
         assert!(p.cpc_codes.is_empty());
+        // Campos de ítem de la captura real (suppliers/date/region/locality).
+        assert!(
+            p.proveedor.as_deref().unwrap_or("").contains("PFIZER"),
+            "proveedor: {:?}",
+            p.proveedor
+        );
+        assert!(
+            p.fecha.as_deref().unwrap_or("").starts_with("2026-02-04"),
+            "fecha: {:?}",
+            p.fecha
+        );
+        assert_eq!(p.provincia.as_deref(), Some("PICHINCHA"));
+        assert_eq!(p.canton.as_deref(), Some("QUITO"));
+        // Totales oficiales del payload (total/pages).
+        assert_eq!(out.pagina.total, Some(138210));
+        assert_eq!(out.pagina.paginas, Some(13821));
 
         let cpc = p.a_proceso_cpc();
         assert_eq!(cpc.ocid, OCID);
@@ -1171,6 +1217,10 @@ mod tests {
             monto_usd: None,
             fecha_fin: None,
             cpc_codes: vec![],
+            proveedor: None,
+            fecha: None,
+            provincia: None,
+            canton: None,
         };
         let cpc2 = sin_metodo.a_proceso_cpc();
         assert_eq!(cpc2.metodo, "");
@@ -1201,6 +1251,34 @@ mod tests {
         );
         let mut p = params_base();
         p.tipo = Some("Subasta Inversa Electrónica".to_string());
+        let out = cliente.search(&p).await.unwrap();
+        assert_eq!(out.pagina.procesos.len(), 2);
+        assert_eq!(hits(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn search_con_metodo_envia_param_method() {
+        let server = MockServer::start().await;
+        // Solo casa si llega ?method=direct exacto (segmento ínfimas).
+        Mock::given(method("GET"))
+            .and(path("/search_ocds"))
+            .and(query_param("method", "direct"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(SEARCH_FIXTURE.to_string(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, cache) = tienda_temp();
+        let cliente = cliente(
+            &server,
+            cache,
+            Duration::from_secs(300),
+            delays_cortos(),
+            MAX_BYTES_PROD,
+        );
+        let mut p = params_base();
+        p.metodo = Some(" direct ".to_string());
         let out = cliente.search(&p).await.unwrap();
         assert_eq!(out.pagina.procesos.len(), 2);
         assert_eq!(hits(&server).await, 1);
@@ -1598,6 +1676,7 @@ mod tests {
             buyer: None,
             supplier: None,
             tipo: None,
+            metodo: None,
         };
 
         let err = cliente.search(&p).await.unwrap_err();

@@ -96,7 +96,8 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
     try {
       await createCard({
         ocid: detalle.ocid,
-        titulo: detalle.titulo ?? proceso.titulo ?? detalle.ocid,
+        titulo:
+          detalle.titulo ?? proceso.titulo ?? codigoProcesoVisible(detalle.ocid),
         montoUsd: detalle.monto_usd ?? proceso.monto_usd,
         columna: "interesado",
         notas: "",

@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS pipeline_cards(id INTEGER PRIMARY KEY, ocid TEXT NOT 
 CREATE TABLE IF NOT EXISTS attachments(id INTEGER PRIMARY KEY, card_id INTEGER NOT NULL REFERENCES pipeline_cards(id),
        nombre_local TEXT NOT NULL, ruta_relativa TEXT NOT NULL, tamano INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS search_cache(clave TEXT PRIMARY KEY, respuesta_json TEXT NOT NULL, guardada_en TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS favorites(ocid TEXT PRIMARY KEY, titulo TEXT, entidad TEXT, monto_usd REAL, fecha TEXT, tipo_proceso TEXT, creado_en TEXT NOT NULL);
 ";
 
 /// Error de la capa de persistencia.
@@ -83,6 +84,30 @@ pub struct Attachment {
 pub struct CacheEntry {
     pub respuesta_json: String,
     pub guardada_en: String,
+}
+
+/// Foto de un proceso marcado como favorito (snapshot al estrellar).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Favorite {
+    pub ocid: String,
+    pub titulo: Option<String>,
+    pub entidad: Option<String>,
+    pub monto_usd: Option<f64>,
+    pub fecha: Option<String>,
+    pub tipo_proceso: Option<String>,
+    pub creado_en: String,
+}
+
+/// Entrada para `toggle_favorite`: campos del favorito SIN `creado_en`
+/// (lo estampa el store al insertar).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NuevoFavorite {
+    pub ocid: String,
+    pub titulo: Option<String>,
+    pub entidad: Option<String>,
+    pub monto_usd: Option<f64>,
+    pub fecha: Option<String>,
+    pub tipo_proceso: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -424,6 +449,59 @@ impl Store {
             None => Ok(None),
         }
     }
+
+    // --- favoritos locales (infimas) ---
+    /// Favoritos guardados, más recientes primero (`creado_en DESC, ocid ASC`).
+    pub fn list_favorites(&self) -> Result<Vec<Favorite>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT ocid, titulo, entidad, monto_usd, fecha, tipo_proceso, creado_en FROM favorites ORDER BY creado_en DESC, ocid ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(Favorite {
+                ocid: row.get(0)?,
+                titulo: row.get(1)?,
+                entidad: row.get(2)?,
+                monto_usd: row.get(3)?,
+                fecha: row.get(4)?,
+                tipo_proceso: row.get(5)?,
+                creado_en: row.get(6)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Alterna un favorito: si el OCID ya existe se borra (`Ok(false)`);
+    /// si no, se inserta el snapshot con `creado_en = ahora()` (`Ok(true)`).
+    pub fn toggle_favorite(&self, fav: &NuevoFavorite) -> Result<bool, StoreError> {
+        let existe: bool = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT 1 FROM favorites WHERE ocid = ?1")?;
+            let mut rows = stmt.query(params![fav.ocid])?;
+            rows.next()?.is_some()
+        };
+        if existe {
+            self.conn
+                .execute("DELETE FROM favorites WHERE ocid = ?1", params![fav.ocid])?;
+            Ok(false)
+        } else {
+            self.conn.execute(
+                "INSERT INTO favorites(ocid, titulo, entidad, monto_usd, fecha, tipo_proceso, creado_en) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    fav.ocid,
+                    fav.titulo,
+                    fav.entidad,
+                    fav.monto_usd,
+                    fav.fecha,
+                    fav.tipo_proceso,
+                    ahora()
+                ],
+            )?;
+            Ok(true)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -648,5 +726,68 @@ mod tests {
             store.get_card(card_id).unwrap().unwrap().columna,
             "preparando"
         );
+    }
+
+    fn fav_fake(ocid: &str) -> NuevoFavorite {
+        NuevoFavorite {
+            ocid: ocid.to_string(),
+            titulo: Some("Titulo favorito".to_string()),
+            entidad: Some("ENTIDAD X".to_string()),
+            monto_usd: Some(123.5),
+            fecha: Some("2026-02-04T00:00:00-05:00".to_string()),
+            tipo_proceso: Some("Contratacion directa".to_string()),
+        }
+    }
+
+    #[test]
+    fn favorito_toggle_agrega_y_quita() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_en(&ruta_temp(&dir)).unwrap();
+        assert!(store.list_favorites().unwrap().is_empty());
+
+        // Add → true + list contiene el snapshot con creado_en estampado.
+        assert!(store.toggle_favorite(&fav_fake("OCID-FAV")).unwrap());
+        let lista = store.list_favorites().unwrap();
+        assert_eq!(lista.len(), 1);
+        assert_eq!(lista[0].ocid, "OCID-FAV");
+        assert_eq!(lista[0].titulo.as_deref(), Some("Titulo favorito"));
+        assert_eq!(lista[0].entidad.as_deref(), Some("ENTIDAD X"));
+        assert_eq!(lista[0].monto_usd, Some(123.5));
+        assert_eq!(lista[0].fecha.as_deref(), Some("2026-02-04T00:00:00-05:00"));
+        assert_eq!(
+            lista[0].tipo_proceso.as_deref(),
+            Some("Contratacion directa")
+        );
+        assert!(!lista[0].creado_en.is_empty());
+
+        // Toggle otra vez → false + lista vacía.
+        assert!(!store.toggle_favorite(&fav_fake("OCID-FAV")).unwrap());
+        assert!(store.list_favorites().unwrap().is_empty());
+    }
+
+    #[test]
+    fn favorito_listado_ordena_creado_en_desc_ocid_asc() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_en(&ruta_temp(&dir)).unwrap();
+        // Mismo creado_en probable (insert seguidos): empate → ocid ASC;
+        // si el reloj cruza un segundo, el más reciente va primero.
+        store.toggle_favorite(&fav_fake("ocid-b")).unwrap();
+        store.toggle_favorite(&fav_fake("ocid-a")).unwrap();
+        store.toggle_favorite(&fav_fake("ocid-c")).unwrap();
+        let lista = store.list_favorites().unwrap();
+        let ocids: Vec<&str> = lista.iter().map(|f| f.ocid.as_str()).collect();
+        // Orden válido: creado_en DESC y, a igual marca, ocid ASC.
+        for w in lista.windows(2) {
+            assert!(w[0].creado_en >= w[1].creado_en, "creado_en DESC");
+            if w[0].creado_en == w[1].creado_en {
+                assert!(w[0].ocid < w[1].ocid, "desempate ocid ASC");
+            }
+        }
+        assert_eq!(ocids.len(), 3);
+        // Sin empate de marca, el orden es estrictamente el inverso al de
+        // inserción (todos insertados en el mismo segundo ⇒ ocid ASC).
+        if lista[0].creado_en == lista[2].creado_en {
+            assert_eq!(ocids, vec!["ocid-a", "ocid-b", "ocid-c"]);
+        }
     }
 }

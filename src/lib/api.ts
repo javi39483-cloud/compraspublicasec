@@ -22,6 +22,7 @@ import type {
   CommandError,
   CpcSettings,
   ExportOutcome,
+  Favorite,
   ImportOutcome,
   InfoLocal,
   OutcomeRevision,
@@ -182,6 +183,38 @@ export function moveCard(id: number, columna: string): Promise<PipelineCard> {
 /** Lista las tarjetas del pipeline. Sin argumentos. */
 export function listCards(): Promise<PipelineCard[]> {
   return invoke<PipelineCard[]>("list_cards");
+}
+
+/** Entrada para alternar un favorito. `montoUsd`/`tipoProceso` (JS) → `monto_usd`/`tipo_proceso` (Rust). */
+export interface ToggleFavoriteInput {
+  ocid: string;
+  titulo?: string | null;
+  entidad?: string | null;
+  montoUsd?: number | null;
+  fecha?: string | null;
+  tipoProceso?: string | null;
+}
+
+/** Favoritos locales guardados (sin argumentos). */
+export function listFavorites(): Promise<Favorite[]> {
+  return invoke<Favorite[]>("list_favorites");
+}
+
+/**
+ * Alterna un favorito: lo guarda con el snapshot dado si no estaba
+ * (`true`) o lo quita si ya estaba (`false`). Las claves camelCase JS se
+ * mapean a snake_case Rust como en las tarjetas; lo omitido va `null`.
+ */
+export function toggleFavorite(input: ToggleFavoriteInput): Promise<boolean> {
+  const { ocid, titulo, entidad, montoUsd, fecha, tipoProceso } = input;
+  return invoke<boolean>("toggle_favorite", {
+    ocid,
+    titulo: titulo ?? null,
+    entidad: entidad ?? null,
+    montoUsd: montoUsd ?? null,
+    fecha: fecha ?? null,
+    tipoProceso: tipoProceso ?? null,
+  });
 }
 
 /**
