@@ -831,25 +831,45 @@ fn u64_en(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Resuelve el conteo de entradas DECLARADO en el EOCD, fiel a zip-rs
-/// 2.6.1 donde importa para el conteo (SEC-6, fail-closed):
-/// lee la cola (EOCD puede traer comentario de hasta 65535 + basura final
-/// tolerada) y escanea firmas EOCD hacia atrás; un candidato solo vale si
-/// su comentario cabe en la cola y su directorio central declarado
-/// (cd_offset+cd_size, con checked_add) termina a lo sumo donde empieza el
-/// EOCD — los EOCD falsos dentro de comentarios se descartan así. ZIP64 se
-/// dispara por CUALQUIER centinela (total 0xFFFF, cd_size u offset
-/// 0xFFFFFFFF) y se resuelve por seeks absolutos: locator de 20 bytes
-/// justo antes del EOCD → offset u64 del registro EOCD64 → registro de 56
-/// bytes cuyo `size_of_record` debe cerrar EXACTO en el locator; el total
-/// u64 está en offset+32. Si un candidato válido exige ZIP64 y este no
-/// resuelve, se devuelve `None` de inmediato (no se sigue escaneando: un
-/// conteo menor falso no debe ganar). `None` = irresoluble → el llamador
-/// RECHAZA sin parsear el ZIP.
+/// Resuelve el conteo de entradas que zip-rs 2.6.1 usaría para asignar el
+/// Vec del directorio central, espejando su selección de candidato
+/// (`spec.rs::find_central_directory` + `may_be_zip64`, `read.rs`
+/// `CentralDirectoryInfo`/`read_central_header`) (SEC-6, fail-closed):
+/// - Escaneo hacia atrás en la cola (comentario ≤65535; basura final
+///   tolerada como en zip-rs: el comentario solo debe TERMINAR dentro del
+///   archivo). Candidato sin caber → se sigue a los anteriores.
+/// - ZIP64 se dispara EXACTAMENTE como `may_be_zip64` (spec.rs:364-366):
+///   total16@+10==0xFFFF || cd_offset32@+16==0xFFFFFFFF. El centinela de
+///   cd_size@+12 NO dispara ZIP64 en zip-rs (SEC-6-R2). En esta rama jamás
+///   se descartan candidatos por cotas EOCD32 (SEC-6-R1-A) y se aplican
+///   TODAS las verificaciones de zip-rs (locator, offset declarado <
+///   locator, discos ≤1, registro por seek al offset declarado con
+///   sig/tamaño≥44/cierre exacto en el locator, versiones, discos
+///   consistentes, on_disk≤total, offset ≥ total*46+cd_offset64) — pero
+///   cualquier fallo devuelve `None` DE INMEDIATO (fail-closed: no se
+///   continúa a candidatos anteriores, un conteo menor falso no debe
+///   ganar). El conteo ZIP64 es `number_of_files` total64@+32, el que
+///   read.rs:511 usa para `Vec::with_capacity` (vía file_capacity); como
+///   on_disk≤total ya se exigió (read.rs:503), total == max(total,on_disk)
+///   en todo registro válido — sin max() adicional necesario.
+/// - Rama ZIP32: conteo `max(total16, on_disk16@+8)` (zip-rs aloca por
+///   on_this_disk@+8, read.rs:518; el max es guardián belt-and-braces,
+///   en single-disk legítimo ambos son iguales). 0 → Some(0) sin más
+///   chequeos (caso especial de zip-rs). Si no: cotas EOCD32
+///   (cd_offset+cd_size ≤ inicio del EOCD con checked_add; con cd_size
+///   centinela se omite el término de tamaño y solo se exige
+///   cd_offset < inicio, porque 0xFFFFFFFF desbordaría) y firma CDFH
+///   `PK\x01\x02` EXACTAMENTE en cd_offset — zip-rs busca la PRIMERA CDFH
+///   en [cd_offset, eocd); exigirla en cd_offset es más estricto (nuestro
+///   exportador nunca antepone basura) y cierra el falso-en-comentario de
+///   SEC-6-R1-B. Cualquier fallo aquí → se continúa con candidatos
+///   anteriores (como zip-rs).
+/// `None` = irresoluble → el llamador RECHAZA sin parsear el ZIP.
 fn contar_entradas_zip(r: &mut (impl Read + Seek), file_size: u64) -> Option<u64> {
     const EOCD: &[u8] = &[0x50, 0x4B, 0x05, 0x06];
     const LOCATOR: &[u8] = &[0x50, 0x4B, 0x06, 0x07];
     const REGISTRO64: &[u8] = &[0x50, 0x4B, 0x06, 0x06];
+    const CDFH: [u8; 4] = [0x50, 0x4B, 0x01, 0x02];
     if file_size < 22 {
         return None;
     }
@@ -866,44 +886,90 @@ fn contar_entradas_zip(r: &mut (impl Read + Seek), file_size: u64) -> Option<u64
             continue;
         }
         let abs_start = tail_start + p as u64;
+        let on_disk16 = u16_en(&cola, p + 8);
         let total16 = u16_en(&cola, p + 10);
         let cd_size = u32_en(&cola, p + 12);
         let cd_offset = u32_en(&cola, p + 16);
-        // Validez del candidato: el CD declarado debe caber antes del EOCD
-        // (con offset centinela no hay cota utilizable: se omite).
-        if cd_offset != 0xFFFF_FFFF && cd_size != 0xFFFF_FFFF {
-            match (cd_offset as u64).checked_add(cd_size as u64) {
+
+        // Rama ZIP64 (may_be_zip64 exacto de zip-rs): sin cotas EOCD32; si
+        // el locator/registro no resuelven con TODAS las verificaciones,
+        // fail-closed inmediato (None, sin seguir escaneando).
+        let es_zip64 = total16 == 0xFFFF || cd_offset == 0xFFFF_FFFF;
+        if es_zip64 {
+            if abs_start < 20 {
+                return None;
+            }
+            let locator_abs = abs_start - 20;
+            let mut locator = [0u8; 20];
+            leer_exact_en(r, locator_abs, &mut locator)?;
+            if locator[0..4] != *LOCATOR {
+                return None;
+            }
+            let locator_disk_cd = u32_en(&locator, 4);
+            let eocd64_offset = u64_en(&locator, 8);
+            let total_disks = u32_en(&locator, 16);
+            if eocd64_offset >= locator_abs || total_disks > 1 {
+                return None;
+            }
+            let mut registro = [0u8; 56];
+            leer_exact_en(r, eocd64_offset, &mut registro)?;
+            if registro[0..4] != *REGISTRO64 {
+                return None;
+            }
+            let record_size = u64_en(&registro, 4);
+            if record_size < 44 {
+                return None;
+            }
+            let cierre = eocd64_offset.checked_add(12)?.checked_add(record_size)?;
+            if cierre != locator_abs {
+                return None;
+            }
+            if u16_en(&registro, 14) > u16_en(&registro, 12) {
+                return None;
+            }
+            let disk_number = u32_en(&registro, 16);
+            let disk_with_cd = u32_en(&registro, 20);
+            if disk_number != disk_with_cd || locator_disk_cd != disk_with_cd {
+                return None;
+            }
+            let on_disk64 = u64_en(&registro, 24);
+            let total64 = u64_en(&registro, 32);
+            if on_disk64 > total64 {
+                return None;
+            }
+            let minimo = total64
+                .saturating_mul(46)
+                .saturating_add(u64_en(&registro, 48));
+            if eocd64_offset < minimo {
+                return None;
+            }
+            return Some(total64);
+        }
+
+        // Rama ZIP32: conteo guardián max(total, on_this_disk); zip-rs
+        // aloca por on_this_disk (read.rs:518).
+        let count_src = std::cmp::max(total16, on_disk16) as u64;
+        if count_src == 0 {
+            return Some(0);
+        }
+        let cd_off = cd_offset as u64;
+        if cd_off >= abs_start {
+            continue;
+        }
+        // Cotas: con cd_size centinela (no dispara ZIP64 en zip-rs) se
+        // omite el término de tamaño — cd_offset+0xFFFFFFFF desbordaría
+        // siempre — y manda la firma CDFH.
+        if cd_size != 0xFFFF_FFFF {
+            match cd_off.checked_add(cd_size as u64) {
                 Some(fin_cd) if fin_cd <= abs_start => {}
                 _ => continue,
             }
         }
-        let es_zip64 = total16 == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF;
-        if !es_zip64 {
-            return Some(total16 as u64);
+        let mut sig_cdfh = [0u8; 4];
+        if leer_exact_en(r, cd_off, &mut sig_cdfh).is_none() || sig_cdfh != CDFH {
+            continue;
         }
-        // ZIP64 por seek absoluto; cualquier inconsistencia → None ya.
-        if abs_start < 20 {
-            return None;
-        }
-        let locator_abs = abs_start - 20;
-        let mut locator = [0u8; 20];
-        leer_exact_en(r, locator_abs, &mut locator)?;
-        if locator[0..4] != *LOCATOR {
-            return None;
-        }
-        let eocd64_offset = u64_en(&locator, 8);
-        let mut registro = [0u8; 56];
-        leer_exact_en(r, eocd64_offset, &mut registro)?;
-        if registro[0..4] != *REGISTRO64 {
-            return None;
-        }
-        let cierre = eocd64_offset
-            .checked_add(12)?
-            .checked_add(u64_en(&registro, 4))?;
-        if cierre != locator_abs {
-            return None;
-        }
-        return Some(u64_en(&registro, 32));
+        return Some(count_src);
     }
     None
 }
@@ -1608,9 +1674,17 @@ mod tests {
     fn contar_entradas_zip_casos() {
         use std::io::Cursor;
 
-        fn eocd(total: u16, cd_size: u32, cd_offset: u32, comentario: &[u8]) -> Vec<u8> {
+        // EOCD con on_this_disk@+8 correcto (single-disk realista: == total).
+        fn eocd(
+            total: u16,
+            on_disk: u16,
+            cd_size: u32,
+            cd_offset: u32,
+            comentario: &[u8],
+        ) -> Vec<u8> {
             let mut v = vec![0u8; 22];
             v[0..4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+            v[8..10].copy_from_slice(&on_disk.to_le_bytes());
             v[10..12].copy_from_slice(&total.to_le_bytes());
             v[12..16].copy_from_slice(&cd_size.to_le_bytes());
             v[16..20].copy_from_slice(&cd_offset.to_le_bytes());
@@ -1621,6 +1695,7 @@ mod tests {
         fn locator(offset_registro: u64) -> Vec<u8> {
             let mut v = vec![0u8; 20];
             v[0..4].copy_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
+            // disk_with_central_directory@+4 = 0, number_of_disks@+16 = 0.
             v[8..16].copy_from_slice(&offset_registro.to_le_bytes());
             v
         }
@@ -1628,52 +1703,68 @@ mod tests {
             let mut v = vec![0u8; 56];
             v[0..4].copy_from_slice(&[0x50, 0x4B, 0x06, 0x06]);
             v[4..12].copy_from_slice(&size_of_record.to_le_bytes());
-            v[32..40].copy_from_slice(&total.to_le_bytes());
+            v[12..14].copy_from_slice(&45u16.to_le_bytes()); // version_made_by
+            v[14..16].copy_from_slice(&45u16.to_le_bytes()); // version_needed
+            // disk_number@+16 = 0, disk_with_cd@+20 = 0.
+            v[24..32].copy_from_slice(&total.to_le_bytes()); // on_this_disk
+            v[32..40].copy_from_slice(&total.to_le_bytes()); // total
+            // cd_size64@+40 = 0, cd_offset64@+48 = 0.
             v
         }
         fn contar(bytes: &[u8]) -> Option<u64> {
             let mut cursor = Cursor::new(bytes.to_vec());
             contar_entradas_zip(&mut cursor, bytes.len() as u64)
         }
-        // Archivo ZIP64 mínimo: CD dummy [0,10) + registro en 10 (56 bytes,
-        // size 44) + locator en 66 + EOCD en 86. Devuelve los bytes.
+        // Prefijo con firma CDFH en 0 (lo que la rama ZIP32 exige en cd_offset).
+        fn prefijo_cdfh(n: usize) -> Vec<u8> {
+            let mut v = vec![0u8; n];
+            v[0..4].copy_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+            v
+        }
+        // ZIP64 honesto: registro en total64*46 (mínimo que exigen las
+        // verificaciones: offset ≥ total*46 + cd_offset64=0), footprint 56
+        // (size 44), locator pegado, EOCD final dado.
         fn archivo_zip64(total64: u64, eocd_final: Vec<u8>, extra_final: &[u8]) -> Vec<u8> {
-            let mut v = vec![0xBBu8; 10];
+            let record_abs = (total64 * 46) as usize;
+            let mut v = vec![0u8; record_abs];
             v.extend_from_slice(&registro64(total64, 44));
-            v.extend_from_slice(&locator(10));
+            v.extend_from_slice(&locator(total64 * 46));
             v.extend_from_slice(&eocd_final);
             v.extend_from_slice(extra_final);
             v
         }
 
-        // (a) Normal: conteo chico con cotas de CD válidas.
-        let mut normal = vec![0xBBu8; 10];
-        normal.extend_from_slice(&eocd(5, 10, 0, &[]));
+        // (a) Normal: cotas válidas + CDFH en cd_offset.
+        let mut normal = prefijo_cdfh(10);
+        normal.extend_from_slice(&eocd(5, 5, 10, 0, &[]));
         assert_eq!(contar(&normal), Some(5));
         // (b) ZIP64 por total centinela → 20000.
-        let b = archivo_zip64(20_000, eocd(0xFFFF, 10, 0, &[]), &[]);
+        let b = archivo_zip64(20_000, eocd(0xFFFF, 0xFFFF, 0, 0, &[]), &[]);
         assert_eq!(contar(&b), Some(20_000));
-        // (c) Basura tras el comentario/EOCD final: zip-rs la tolera y el
-        // conteo (50000) debe resolverse igual (el precheck lo rechazará).
-        let c = archivo_zip64(50_000, eocd(0xFFFF, 10, 0, &[]), b"GARBAGE-TRAS-EOCD");
+        // (c) Basura tras el EOCD final: zip-rs la tolera; el conteo 50000
+        // debe resolverse igual (el precheck lo rechazará por >MAX).
+        let c = archivo_zip64(
+            50_000,
+            eocd(0xFFFF, 0xFFFF, 0, 0, &[]),
+            b"GARBAGE-TRAS-EOCD",
+        );
         assert_eq!(contar(&c), Some(50_000));
         // (d) Centinela en cd_offset con total u16 chico: manda el ZIP64.
-        let d = archivo_zip64(20_000, eocd(3, 10, 0xFFFF_FFFF, &[]), &[]);
+        let d = archivo_zip64(20_000, eocd(3, 3, 10, 0xFFFF_FFFF, &[]), &[]);
         assert_eq!(contar(&d), Some(20_000));
-        // (e) EOCD falso dentro del comentario del real: cotas imposibles →
-        // se salta y gana el real (5).
-        let falso = eocd(9999, 0xFFFF_FF00, 0xFFFF_FF00, &[]);
-        let mut con_falso = vec![0xBBu8; 10];
-        con_falso.extend_from_slice(&eocd(5, 10, 0, &falso));
+        // (e) EOCD falso en el comentario: cotas imposibles → se salta.
+        let falso = eocd(9999, 9999, 0xFFFF_FF00, 0xFFFF_FF00, &[]);
+        let mut con_falso = prefijo_cdfh(10);
+        con_falso.extend_from_slice(&eocd(5, 5, 10, 0, &falso));
         assert_eq!(contar(&con_falso), Some(5));
-        // (f) Registro EOCD64 FUERA de la ventana de cola: empieza en 100,
-        // su size_of_record abarca el padding hasta el locator en 70000;
-        // solo un seek absoluto lo encuentra.
-        let mut lejos = vec![0xBBu8; 100];
-        lejos.extend_from_slice(&registro64(20_000, 70_000 - 100 - 12));
-        lejos.resize(70_000, 0xCC);
-        lejos.extend_from_slice(&locator(100));
-        lejos.extend_from_slice(&eocd(0xFFFF, 100, 0, &[]));
+        // (f) Registro EOCD64 fuera de la cola: registro en 920_000
+        // (=20000*46), locator en 1_000_000 (size abarca el padding);
+        // la cola de 66_603B no contiene la firma del registro.
+        let mut lejos = vec![0u8; 920_000];
+        lejos.extend_from_slice(&registro64(20_000, 1_000_000 - 920_000 - 12));
+        lejos.resize(1_000_000, 0xCC);
+        lejos.extend_from_slice(&locator(920_000));
+        lejos.extend_from_slice(&eocd(0xFFFF, 0xFFFF, 0, 0, &[]));
         assert_eq!(contar(&lejos), Some(20_000));
         // (g) Sin EOCD / truncado / vacío → None (fail-closed aguas arriba).
         assert_eq!(contar(&[0xAAu8; 64]), None);
@@ -1681,6 +1772,49 @@ mod tests {
         let mut truncado = vec![0xBBu8; 10];
         truncado.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06, 1, 2, 3]);
         assert_eq!(contar(&truncado), None);
+
+        // R1-A: EOCD ZIP64 falso al final (cotas EOCD32 imposibles) con
+        // locator/registro consistentes (20000): la rama ZIP64 jamás salta
+        // por cotas → gana el falso, como en zip-rs (antes devolvía 5).
+        let mut r1a = prefijo_cdfh(10);
+        r1a.extend_from_slice(&eocd(5, 5, 10, 0, &[]));
+        r1a.resize(920_000, 0);
+        r1a.extend_from_slice(&registro64(20_000, 44));
+        r1a.extend_from_slice(&locator(920_000));
+        r1a.extend_from_slice(&eocd(0xFFFF, 0xFFFF, 0xFFFF_FF00, 0xFFFF_FF00, &[]));
+        assert_eq!(contar(&r1a), Some(20_000));
+
+        // R1-B: EOCD falso en el comentario del real (total 20000): cotas
+        // plausibles pero sin CDFH en su cd_offset (ceros) → se salta y
+        // gana el real con CDFH en 0 (antes devolvía el falso 5).
+        let falso_b = eocd(5, 5, 10, 50, &[]);
+        let mut r1b = prefijo_cdfh(100);
+        r1b.extend_from_slice(&eocd(20_000, 20_000, 100, 0, &falso_b));
+        assert_eq!(contar(&r1b), Some(20_000));
+
+        // R2(i): conteo ZIP32 desde on_this_disk@+8 (zip-rs aloca por ahí):
+        // total=5 pero on_disk=65535 → Some(65535) (max guardián).
+        let mut r2i = prefijo_cdfh(10);
+        r2i.extend_from_slice(&eocd(5, 65_535, 10, 0, &[]));
+        assert_eq!(contar(&r2i), Some(65_535));
+
+        // R2(ii): centinela SOLO en cd_size: zip-rs NO dispara ZIP64 →
+        // ignora el registro basura (999999) y cuenta por EOCD32 = 5.
+        let mut r2ii = prefijo_cdfh(10);
+        r2ii.extend_from_slice(&registro64(999_999, 44));
+        r2ii.extend_from_slice(&locator(10));
+        r2ii.extend_from_slice(&eocd(5, 5, 0xFFFF_FFFF, 0, &[]));
+        assert_eq!(contar(&r2ii), Some(5));
+
+        // ZIP64 inválido (record_offset < total*46): fail-closed None
+        // inmediato, aunque exista un EOCD real chico antes (sin continuar).
+        let mut malo = prefijo_cdfh(10);
+        malo.extend_from_slice(&eocd(5, 5, 10, 0, &[]));
+        malo.resize(100, 0);
+        malo.extend_from_slice(&registro64(20_000, 44));
+        malo.extend_from_slice(&locator(100));
+        malo.extend_from_slice(&eocd(0xFFFF, 0xFFFF, 0, 0, &[]));
+        assert_eq!(contar(&malo), None);
     }
 
     #[test]
