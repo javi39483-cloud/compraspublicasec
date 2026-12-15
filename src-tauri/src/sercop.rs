@@ -47,10 +47,10 @@ use serde_json::Value;
 use crate::store::{CacheEntry, Store, StoreError};
 
 /// Base oficial de datos abiertos del SERCOP (sin clave de API).
-pub const BASE_OFICIAL: &str = "https://datosabiertos.compraspublicas.gob.ec/PLATAFORMA/api";
+pub(crate) const BASE_OFICIAL: &str = "https://datosabiertos.compraspublicas.gob.ec/PLATAFORMA/api";
 
 /// Tamaño máximo de respuesta aceptado en producción (bytes).
-pub const MAX_BYTES_PROD: usize = 5_000_000;
+pub(crate) const MAX_BYTES_PROD: usize = 5_000_000;
 
 const TTL_PROD: Duration = Duration::from_secs(300);
 const TIMEOUT_HTTP: Duration = Duration::from_secs(30);
@@ -135,6 +135,22 @@ pub struct SearchOutcome {
     pub pagina: ProcesoPagina,
     pub desde_cache: bool,
     pub obsoleto: bool,
+    /// Marca RFC3339 de la entrada de caché cuando el dato viene de ella
+    /// (`desde_cache`); `None` si viene fresco de la red. Permite mostrar
+    /// «actualizado <hora>» en la UI.
+    pub guardada_en: Option<String>,
+}
+
+/// Resultado de un detalle, con procedencia del dato (espejo de
+/// [`SearchOutcome`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordOutcome {
+    pub detalle: ProcesoDetalle,
+    pub desde_cache: bool,
+    pub obsoleto: bool,
+    /// Marca RFC3339 de la entrada de caché cuando el dato viene de ella;
+    /// `None` si viene fresco de la red.
+    pub guardada_en: Option<String>,
 }
 
 /// Error del cliente SERCOP. Mensajes en español orientados al usuario.
@@ -152,6 +168,8 @@ pub enum ErrorSercop {
     TooLarge,
     /// Fallo de la caché local SQLite.
     Cache(StoreError),
+    /// No se pudo construir el cliente HTTP (fallo de inicialización).
+    Cliente(String),
 }
 
 impl fmt::Display for ErrorSercop {
@@ -175,6 +193,9 @@ impl fmt::Display for ErrorSercop {
                 "La respuesta del SERCOP supera el tamaño máximo permitido."
             ),
             ErrorSercop::Cache(e) => write!(f, "Error de caché local: {e}"),
+            ErrorSercop::Cliente(detalle) => {
+                write!(f, "No se pudo iniciar el cliente de red: {detalle}")
+            }
         }
     }
 }
@@ -206,14 +227,22 @@ fn texto_o_vacio(valor: &Option<String>) -> String {
 }
 
 /// Clave de caché de una búsqueda (opciones normalizadas a vacío con trim).
+///
+/// Inyectiva: cada campo de texto va con prefijo de longitud en bytes
+/// (`{len}:{valor}`), así valores que contienen `:` no pueden colisionar
+/// entre campos distintos. Año y página son numéricos (sin `:` posible).
+/// Es un esquema interno de caché, sin compatibilidad que preservar.
 pub(crate) fn clave_busqueda(p: &SearchParams) -> String {
+    fn segmento(valor: &str) -> String {
+        format!("{}:{}", valor.len(), valor)
+    }
     format!(
         "search:{}:{}:{}:{}:{}",
         p.year,
         p.page.unwrap_or(1),
-        texto_o_vacio(&p.search),
-        texto_o_vacio(&p.buyer),
-        texto_o_vacio(&p.supplier),
+        segmento(&texto_o_vacio(&p.search)),
+        segmento(&texto_o_vacio(&p.buyer)),
+        segmento(&texto_o_vacio(&p.supplier)),
     )
 }
 
@@ -255,12 +284,33 @@ pub struct SercopClient {
     max_bytes: usize,
 }
 
-fn cliente_http() -> reqwest::Client {
+/// ¿Se permite seguir un redirect hacia `url`? Solo mismo host que la base
+/// configurada, con menos de 3 saltos previos y, si `solo_https`, sin
+/// bajar a http.
+pub(crate) fn redirect_permitido(
+    url: &reqwest::Url,
+    host_permitido: &str,
+    solo_https: bool,
+    saltos: usize,
+) -> bool {
+    saltos < 3 && url.host_str() == Some(host_permitido) && (!solo_https || url.scheme() == "https")
+}
+
+fn cliente_http(host_permitido: &str, solo_https: bool) -> Result<reqwest::Client, ErrorSercop> {
+    let host = host_permitido.to_string();
     reqwest::Client::builder()
         .timeout(TIMEOUT_HTTP)
         .user_agent(USER_AGENT)
+        .https_only(solo_https)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if redirect_permitido(attempt.url(), &host, solo_https, attempt.previous().len()) {
+                attempt.follow()
+            } else {
+                attempt.error("redirect no permitido")
+            }
+        }))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+        .map_err(|e| ErrorSercop::Cliente(e.without_url().to_string()))
 }
 
 /// Backoff de producción: 60s·2^n con tope de 300s (4 reintentos).
@@ -272,33 +322,53 @@ fn delays_produccion() -> Vec<Duration> {
 
 impl SercopClient {
     /// Cliente de producción: base oficial, TTL 300s, backoff 60s·2^n (tope
-    /// 300s) y máximo 5 MB por respuesta.
-    pub fn new(cache: Arc<Mutex<Store>>) -> Self {
-        Self::en_test(
+    /// 300s), máximo 5 MB por respuesta y solo-https con redirects acotados
+    /// al host oficial.
+    pub fn new(cache: Arc<Mutex<Store>>) -> Result<Self, ErrorSercop> {
+        Self::con_config(
             BASE_OFICIAL.to_string(),
             cache,
             TTL_PROD,
             delays_produccion(),
             MAX_BYTES_PROD,
+            true,
         )
     }
 
-    /// Constructor configurable (tests con servidor mock y delays cortos).
-    pub fn en_test(
+    /// Constructor configurable (tests con servidor mock y delays cortos):
+    /// http permitido y host derivado de `base` (el mock) para redirects.
+    #[cfg(test)]
+    pub(crate) fn en_test(
         base: String,
         cache: Arc<Mutex<Store>>,
         ttl: Duration,
         retry_delays: Vec<Duration>,
         max_bytes: usize,
-    ) -> Self {
-        SercopClient {
-            http: cliente_http(),
-            base: base.trim_end_matches('/').to_string(),
+    ) -> Result<Self, ErrorSercop> {
+        Self::con_config(base, cache, ttl, retry_delays, max_bytes, false)
+    }
+
+    fn con_config(
+        base: String,
+        cache: Arc<Mutex<Store>>,
+        ttl: Duration,
+        retry_delays: Vec<Duration>,
+        max_bytes: usize,
+        solo_https: bool,
+    ) -> Result<Self, ErrorSercop> {
+        let base = base.trim_end_matches('/').to_string();
+        let host_permitido = reqwest::Url::parse(&base)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_string()))
+            .unwrap_or_default();
+        Ok(SercopClient {
+            http: cliente_http(&host_permitido, solo_https)?,
+            base,
             cache,
             ttl,
             retry_delays,
             max_bytes,
-        }
+        })
     }
 
     /// Busca procesos. Sirve caché fresca sin consultar la red; ante fallo
@@ -315,6 +385,7 @@ impl SercopClient {
                     pagina,
                     desde_cache: true,
                     obsoleto: false,
+                    guardada_en: Some(entrada.guardada_en),
                 });
             }
         }
@@ -347,6 +418,7 @@ impl SercopClient {
                             pagina,
                             desde_cache: true,
                             obsoleto: true,
+                            guardada_en: Some(entrada.guardada_en),
                         });
                     }
                 }
@@ -360,18 +432,25 @@ impl SercopClient {
             pagina,
             desde_cache: false,
             obsoleto: false,
+            guardada_en: None,
         })
     }
 
-    /// Detalle de un proceso por OCID. Con caché obsoleta y fallo tras
-    /// reintentos devuelve el detalle guardado (sin bandera: la firma no
-    /// expone procedencia para `record`).
-    pub async fn record(&self, ocid: &str) -> Result<ProcesoDetalle, ErrorSercop> {
+    /// Detalle de un proceso por OCID, con procedencia del dato. Con caché
+    /// obsoleta y fallo tras reintentos devuelve el detalle guardado
+    /// (`desde_cache = true`, `obsoleto = true`, con su `guardada_en`).
+    pub async fn record(&self, ocid: &str) -> Result<RecordOutcome, ErrorSercop> {
         let clave = clave_record(ocid);
 
         if let Some(entrada) = self.cache_get(&clave)? {
             if es_fresca(&entrada.guardada_en, self.ttl, Utc::now()) {
-                return parsear_detalle(&entrada.respuesta_json, ocid);
+                let detalle = parsear_detalle(&entrada.respuesta_json, ocid)?;
+                return Ok(RecordOutcome {
+                    detalle,
+                    desde_cache: true,
+                    obsoleto: false,
+                    guardada_en: Some(entrada.guardada_en),
+                });
             }
         }
 
@@ -384,7 +463,12 @@ impl SercopClient {
             Err(FallaDescarga::Agotada(e)) => {
                 if let Some(entrada) = self.cache_get(&clave)? {
                     if let Ok(detalle) = parsear_detalle(&entrada.respuesta_json, ocid) {
-                        return Ok(detalle);
+                        return Ok(RecordOutcome {
+                            detalle,
+                            desde_cache: true,
+                            obsoleto: true,
+                            guardada_en: Some(entrada.guardada_en),
+                        });
                     }
                 }
                 return Err(e);
@@ -393,7 +477,12 @@ impl SercopClient {
 
         let detalle = parsear_detalle(&cuerpo, ocid)?;
         self.cache_put(&clave, &cuerpo)?;
-        Ok(detalle)
+        Ok(RecordOutcome {
+            detalle,
+            desde_cache: false,
+            obsoleto: false,
+            guardada_en: None,
+        })
     }
 
     /// Descarga con reintentos solo ante 429, 5xx o fallo de red/timeout.
@@ -401,10 +490,11 @@ impl SercopClient {
     /// Intentos = `retry_delays.len() + 1`, durmiendo `retry_delays[i]`
     /// entre intentos. Otros 4xx y los cuerpos que superan `max_bytes` son
     /// inmediatos (sin reintento ni respaldo de caché: son autoritativos).
-    /// El tamaño se acota ANTES de parsear/cachear: primero
-    /// `content-length` si viene, y luego el largo real de los bytes ya
-    /// descargados (descarga completa en memoria; aceptable a la escala de
-    /// esta app, con tope de 5 MB en producción).
+    /// El tamaño se acota ANTES de parsear/cachear y EN STREAMING: primero
+    /// `content-length` si viene (vía rápida), y luego se acumula por
+    /// chunks abortando en cuanto el total supera `max_bytes` — nunca se
+    /// buffera un cuerpo sin tope. Los errores de política de redirect son
+    /// inmediatos; el texto de error de red jamás incluye la URL pedida.
     async fn descargar(
         &self,
         url: &str,
@@ -417,10 +507,15 @@ impl SercopClient {
             if i > 0 {
                 tokio::time::sleep(self.retry_delays[i - 1]).await;
             }
-            let respuesta = match self.http.get(url).query(consulta).send().await {
+            let mut respuesta = match self.http.get(url).query(consulta).send().await {
                 Ok(r) => r,
+                Err(e) if e.is_redirect() => {
+                    return Err(FallaDescarga::Inmediata(ErrorSercop::Network(
+                        e.without_url().to_string(),
+                    )));
+                }
                 Err(e) => {
-                    ultimo = Some(ErrorSercop::Network(e.to_string()));
+                    ultimo = Some(ErrorSercop::Network(e.without_url().to_string()));
                     continue;
                 }
             };
@@ -441,17 +536,30 @@ impl SercopClient {
                     return Err(FallaDescarga::Inmediata(ErrorSercop::TooLarge));
                 }
             }
-            let bytes = match respuesta.bytes().await {
-                Ok(b) => b,
-                Err(e) => {
-                    ultimo = Some(ErrorSercop::Network(e.to_string()));
-                    continue;
+            // Lectura por chunks con tope acumulativo: se aborta apenas el
+            // total supera max_bytes, sin bufferear el resto del cuerpo.
+            let mut acumulado: Vec<u8> = Vec::new();
+            let mut fallo_lectura = false;
+            loop {
+                match respuesta.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if acumulado.len() + chunk.len() > self.max_bytes {
+                            return Err(FallaDescarga::Inmediata(ErrorSercop::TooLarge));
+                        }
+                        acumulado.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        ultimo = Some(ErrorSercop::Network(e.without_url().to_string()));
+                        fallo_lectura = true;
+                        break;
+                    }
                 }
-            };
-            if bytes.len() > self.max_bytes {
-                return Err(FallaDescarga::Inmediata(ErrorSercop::TooLarge));
             }
-            return match String::from_utf8(bytes.to_vec()) {
+            if fallo_lectura {
+                continue;
+            }
+            return match String::from_utf8(acumulado) {
                 Ok(texto) => Ok(texto),
                 Err(e) => Err(FallaDescarga::Inmediata(ErrorSercop::Parse(e.to_string()))),
             };
@@ -492,12 +600,20 @@ fn texto(valor: Option<&Value>) -> Option<String> {
     }
 }
 
+/// Número finito desde JSON (número o string numérico). Rechaza
+/// resultados no finitos (`"inf"`, `"NaN"`, `"1e400"` ⇒ infinito).
 fn numero(valor: Option<&Value>) -> Option<f64> {
-    match valor {
+    let crudo = match valor {
         Some(Value::Number(n)) => n.as_f64(),
         Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
         _ => None,
-    }
+    };
+    crudo.filter(|n| n.is_finite())
+}
+
+/// Como [`numero`] pero además exige `>= 0.0` (montos, cantidades, precios).
+fn numero_no_negativo(valor: Option<&Value>) -> Option<f64> {
+    numero(valor).filter(|n| *n >= 0.0)
 }
 
 fn en<'a>(valor: &'a Value, ruta: &[&str]) -> Option<&'a Value> {
@@ -512,12 +628,16 @@ fn texto_en(valor: &Value, ruta: &[&str]) -> Option<String> {
     texto(en(valor, ruta))
 }
 
-fn numero_en(valor: &Value, ruta: &[&str]) -> Option<f64> {
-    numero(en(valor, ruta))
+fn numero_en_no_negativo(valor: &Value, ruta: &[&str]) -> Option<f64> {
+    numero_no_negativo(en(valor, ruta))
 }
 
 /// Extrae el RUC de un id tipo `EC-RUC-1760001120001` (o con sufijo
 /// `-2455`): dígitos iniciales tras quitar el prefijo, mínimo 10.
+///
+/// Heurística: asume RUC ecuatoriano de 13 dígitos; acepta ids sin prefijo
+/// (dígitos iniciales); trunca a 13 dígitos. NO valida el dígito
+/// verificador del RUC.
 fn ruc_desde_id(id: &str) -> Option<String> {
     let resto = id
         .strip_prefix("EC-RUC-")
@@ -551,9 +671,9 @@ fn resumen_desde(item: &Value) -> Option<ProcesoResumen> {
             .or_else(|| texto(item.get("metodo")))
             .or_else(|| texto(item.get("procurementMethod"))),
         estado: texto(item.get("status")).or_else(|| texto(item.get("estado"))),
-        monto_usd: numero(item.get("amount"))
-            .or_else(|| numero(item.get("monto_usd")))
-            .or_else(|| numero(item.get("budget"))),
+        monto_usd: numero_no_negativo(item.get("amount"))
+            .or_else(|| numero_no_negativo(item.get("monto_usd")))
+            .or_else(|| numero_no_negativo(item.get("budget"))),
         fecha_fin: texto(item.get("fecha_fin"))
             .or_else(|| texto(item.get("endDate")))
             .or_else(|| texto_en(item, &["tenderPeriod", "endDate"])),
@@ -581,7 +701,7 @@ fn parsear_pagina(cuerpo: &str, pagina_fallback: u32) -> Result<ProcesoPagina, E
     let pagina = raiz
         .get("page")
         .and_then(|v| v.as_u64())
-        .map(|n| n as u32)
+        .and_then(|n| u32::try_from(n).ok())
         .unwrap_or(pagina_fallback);
     Ok(ProcesoPagina {
         procesos: items.iter().filter_map(resumen_desde).collect(),
@@ -634,8 +754,8 @@ fn item_desde(item: &Value) -> ItemProceso {
                 .and_then(|c| texto_en(c, &["id"]))
         })
         .or_else(|| texto(item.get("codigo_cpc")));
-    let precio_unitario = numero_en(item, &["unit", "value", "amount"])
-        .or_else(|| numero_en(item, &["value", "amount"]))
+    let precio_unitario = numero_en_no_negativo(item, &["unit", "value", "amount"])
+        .or_else(|| numero_en_no_negativo(item, &["value", "amount"]))
         .or_else(|| {
             item.get("valueBreakdown")
                 .and_then(|v| v.as_array())
@@ -646,13 +766,14 @@ fn item_desde(item: &Value) -> ItemProceso {
                             .unwrap_or(false)
                     })
                 })
-                .and_then(|e| numero_en(e, &["value", "amount"]))
+                .and_then(|e| numero_en_no_negativo(e, &["value", "amount"]))
         })
-        .or_else(|| numero(item.get("precio_unitario")));
+        .or_else(|| numero_no_negativo(item.get("precio_unitario")));
     ItemProceso {
         codigo_cpc,
         descripcion: texto(item.get("description")).or_else(|| texto(item.get("descripcion"))),
-        cantidad: numero(item.get("quantity")).or_else(|| numero(item.get("cantidad"))),
+        cantidad: numero_no_negativo(item.get("quantity"))
+            .or_else(|| numero_no_negativo(item.get("cantidad"))),
         precio_unitario,
     }
 }
@@ -714,15 +835,15 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
         });
 
     let monto_usd = tender
-        .and_then(|t| numero_en(t, &["value", "amount"]))
+        .and_then(|t| numero_en_no_negativo(t, &["value", "amount"]))
         .or_else(|| {
             release
                 .get("awards")
                 .and_then(|v| v.as_array())
                 .and_then(|a| a.first())
-                .and_then(|aw| numero_en(aw, &["value", "amount"]))
+                .and_then(|aw| numero_en_no_negativo(aw, &["value", "amount"]))
         })
-        .or_else(|| numero_en(release, &["value", "amount"]));
+        .or_else(|| numero_en_no_negativo(release, &["value", "amount"]));
 
     Ok(ProcesoDetalle {
         ocid: texto(release.get("ocid")).unwrap_or_else(|| ocid_pedido.to_string()),
@@ -784,7 +905,7 @@ mod tests {
         delays: Vec<Duration>,
         max_bytes: usize,
     ) -> SercopClient {
-        SercopClient::en_test(server.uri(), cache, ttl, delays, max_bytes)
+        SercopClient::en_test(server.uri(), cache, ttl, delays, max_bytes).unwrap()
     }
 
     fn delays_cortos() -> Vec<Duration> {
@@ -820,9 +941,64 @@ mod tests {
             buyer: None,
             supplier: Some("   ".to_string()),
         };
-        assert_eq!(clave_busqueda(&p), "search:2026:1:sunitinib::");
-        assert_eq!(clave_busqueda(&params_base()), "search:2026:1:::");
+        assert_eq!(clave_busqueda(&p), "search:2026:1:9:sunitinib:0::0:");
+        assert_eq!(clave_busqueda(&params_base()), "search:2026:1:0::0::0:");
         assert_eq!(clave_record(OCID), format!("record:{OCID}"));
+    }
+
+    #[test]
+    fn clave_busqueda_es_inyectiva_con_dos_puntos() {
+        let mut a = params_base();
+        a.search = Some("a:1".to_string());
+        a.buyer = Some("b".to_string());
+        let mut b = params_base();
+        b.search = Some("a".to_string());
+        b.buyer = Some("1:b".to_string());
+        assert_ne!(clave_busqueda(&a), clave_busqueda(&b));
+    }
+
+    #[test]
+    fn redirect_permitido_tabla() {
+        let host = "datosabiertos.compraspublicas.gob.ec";
+        let https_mismo =
+            reqwest::Url::parse("https://datosabiertos.compraspublicas.gob.ec/api/record").unwrap();
+        let https_otro = reqwest::Url::parse("https://otro.example.com/x").unwrap();
+        let http_mismo =
+            reqwest::Url::parse("http://datosabiertos.compraspublicas.gob.ec/x").unwrap();
+        // Mismo host https, dentro del límite de saltos: permitido.
+        assert!(redirect_permitido(&https_mismo, host, true, 0));
+        assert!(redirect_permitido(&https_mismo, host, true, 2));
+        // Otro host: rechazado siempre.
+        assert!(!redirect_permitido(&https_otro, host, true, 0));
+        assert!(!redirect_permitido(&https_otro, host, false, 0));
+        // Downgrade a http con solo_https: rechazado; sin solo_https: ok.
+        assert!(!redirect_permitido(&http_mismo, host, true, 0));
+        assert!(redirect_permitido(&http_mismo, host, false, 0));
+        // Límite de saltos alcanzado: rechazado aunque sea mismo host https.
+        assert!(!redirect_permitido(&https_mismo, host, true, 3));
+    }
+
+    #[test]
+    fn numeros_no_finitos_o_negativos_quedan_none() {
+        for malo in ["inf", "NaN", "1e400", "-5"] {
+            let v = serde_json::json!({"ocid": "o", "amount": malo});
+            assert_eq!(
+                resumen_desde(&v).unwrap().monto_usd,
+                None,
+                "amount={malo} debe quedar None"
+            );
+        }
+        // Válidos se conservan: string numérico y número JSON.
+        let v = serde_json::json!({"ocid": "o", "amount": "12.5"});
+        assert_eq!(resumen_desde(&v).unwrap().monto_usd, Some(12.5));
+        let v = serde_json::json!({"ocid": "o", "amount": 7});
+        assert_eq!(resumen_desde(&v).unwrap().monto_usd, Some(7.0));
+        // Detalle: monto negativo (número JSON), cantidad y precio inválidos.
+        let cuerpo = r#"{"releases":[{"ocid":"o","tender":{"value":{"amount":-5}},"awards":[{"items":[{"quantity":"NaN","unit":{"value":{"amount":"1e400"}}}]}]}]}"#;
+        let d = parsear_detalle(cuerpo, "o").unwrap();
+        assert_eq!(d.monto_usd, None);
+        assert_eq!(d.items[0].cantidad, None);
+        assert_eq!(d.items[0].precio_unitario, None);
     }
 
     #[test]
@@ -857,6 +1033,7 @@ mod tests {
         let out = cliente.search(&params_base()).await.unwrap();
         assert!(!out.desde_cache);
         assert!(!out.obsoleto);
+        assert_eq!(out.guardada_en, None);
         assert_eq!(out.pagina.pagina, 1);
         assert_eq!(out.pagina.procesos.len(), 2);
 
@@ -968,6 +1145,7 @@ mod tests {
         let segunda = cliente.search(&params_base()).await.unwrap();
         assert!(segunda.desde_cache);
         assert!(!segunda.obsoleto);
+        assert!(segunda.guardada_en.is_some());
         assert_eq!(segunda.pagina.procesos[0].ocid, OCID);
         assert_eq!(hits(&server).await, 1);
     }
@@ -1019,6 +1197,7 @@ mod tests {
         let out = cliente.search(&params_base()).await.unwrap();
         assert!(out.desde_cache);
         assert!(out.obsoleto);
+        assert!(out.guardada_en.is_some());
         assert_eq!(out.pagina.procesos.len(), 2);
         assert_eq!(hits(&server).await, 3);
     }
@@ -1038,7 +1217,11 @@ mod tests {
             MAX_BYTES_PROD,
         );
 
-        let d = cliente.record(OCID).await.unwrap();
+        let out = cliente.record(OCID).await.unwrap();
+        assert!(!out.desde_cache);
+        assert!(!out.obsoleto);
+        assert_eq!(out.guardada_en, None);
+        let d = &out.detalle;
         assert_eq!(d.ocid, OCID);
         assert_eq!(
             d.titulo.as_deref(),
@@ -1059,6 +1242,14 @@ mod tests {
         assert_eq!(it.descripcion.as_deref(), Some("Sunitinib"));
         assert_eq!(it.cantidad, Some(1120.0));
         assert_eq!(it.precio_unitario, Some(92.61));
+        assert_eq!(hits(&server).await, 1);
+
+        // Segunda llamada: caché fresca, sin nuevo hit, con guardada_en.
+        let out2 = cliente.record(OCID).await.unwrap();
+        assert!(out2.desde_cache);
+        assert!(!out2.obsoleto);
+        assert!(out2.guardada_en.is_some());
+        assert_eq!(out2.detalle.ocid, OCID);
         assert_eq!(hits(&server).await, 1);
     }
 
@@ -1084,9 +1275,12 @@ mod tests {
             MAX_BYTES_PROD,
         );
 
-        let d = cliente.record(OCID).await.unwrap();
-        assert_eq!(d.ocid, OCID);
-        assert_eq!(d.items.len(), 1);
+        let out = cliente.record(OCID).await.unwrap();
+        assert!(out.desde_cache);
+        assert!(out.obsoleto);
+        assert!(out.guardada_en.is_some());
+        assert_eq!(out.detalle.ocid, OCID);
+        assert_eq!(out.detalle.items.len(), 1);
         assert_eq!(hits(&server).await, 3);
     }
 
@@ -1137,5 +1331,100 @@ mod tests {
             .cache_get(&clave_busqueda(&params_base()))
             .unwrap();
         assert!(guardada.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_cuerpo_chunked_excesivo_too_large_y_no_cachea() {
+        use std::io::{Read as _, Write as _};
+        // Servidor TCP mínimo que responde chunked SIN Content-Length:
+        // 10 chunks de 100 bytes (total 1000 > max_bytes 50).
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let puerto = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut socket, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = socket.read(&mut buf);
+                let mut respuesta = String::from(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                for _ in 0..10 {
+                    let chunk = "x".repeat(100);
+                    respuesta.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+                }
+                respuesta.push_str("0\r\n\r\n");
+                let _ = socket.write_all(respuesta.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        let (_dir, cache) = tienda_temp();
+        let cliente = SercopClient::en_test(
+            format!("http://127.0.0.1:{puerto}"),
+            cache.clone(),
+            Duration::from_secs(300),
+            delays_cortos(),
+            50,
+        )
+        .unwrap();
+
+        let err = cliente.search(&params_base()).await.unwrap_err();
+        assert!(matches!(err, ErrorSercop::TooLarge), "fue: {err:?}");
+        let guardada = cache
+            .lock()
+            .unwrap()
+            .cache_get(&clave_busqueda(&params_base()))
+            .unwrap();
+        assert!(guardada.is_none());
+    }
+
+    #[tokio::test]
+    async fn search_sigue_redirect_mismo_host() {
+        let server = MockServer::start().await;
+        montar_ok(&server, "/destino-ok", SEARCH_FIXTURE).await;
+        Mock::given(method("GET"))
+            .and(path("/search_ocds"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", format!("{}/destino-ok", server.uri())),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, cache) = tienda_temp();
+        let cliente = cliente(
+            &server,
+            cache,
+            Duration::from_secs(300),
+            delays_cortos(),
+            MAX_BYTES_PROD,
+        );
+
+        let out = cliente.search(&params_base()).await.unwrap();
+        assert_eq!(out.pagina.procesos.len(), 2);
+        assert_eq!(hits(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn error_de_red_no_filtra_la_url_ni_el_termino() {
+        let (_dir, cache) = tienda_temp();
+        // Puerto 1 cerrado: fallo de conexión al primer (y único) intento.
+        let cliente = SercopClient::en_test(
+            "http://127.0.0.1:1".to_string(),
+            cache,
+            Duration::from_secs(300),
+            vec![],
+            MAX_BYTES_PROD,
+        )
+        .unwrap();
+        let p = SearchParams {
+            year: 2026,
+            page: Some(1),
+            search: Some("termino-distintivo-xyz".to_string()),
+            buyer: None,
+            supplier: None,
+        };
+
+        let err = cliente.search(&p).await.unwrap_err();
+        assert!(matches!(err, ErrorSercop::Network(_)), "fue: {err:?}");
+        assert!(!err.to_string().contains("termino-distintivo-xyz"));
+        assert!(!format!("{err:?}").contains("termino-distintivo-xyz"));
     }
 }
