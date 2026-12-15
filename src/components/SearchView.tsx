@@ -12,6 +12,10 @@ import type {
   SearchOutcome,
   SearchParams,
 } from "../lib/types";
+import {
+  CLASE_BOTON_PRIMARIO,
+  CLASE_BOTON_SECUNDARIO,
+} from "./clases";
 import { ContractDetail } from "./ContractDetail";
 import { StateBanner } from "./StateBanner";
 
@@ -164,8 +168,7 @@ export function SearchView() {
   const claseInput =
     "mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100";
   const claseEtiqueta = "block text-xs font-medium text-slate-600";
-  const claseBotonSecundario =
-    "rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50";
+  const claseBotonSecundario = CLASE_BOTON_SECUNDARIO;
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -264,7 +267,7 @@ export function SearchView() {
               type="button"
               disabled={cargando}
               onClick={() => void buscar(1)}
-              className="rounded-md bg-emerald-800 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className={CLASE_BOTON_PRIMARIO}
             >
               Buscar
             </button>

@@ -1,17 +1,18 @@
 import { useState } from "react";
 import { CpcAlertsView } from "./components/CpcAlertsView";
+import { PipelineView } from "./components/PipelineView";
 import { SearchView } from "./components/SearchView";
 import { Sidebar, type Vista } from "./components/Sidebar";
 
-const TITULOS: Record<Exclude<Vista, "buscar" | "alertas">, string> = {
-  pipeline: "Pipeline",
-  ajustes: "Ajustes",
-};
+const TITULOS: Record<Exclude<Vista, "buscar" | "alertas" | "pipeline">, string> =
+  {
+    ajustes: "Ajustes",
+  };
 
 /**
- * Carcasa: sidebar fija + área principal. «Buscar» y «Mis CPC y alertas»
- * son funcionales; el resto muestra un marcador honesto (sin funcionalidad
- * falsa).
+ * Carcasa: sidebar fija + área principal. «Buscar», «Mis CPC y alertas» y
+ * «Pipeline» son funcionales; el resto muestra un marcador honesto (sin
+ * funcionalidad falsa).
  */
 function App() {
   const [vista, setVista] = useState<Vista>("buscar");
@@ -24,6 +25,8 @@ function App() {
           <SearchView />
         ) : vista === "alertas" ? (
           <CpcAlertsView />
+        ) : vista === "pipeline" ? (
+          <PipelineView />
         ) : (
           <section className="flex flex-1 flex-col px-6 py-5">
             <h2 className="text-xl font-semibold">{TITULOS[vista]}</h2>

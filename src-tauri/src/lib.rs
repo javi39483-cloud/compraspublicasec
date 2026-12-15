@@ -12,6 +12,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // La ruta de la BD se construye internamente: app_data_dir del SO
             // + nombre constante (ver commands::ruta_bd). Jamás proviene del
@@ -41,7 +42,11 @@ pub fn run() {
             commands::create_card,
             commands::update_card,
             commands::move_card,
-            commands::list_cards
+            commands::list_cards,
+            commands::attach_file,
+            commands::list_attachments,
+            commands::open_attachment,
+            commands::delete_attachment
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -14,17 +14,19 @@
 //!   `Arc<Mutex<Store>>`; el lock del store solo se mantiene durante la
 //!   llamada síncrona, nunca a través de un `.await` al SERCOP.
 
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::State;
+use tauri_plugin_opener::OpenerExt;
 
 use crate::alerts::{
     ConfigRevision, OutcomeRevision, SETTING_INTERVALO, SETTING_MAX_PAGINAS, SETTING_ULTIMA,
 };
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
-use crate::store::{Alert, PipelineCard, Store, StoreError};
+use crate::store::{Alert, Attachment, PipelineCard, Store, StoreError};
 
 /// Nombre constante del archivo de BD local (nunca viene del frontend).
 const NOMBRE_BD: &str = "licitaec.sqlite3";
@@ -34,6 +36,9 @@ const NOMBRE_BD: &str = "licitaec.sqlite3";
 pub struct AppState {
     pub store: Arc<Mutex<Store>>,
     pub client: Arc<SercopClient>,
+    /// Directorio de datos de la app (padre de la BD): raíz de
+    /// `attachments/` para los archivos adjuntos del pipeline.
+    pub app_data: PathBuf,
 }
 
 impl AppState {
@@ -41,12 +46,21 @@ impl AppState {
     /// el mismo `Arc<Mutex<Store>>`. Los errores se mapean a
     /// [`CommandError`] genérico (sin detalles sensibles).
     pub fn desde_ruta_bd(ruta_bd: &Path) -> Result<Self, CommandError> {
+        // app_data = padre de la BD; si no hay padre utilizable (p. ej. la
+        // ruta es solo el nombre del archivo), se usa "." (directorio
+        // actual). En la app real la ruta siempre lleva el app_data del SO.
+        let app_data = ruta_bd
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         let store = Store::open_en(ruta_bd).map_err(error_store_para_frontend)?;
         let store = Arc::new(Mutex::new(store));
         let client = SercopClient::new(Arc::clone(&store)).map_err(error_sercop_para_frontend)?;
         Ok(AppState {
             store,
             client: Arc::new(client),
+            app_data,
         })
     }
 }
@@ -145,6 +159,218 @@ pub fn validar_cpc(cpc: &str) -> Result<String, CommandError> {
             "El código CPC debe tener 5 o 9 dígitos numéricos.",
         ))
     }
+}
+
+/// Tamaño máximo de un archivo adjunto: 25 MiB.
+const MAX_ADJUNTO_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Valida un monto opcional: `None` → `None`; finito y >= 0 → `Some`;
+/// cualquier otro valor (negativo, NaN, infinito) → `INVALID_AMOUNT`.
+pub fn validar_monto(monto: Option<f64>) -> Result<Option<f64>, CommandError> {
+    match monto {
+        None => Ok(None),
+        Some(m) if m.is_finite() && m >= 0.0 => Ok(Some(m)),
+        Some(_) => Err(CommandError::nuevo(
+            "INVALID_AMOUNT",
+            "El monto debe ser un número mayor o igual a 0.",
+        )),
+    }
+}
+
+/// ¿Ya existe una tarjeta con este OCID exacto? Lo usa `create_card` como
+/// guarda de duplicados ANTES de insertar (update_card no cambia el OCID).
+pub fn contiene_ocid(cards: &[PipelineCard], ocid: &str) -> bool {
+    cards.iter().any(|c| c.ocid == ocid)
+}
+
+/// Nombre de archivo seguro para guardar en disco: solo el componente
+/// final (sin directorios, con `/` o `\`), caracteres fuera de
+/// `[A-Za-z0-9._-]` reemplazados por `_`, sin puntos iniciales, máximo
+/// 100 caracteres (conservando la extensión si cabe). Vacío, `.` o `..`
+/// → `"archivo"`.
+pub fn nombre_saneado(nombre_original: &str) -> String {
+    let base = nombre_original
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    let saneado: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let sin_puntos = saneado.trim_start_matches('.');
+    let recortado: String = if sin_puntos.chars().count() > 100 {
+        match sin_puntos.rfind('.') {
+            Some(pos) => {
+                let (stem, ext) = sin_puntos.split_at(pos);
+                let len_ext = ext.chars().count();
+                if len_ext > 1 && len_ext < 20 {
+                    let stem_corto: String = stem.chars().take(100 - len_ext).collect();
+                    format!("{stem_corto}{ext}")
+                } else {
+                    sin_puntos.chars().take(100).collect()
+                }
+            }
+            None => sin_puntos.chars().take(100).collect(),
+        }
+    } else {
+        sin_puntos.to_string()
+    };
+    let limpio = recortado.trim_start_matches('.');
+    if limpio.is_empty() || limpio == "." || limpio == ".." {
+        "archivo".to_string()
+    } else {
+        limpio.to_string()
+    }
+}
+
+/// Ruta relativa (estilo POSIX, con `/`) que se guarda en la BD:
+/// `attachments/<card_id>/<timestamp_hex>-<nombre_saneado>`.
+pub fn ruta_relativa_adjunto(card_id: i64, nombre_saneado: &str, timestamp_nanos: u128) -> String {
+    format!("attachments/{card_id}/{timestamp_nanos:x}-{nombre_saneado}")
+}
+
+/// Error genérico de ruta de adjunto (sin eco de la ruta recibida).
+fn error_ruta_adjunto() -> CommandError {
+    CommandError::nuevo(
+        "INVALID_ATTACHMENT",
+        "La ruta del archivo guardado no es válida.",
+    )
+}
+
+/// Valida una ruta RELATIVA de adjunto y la devuelve como `PathBuf` con
+/// separadores normales. Rechaza: vacía, absoluta (raíz, prefijo o
+/// `X:`), y cualquier componente `..`/`/` raíz/prefijo.
+pub fn validar_ruta_relativa(ruta: &str) -> Result<PathBuf, CommandError> {
+    if ruta.trim().is_empty() {
+        return Err(error_ruta_adjunto());
+    }
+    let bytes = ruta.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Err(error_ruta_adjunto());
+    }
+    let path = Path::new(ruta);
+    if path.is_absolute() {
+        return Err(error_ruta_adjunto());
+    }
+    let mut salida = PathBuf::new();
+    let mut normales = 0usize;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(os) => {
+                salida.push(os);
+                normales += 1;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(error_ruta_adjunto());
+            }
+        }
+    }
+    if normales == 0 {
+        return Err(error_ruta_adjunto());
+    }
+    Ok(salida)
+}
+
+/// Error genérico de archivo no legible (sin eco de rutas del usuario).
+fn error_archivo_invalido() -> CommandError {
+    CommandError::nuevo("INVALID_FILE", "No se pudo leer el archivo seleccionado.")
+}
+
+/// Adjunta `ruta_origen` a una tarjeta: valida tarjeta, tamaño y origen;
+/// copia el archivo a `app_data/attachments/<card_id>/...` y registra la
+/// fila. Si el registro falla, borra la copia (sin huérfanos) y devuelve
+/// el error del store. Testeable sin Tauri `State`.
+pub fn adjuntar_archivo(
+    store: &Store,
+    app_data: &Path,
+    card_id: i64,
+    ruta_origen: &Path,
+) -> Result<Attachment, CommandError> {
+    // (1) La tarjeta debe existir.
+    let existe = store.get_card(card_id).map_err(error_store_para_frontend)?;
+    if existe.is_none() {
+        return Err(CommandError::nuevo(
+            "NOT_FOUND",
+            "No se encontró la tarjeta.",
+        ));
+    }
+    // (2) Origen: debe existir, ser archivo y no superar el máximo.
+    let meta = fs::metadata(ruta_origen).map_err(|_| error_archivo_invalido())?;
+    if !meta.is_file() {
+        return Err(error_archivo_invalido());
+    }
+    if meta.len() > MAX_ADJUNTO_BYTES {
+        return Err(CommandError::nuevo(
+            "TOO_LARGE_FILE",
+            "El archivo supera el máximo de 25 MB.",
+        ));
+    }
+    // (3) Canónico del origen (error genérico: sin rutas en el mensaje).
+    let canonical = fs::canonicalize(ruta_origen).map_err(|_| error_archivo_invalido())?;
+    // (4) Nombre saneado + ruta relativa de destino.
+    let nombre_original = canonical
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let saneado = nombre_saneado(&nombre_original);
+    let nombre_display: String = nombre_original.chars().take(200).collect();
+    let nombre_display = if nombre_display.is_empty() {
+        "archivo".to_string()
+    } else {
+        nombre_display
+    };
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u128;
+    let dest_rel = ruta_relativa_adjunto(card_id, &saneado, nanos);
+    let dest_rel_path = validar_ruta_relativa(&dest_rel)?;
+    let dest_abs = app_data.join(&dest_rel_path);
+    // (5) Directorio destino.
+    if let Some(padre) = dest_abs.parent() {
+        fs::create_dir_all(padre).map_err(|_| {
+            CommandError::nuevo("LOCAL_ERROR", "Error al guardar o leer los datos locales.")
+        })?;
+    }
+    // (6) Copia (canónico → destino).
+    let copiado = fs::copy(&canonical, &dest_abs).map_err(|_| error_archivo_invalido())?;
+    // (7) Fila; si falla, se borra la copia para no dejar huérfanos.
+    match store.add_attachment(card_id, &nombre_display, &dest_rel, copiado as i64) {
+        Ok(att) => Ok(att),
+        Err(e) => {
+            let _ = fs::remove_file(&dest_abs);
+            Err(error_store_para_frontend(e))
+        }
+    }
+}
+
+/// Resuelve la ruta en disco de un adjunto YA guardado, verificando que
+/// quede dentro de `app_data/attachments/` (la ruta relativa guardada no
+/// se confía: una fila manipulada con `..` o un enlace simbólico que
+/// apunte fuera se rechaza). Devuelve la ruta canónica.
+pub fn resolver_adjunto(app_data: &Path, attachment: &Attachment) -> Result<PathBuf, CommandError> {
+    let no_encontrado =
+        || CommandError::nuevo("INVALID_ATTACHMENT", "No se encontró el archivo guardado.");
+    let rel = validar_ruta_relativa(&attachment.ruta_relativa)?;
+    // El primer componente debe ser exactamente "attachments".
+    let primero_ok = matches!(
+        rel.components().next(),
+        Some(Component::Normal(os)) if os == "attachments"
+    );
+    if !primero_ok {
+        return Err(error_ruta_adjunto());
+    }
+    let base = app_data.join("attachments");
+    let canon_base = fs::canonicalize(&base).map_err(|_| no_encontrado())?;
+    let canon_target = fs::canonicalize(app_data.join(&rel)).map_err(|_| no_encontrado())?;
+    if !canon_target.starts_with(&canon_base) {
+        return Err(no_encontrado());
+    }
+    Ok(canon_target)
 }
 
 /// Ejecuta `f` con el store bloqueado (recuperando el mutex si un hilo
@@ -332,9 +558,20 @@ pub fn create_card(
     notas: String,
     responsable: String,
 ) -> Result<PipelineCard, CommandError> {
-    con_store(&state, |s| {
-        s.create_card(&ocid, &titulo, monto_usd, &columna, &notas, &responsable)
-    })
+    let monto = validar_monto(monto_usd)?;
+    // Lock único para la guarda de duplicado + insert (sin ventana de
+    // carrera entre el chequeo y la inserción).
+    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    let existentes = store.list_cards().map_err(error_store_para_frontend)?;
+    if contiene_ocid(&existentes, &ocid) {
+        return Err(CommandError::nuevo(
+            "DUPLICATE_CARD",
+            "Este proceso ya está en tu pipeline.",
+        ));
+    }
+    store
+        .create_card(&ocid, &titulo, monto, &columna, &notas, &responsable)
+        .map_err(error_store_para_frontend)
 }
 
 /// Actualiza una tarjeta del pipeline y devuelve la fila actualizada.
@@ -348,8 +585,9 @@ pub fn update_card(
     notas: String,
     responsable: String,
 ) -> Result<PipelineCard, CommandError> {
+    let monto = validar_monto(monto_usd)?;
     con_store(&state, |s| {
-        s.update_card(id, &titulo, monto_usd, &columna, &notas, &responsable)
+        s.update_card(id, &titulo, monto, &columna, &notas, &responsable)
     })
 }
 
@@ -367,6 +605,77 @@ pub fn move_card(
 #[tauri::command]
 pub fn list_cards(state: State<'_, AppState>) -> Result<Vec<PipelineCard>, CommandError> {
     con_store(&state, |s| s.list_cards())
+}
+
+// ---------------------------------------------------------------------------
+// Adjuntos del pipeline (archivos locales copiados a app_data/attachments)
+// ---------------------------------------------------------------------------
+
+/// Adjunta un archivo del disco del usuario a una tarjeta. La copia y el
+/// registro ocurren bajo el lock del store (disco local, ≤ 25 MB): así la
+/// operación es atómica frente a otras operaciones sobre tarjetas.
+#[tauri::command]
+pub fn attach_file(
+    state: State<'_, AppState>,
+    card_id: i64,
+    ruta_origen: String,
+) -> Result<Attachment, CommandError> {
+    let app_data = state.app_data.clone();
+    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    adjuntar_archivo(&store, &app_data, card_id, Path::new(&ruta_origen))
+}
+
+/// Lista los adjuntos de una tarjeta (orden del store).
+#[tauri::command]
+pub fn list_attachments(
+    state: State<'_, AppState>,
+    card_id: i64,
+) -> Result<Vec<Attachment>, CommandError> {
+    con_store(&state, |s| s.list_attachments(card_id))
+}
+
+/// Abre un adjunto guardado con la aplicación por defecto del sistema
+/// (plugin opener, API Rust: la ruta ya validada por [`resolver_adjunto`]
+/// nunca viene del frontend). La fila se lee con lock breve y se suelta
+/// antes de abrir.
+#[tauri::command]
+pub fn open_attachment(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    attachment_id: i64,
+) -> Result<(), CommandError> {
+    let att = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        store
+            .get_attachment(attachment_id)
+            .map_err(error_store_para_frontend)?
+    };
+    let att =
+        att.ok_or_else(|| CommandError::nuevo("NOT_FOUND", "No se encontró el archivo guardado."))?;
+    let ruta = resolver_adjunto(&state.app_data, &att)?;
+    app.opener()
+        .open_path(ruta.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|_| CommandError::nuevo("OPEN_FAILED", "No se pudo abrir el archivo."))?;
+    Ok(())
+}
+
+/// Quita un adjunto: borra el archivo guardado (si se puede resolver) y
+/// luego la fila. Si la ruta guardada es inválida o el archivo ya no
+/// está, la fila se borra igual (limpieza). Sin fila → `NOT_FOUND`.
+#[tauri::command]
+pub fn delete_attachment(
+    state: State<'_, AppState>,
+    attachment_id: i64,
+) -> Result<(), CommandError> {
+    let att = con_store(&state, |s| s.get_attachment(attachment_id))?;
+    let att =
+        att.ok_or_else(|| CommandError::nuevo("NOT_FOUND", "No se encontró el archivo guardado."))?;
+    if let Ok(ruta) = resolver_adjunto(&state.app_data, &att) {
+        // Se ignoran errores (p. ej. archivo ya ausente): manda la fila.
+        let _ = fs::remove_file(&ruta);
+    }
+    con_store(&state, |s| s.delete_attachment(attachment_id))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -449,5 +758,240 @@ mod tests {
         let p = ruta_bd(Path::new("datos-app"));
         assert_eq!(p, Path::new("datos-app").join("licitaec.sqlite3"));
         assert_eq!(p.file_name().unwrap().to_str().unwrap(), "licitaec.sqlite3");
+    }
+
+    #[test]
+    fn app_data_es_padre_de_la_bd() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("licitaec.sqlite3");
+        let state = AppState::desde_ruta_bd(&ruta).unwrap();
+        assert_eq!(state.app_data, dir.path());
+    }
+
+    #[test]
+    fn validar_monto_casos() {
+        assert_eq!(validar_monto(None).unwrap(), None);
+        assert_eq!(validar_monto(Some(0.0)).unwrap(), Some(0.0));
+        assert_eq!(validar_monto(Some(12.5)).unwrap(), Some(12.5));
+        for malo in [Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let err = validar_monto(malo).unwrap_err();
+            assert_eq!(err.codigo, "INVALID_AMOUNT", "entrada: {malo:?}");
+        }
+    }
+
+    fn tarjeta_fake(ocid: &str) -> PipelineCard {
+        PipelineCard {
+            id: 1,
+            ocid: ocid.to_string(),
+            titulo: "Titulo".to_string(),
+            monto_usd: None,
+            columna: "interesado".to_string(),
+            notas: String::new(),
+            responsable: String::new(),
+            creada_en: "2026-01-01T00:00:00Z".to_string(),
+            actualizada_en: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn contiene_ocid_exacto() {
+        let cards = vec![tarjeta_fake("OCID-1"), tarjeta_fake("OCID-2")];
+        assert!(contiene_ocid(&cards, "OCID-1"));
+        assert!(contiene_ocid(&cards, "OCID-2"));
+        assert!(!contiene_ocid(&cards, "OCID-3"));
+        assert!(!contiene_ocid(&cards, "ocid-1"));
+        assert!(!contiene_ocid(&[], "OCID-1"));
+    }
+
+    #[test]
+    fn nombre_saneado_casos() {
+        let s = nombre_saneado("Mi archivo (final).PDF");
+        assert!(!s.contains(' '), "sin espacios: {s}");
+        assert!(!s.contains('(') && !s.contains(')'), "sin paréntesis: {s}");
+        assert_eq!(s, "Mi_archivo__final_.PDF");
+        assert_eq!(nombre_saneado("../evil.sh"), "evil.sh");
+        assert_eq!(nombre_saneado("..\\evil.sh"), "evil.sh");
+        assert_eq!(nombre_saneado("C:\\carpeta\\doc.pdf"), "doc.pdf");
+        assert_eq!(nombre_saneado(""), "archivo");
+        assert_eq!(nombre_saneado(".."), "archivo");
+        assert_eq!(nombre_saneado("."), "archivo");
+        assert_eq!(nombre_saneado("..."), "archivo");
+
+        let largo = format!("{}.pdf", "a".repeat(150));
+        let s = nombre_saneado(&largo);
+        assert!(s.chars().count() <= 100, "tope 100: {}", s.len());
+        assert!(s.ends_with(".pdf"), "conserva extensión: {s}");
+
+        let largo_sin_ext = "b".repeat(150);
+        assert_eq!(nombre_saneado(&largo_sin_ext).chars().count(), 100);
+    }
+
+    #[test]
+    fn ruta_relativa_formato() {
+        let r = ruta_relativa_adjunto(7, "doc.pdf", 0xabc);
+        assert!(r.starts_with("attachments/7/"), "{r}");
+        assert!(!r.contains('\\'), "sin backslash: {r}");
+        assert!(
+            !Path::new(&r)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir)),
+            "sin componente ..: {r}"
+        );
+        assert_eq!(r, "attachments/7/abc-doc.pdf");
+    }
+
+    #[test]
+    fn validar_ruta_relativa_casos() {
+        for malo in [
+            "../x",
+            "/abs",
+            "C:\\x",
+            "C:/x",
+            "attachments/../../x",
+            "",
+            "attachments/../fuera.pdf",
+        ] {
+            let err = validar_ruta_relativa(malo).unwrap_err();
+            assert_eq!(err.codigo, "INVALID_ATTACHMENT", "entrada: {malo:?}");
+        }
+        let ok = validar_ruta_relativa("attachments/1/a.pdf").unwrap();
+        assert_eq!(ok, Path::new("attachments/1/a.pdf"));
+    }
+
+    /// (store, app_data, card_id, dir temporal) para las pruebas de adjuntos.
+    fn fixture_adjunto() -> (Store, PathBuf, i64, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta_bd = dir.path().join("test.db");
+        let store = Store::open_en(&ruta_bd).unwrap();
+        let card = store
+            .create_card("OCID-ADJ", "Tarjeta", None, "interesado", "", "")
+            .unwrap();
+        let app_data = dir.path().join("app");
+        (store, app_data, card.id, dir)
+    }
+
+    #[test]
+    fn adjuntar_archivo_exito() {
+        let (store, app_data, card_id, dir) = fixture_adjunto();
+        let origen = dir.path().join("Mi archivo (final).PDF");
+        fs::write(&origen, b"%PDF-contenido").unwrap();
+
+        let att = adjuntar_archivo(&store, &app_data, card_id, &origen).unwrap();
+        // Nombre visible: el original (recortado a 200, con espacios).
+        assert_eq!(att.nombre_local, "Mi archivo (final).PDF");
+        assert_eq!(att.tamano, 14);
+        // Ruta relativa POSIX bajo attachments/<card>/, sin `..`.
+        let prefijo = format!("attachments/{card_id}/");
+        assert!(
+            att.ruta_relativa.starts_with(&prefijo),
+            "{}",
+            att.ruta_relativa
+        );
+        assert!(!att.ruta_relativa.contains('\\'));
+        assert!(
+            !Path::new(&att.ruta_relativa)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        );
+        assert!(
+            att.ruta_relativa.ends_with("-Mi_archivo__final_.PDF"),
+            "{}",
+            att.ruta_relativa
+        );
+        // El archivo existe en disco con el mismo contenido.
+        let dest = app_data.join(&att.ruta_relativa);
+        assert_eq!(fs::read(&dest).unwrap(), b"%PDF-contenido");
+        // Y la fila quedó persistida.
+        let filas = store.list_attachments(card_id).unwrap();
+        assert_eq!(filas, vec![att]);
+    }
+
+    #[test]
+    fn adjuntar_tarjeta_inexistente_no_crea_archivo() {
+        let (store, app_data, _card_id, dir) = fixture_adjunto();
+        let origen = dir.path().join("doc.pdf");
+        fs::write(&origen, b"x").unwrap();
+
+        let err = adjuntar_archivo(&store, &app_data, 99999, &origen).unwrap_err();
+        assert_eq!(err.codigo, "NOT_FOUND");
+        assert!(!app_data.join("attachments").exists());
+    }
+
+    #[test]
+    fn adjuntar_origen_ausente_o_grande() {
+        let (store, app_data, card_id, dir) = fixture_adjunto();
+
+        let ausente = dir.path().join("no-existe.pdf");
+        let err = adjuntar_archivo(&store, &app_data, card_id, &ausente).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_FILE");
+
+        // Archivo > 25 MB (sparse vía set_len: no copia contenido).
+        let grande = dir.path().join("grande.bin");
+        let f = fs::File::create(&grande).unwrap();
+        f.set_len(MAX_ADJUNTO_BYTES + 1).unwrap();
+        drop(f);
+        let err = adjuntar_archivo(&store, &app_data, card_id, &grande).unwrap_err();
+        assert_eq!(err.codigo, "TOO_LARGE_FILE");
+        assert!(store.list_attachments(card_id).unwrap().is_empty());
+        assert!(!app_data.join("attachments").exists());
+    }
+
+    #[test]
+    fn adjuntar_sin_tabla_borra_la_copia() {
+        let (store, app_data, card_id, dir) = fixture_adjunto();
+        // Se tumba la tabla de adjuntos por otra conexión: el INSERT
+        // posterior falla y la copia no debe quedar huérfana.
+        let ruta_bd = dir.path().join("test.db");
+        let conn2 = rusqlite::Connection::open(&ruta_bd).unwrap();
+        conn2.execute_batch("DROP TABLE attachments;").unwrap();
+        drop(conn2);
+
+        let origen = dir.path().join("doc.pdf");
+        fs::write(&origen, b"contenido").unwrap();
+        let err = adjuntar_archivo(&store, &app_data, card_id, &origen).unwrap_err();
+        assert_eq!(err.codigo, "LOCAL_ERROR");
+
+        let dir_card = app_data.join("attachments").join(card_id.to_string());
+        let quedan = fs::read_dir(&dir_card).unwrap().count();
+        assert_eq!(quedan, 0, "sin archivos huérfanos en {dir_card:?}");
+    }
+
+    #[test]
+    fn resolver_adjunto_valido_y_manipulado() {
+        let (store, app_data, card_id, dir) = fixture_adjunto();
+        let origen = dir.path().join("doc.pdf");
+        fs::write(&origen, b"contenido").unwrap();
+        let att = adjuntar_archivo(&store, &app_data, card_id, &origen).unwrap();
+
+        // Válido: resuelve al destino canónico.
+        let resuelto = resolver_adjunto(&app_data, &att).unwrap();
+        let esperado = fs::canonicalize(app_data.join(&att.ruta_relativa)).unwrap();
+        assert_eq!(resuelto, esperado);
+
+        // Manipulado: sale de attachments/ → error, sin filtrar rutas.
+        let manipulado = Attachment {
+            id: att.id,
+            card_id,
+            nombre_local: "x".to_string(),
+            ruta_relativa: "../../etc/passwd".to_string(),
+            tamano: 1,
+        };
+        let err = resolver_adjunto(&app_data, &manipulado).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_ATTACHMENT");
+
+        // Manipulado con prefijo correcto pero escape con `..`.
+        let escapado = Attachment {
+            ruta_relativa: "attachments/../../fuera.pdf".to_string(),
+            ..manipulado.clone()
+        };
+        let err = resolver_adjunto(&app_data, &escapado).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_ATTACHMENT");
+
+        // Sin prefijo attachments/ → error.
+        let sin_prefijo = Attachment {
+            ruta_relativa: "otra/carpeta/archivo.pdf".to_string(),
+            ..manipulado
+        };
+        assert!(resolver_adjunto(&app_data, &sin_prefijo).is_err());
     }
 }

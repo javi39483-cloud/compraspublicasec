@@ -25,6 +25,22 @@ export function formatearUSD(
   return `${valor < 0 ? "-" : ""}$${agrupado}`;
 }
 
+/**
+ * Tamaño en bytes → `"512 B"`, `"1.5 KB"`, `"25 MB"`.
+ * Entero si el valor redondeado (1 decimal) es entero; si no, 1 decimal.
+ * null/undefined/no finito/negativo → `"—"`.
+ */
+export function formatearTamano(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—";
+  const corto = (valor: number): string => {
+    const r = Math.round(valor * 10) / 10;
+    return Number.isInteger(r) ? String(r) : r.toFixed(1);
+  };
+  if (bytes < 1024) return `${corto(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${corto(bytes / 1024)} KB`;
+  return `${corto(bytes / (1024 * 1024))} MB`;
+}
+
 /** ISO → `dd/mm/aaaa` (partes locales); inválido → `"—"`. */
 export function formatearFecha(iso: string | null | undefined): string {
   const d = fechaValida(iso);

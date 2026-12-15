@@ -3,6 +3,7 @@ import {
   cuentaRegresiva,
   formatearFecha,
   formatearFechaHora,
+  formatearTamano,
   formatearUSD,
 } from "../lib/format";
 
@@ -50,6 +51,30 @@ describe("formatearFechaHora", () => {
   it("inválida o ausente → —", () => {
     expect(formatearFechaHora(null)).toBe("—");
     expect(formatearFechaHora("basura")).toBe("—");
+  });
+});
+
+describe("formatearTamano", () => {
+  it("bytes enteros sin decimales", () => {
+    expect(formatearTamano(0)).toBe("0 B");
+    expect(formatearTamano(512)).toBe("512 B");
+    expect(formatearTamano(1023)).toBe("1023 B");
+  });
+
+  it("KB y MB: entero sin decimales, fracción con 1 decimal", () => {
+    expect(formatearTamano(1024)).toBe("1 KB");
+    expect(formatearTamano(1536)).toBe("1.5 KB");
+    expect(formatearTamano(1048576)).toBe("1 MB");
+    expect(formatearTamano(26214400)).toBe("25 MB");
+    expect(formatearTamano(1572864)).toBe("1.5 MB");
+  });
+
+  it("null/negativo/no finito → —", () => {
+    expect(formatearTamano(null)).toBe("—");
+    expect(formatearTamano(undefined)).toBe("—");
+    expect(formatearTamano(-1)).toBe("—");
+    expect(formatearTamano(Number.NaN)).toBe("—");
+    expect(formatearTamano(Number.POSITIVE_INFINITY)).toBe("—");
   });
 });
 

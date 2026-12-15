@@ -9,6 +9,7 @@
  * ya serializado por el backend — no se parsea ningún string de error.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import {
   isPermissionGranted,
   requestPermission,
@@ -17,6 +18,7 @@ import {
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   Alert,
+  Attachment,
   CommandError,
   CpcSettings,
   OutcomeRevision,
@@ -177,6 +179,72 @@ export function moveCard(id: number, columna: string): Promise<PipelineCard> {
 /** Lista las tarjetas del pipeline. Sin argumentos. */
 export function listCards(): Promise<PipelineCard[]> {
   return invoke<PipelineCard[]>("list_cards");
+}
+
+/**
+ * Adjunta un archivo (ruta en el disco del usuario, elegida con el
+ * selector) a una tarjeta. Conversión camelCase → snake_case de Tauri:
+ * `cardId` → `card_id`, `rutaOrigen` → `ruta_origen`.
+ */
+export function attachFile(
+  cardId: number,
+  rutaOrigen: string,
+): Promise<Attachment> {
+  return invoke<Attachment>("attach_file", { cardId, rutaOrigen });
+}
+
+/** Adjuntos de una tarjeta. Arg `cardId` → `card_id` (Rust). */
+export function listAttachments(cardId: number): Promise<Attachment[]> {
+  return invoke<Attachment[]>("list_attachments", { cardId });
+}
+
+/**
+ * Abre un adjunto guardado con la aplicación del sistema (el backend
+ * resuelve y valida la ruta; el frontend solo pasa el id).
+ * Arg `attachmentId` → `attachment_id` (Rust).
+ */
+export function openAttachment(id: number): Promise<void> {
+  return invoke<void>("open_attachment", { attachmentId: id });
+}
+
+/** Quita un adjunto (archivo guardado + fila). `attachmentId` → `attachment_id`. */
+export function deleteAttachment(id: number): Promise<void> {
+  return invoke<void>("delete_attachment", { attachmentId: id });
+}
+
+/**
+ * Abre el selector de archivos para elegir UN adjunto.
+ * Tipos instalados (plugin-dialog 2.9.0): `open()` es genérico y con
+ * `multiple: false` devuelve `Promise<string | null>` (null = cancelado).
+ * Se maneja el retorno como `unknown` de forma defensiva: string → la
+ * ruta; array → el primer string; cualquier otra cosa → null.
+ */
+export async function seleccionarArchivoAdjunto(): Promise<string | null> {
+  const seleccionado: unknown = await open({
+    multiple: false,
+    filters: [
+      {
+        name: "Documentos e imágenes",
+        extensions: [
+          "pdf",
+          "doc",
+          "docx",
+          "xls",
+          "xlsx",
+          "png",
+          "jpg",
+          "jpeg",
+          "txt",
+        ],
+      },
+    ],
+  });
+  if (typeof seleccionado === "string") return seleccionado;
+  if (Array.isArray(seleccionado)) {
+    const primero: unknown = seleccionado[0];
+    return typeof primero === "string" ? primero : null;
+  }
+  return null;
 }
 
 /**

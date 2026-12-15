@@ -14,6 +14,10 @@ import {
 } from "../lib/api";
 import { formatearFechaHora } from "../lib/format";
 import type { Alert, CommandError, CpcSettings } from "../lib/types";
+import {
+  CLASE_BOTON_PRIMARIO,
+  CLASE_BOTON_SECUNDARIO,
+} from "./clases";
 import { StateBanner, type TipoBanner } from "./StateBanner";
 
 interface Aviso {
@@ -58,6 +62,12 @@ export function CpcAlertsView() {
   const [aviso, setAviso] = useState<Aviso | null>(null);
   const [intervaloSel, setIntervaloSel] = useState(60);
   const [maxPaginasInput, setMaxPaginasInput] = useState("3");
+  // Vuelos en curso por acción CRUD: deshabilitan sus propios botones
+  // mientras la mutación (y su recarga) están en curso.
+  const [agregandoCpc, setAgregandoCpc] = useState(false);
+  const [cpcEliminando, setCpcEliminando] = useState<string | null>(null);
+  const [alertaMarcando, setAlertaMarcando] = useState<number | null>(null);
+  const [marcandoTodas, setMarcandoTodas] = useState(false);
   // Guardia de un solo disparo para el efecto de montaje (StrictMode lo
   // ejecutaría dos veces en desarrollo).
   const autoRef = useRef(false);
@@ -75,6 +85,7 @@ export function CpcAlertsView() {
     setAviso(null);
     try {
       const outcome = await checkAlerts();
+      let recargaFallo = false;
       try {
         const [alertsRes, settingsRes] = await Promise.all([
           listAlerts(),
@@ -83,6 +94,7 @@ export function CpcAlertsView() {
         setAlerts(alertsRes);
         aplicarSettings(settingsRes);
       } catch (e) {
+        recargaFallo = true;
         setError(
           aCommandError(
             e,
@@ -91,28 +103,38 @@ export function CpcAlertsView() {
         );
       }
 
+      // Aviso según el outcome (la notificación al SO va siempre que haya
+      // novedades, aunque la recarga haya fallado). Si la recarga falló ya
+      // hay banner de error: NO se muestra también el aviso de outcome.
+      let avisoOutcome: Aviso;
       if (outcome.motivo === "sin_cpc") {
-        setAviso({
+        avisoOutcome = {
           tipo: "info",
           mensaje: "Agrega tus códigos CPC para revisar novedades.",
-        });
+        };
       } else if (outcome.detenido_por !== null) {
         // Parcial: manda el aviso de detención; si algo se encontró, igual
         // se notifica al SO.
         if (outcome.nuevas > 0) void notificarNovedades(outcome.nuevas);
-        setAviso({
+        avisoOutcome = {
           tipo: "aviso",
           mensaje:
             "Revisión parcial: el SERCOP limitó o falló durante la revisión (se guardó lo encontrado hasta ahí). Intenta más tarde.",
-        });
+        };
       } else if (outcome.nuevas > 0) {
-        setAviso({
+        avisoOutcome = {
           tipo: "exito",
           mensaje: `${outcome.nuevas} ${outcome.nuevas === 1 ? "contrato nuevo coincide" : "contratos nuevos coinciden"} con tus CPC.`,
-        });
+        };
         void notificarNovedades(outcome.nuevas);
       } else {
-        setAviso({ tipo: "info", mensaje: "Sin novedades nuevas por ahora." });
+        avisoOutcome = {
+          tipo: "info",
+          mensaje: "Sin novedades nuevas por ahora.",
+        };
+      }
+      if (!recargaFallo) {
+        setAviso(avisoOutcome);
       }
     } catch (e) {
       setError(
@@ -169,6 +191,27 @@ export function CpcAlertsView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  /**
+   * Recarga tras una mutación YA aplicada: si la recarga falla, el aviso no
+   * culpa a la mutación (que sí ocurrió), solo avisa que la lista quedó
+   * sin refrescar. Devuelve true si la recarga aplicó.
+   */
+  async function recargarTrasMutacion<T>(
+    recargar: () => Promise<T>,
+    aplicar: (valor: T) => void,
+  ): Promise<boolean> {
+    try {
+      aplicar(await recargar());
+      return true;
+    } catch {
+      setAviso({
+        tipo: "aviso",
+        mensaje: "La acción se aplicó, pero no se pudo refrescar la lista.",
+      });
+      return false;
+    }
+  }
+
   async function agregarCpc(e: FormEvent<HTMLFormElement>): Promise<void> {
     e.preventDefault();
     const limpio = nuevoCpc.trim();
@@ -177,28 +220,40 @@ export function CpcAlertsView() {
       return;
     }
     setError(null);
+    setAgregandoCpc(true);
     try {
       await addCpc(limpio);
       setNuevoCpc("");
-      setCpcs(await listCpcs());
+      await recargarTrasMutacion(listCpcs, setCpcs);
     } catch (err) {
       setError(aCommandError(err, "No se pudo agregar el CPC. Inténtalo de nuevo."));
+    } finally {
+      setAgregandoCpc(false);
     }
   }
 
   async function eliminarCpc(cpc: string): Promise<void> {
     setError(null);
+    setCpcEliminando(cpc);
     try {
       await removeCpc(cpc);
-      setCpcs(await listCpcs());
+      await recargarTrasMutacion(listCpcs, setCpcs);
     } catch (err) {
       setError(aCommandError(err, "No se pudo eliminar el CPC. Inténtalo de nuevo."));
+    } finally {
+      setCpcEliminando(null);
     }
   }
 
   async function guardarAjustes(): Promise<void> {
-    const maxPaginas = Number(maxPaginasInput);
-    if (!Number.isInteger(maxPaginas)) {
+    const textoPaginas = maxPaginasInput.trim();
+    const maxPaginas = Number(textoPaginas);
+    if (
+      textoPaginas === "" ||
+      !Number.isInteger(maxPaginas) ||
+      maxPaginas < 1 ||
+      maxPaginas > 10
+    ) {
       setError("Revisa el número de páginas por revisión (un entero entre 1 y 10).");
       return;
     }
@@ -222,21 +277,27 @@ export function CpcAlertsView() {
 
   async function marcarLeida(id: number): Promise<void> {
     setError(null);
+    setAlertaMarcando(id);
     try {
       await markAlertRead(id);
-      setAlerts(await listAlerts());
+      await recargarTrasMutacion(listAlerts, setAlerts);
     } catch (err) {
       setError(aCommandError(err, "No se pudo marcar la alerta como leída."));
+    } finally {
+      setAlertaMarcando(null);
     }
   }
 
   async function marcarTodasLeidas(): Promise<void> {
     setError(null);
+    setMarcandoTodas(true);
     try {
       await markAllAlertsRead();
-      setAlerts(await listAlerts());
+      await recargarTrasMutacion(listAlerts, setAlerts);
     } catch (err) {
       setError(aCommandError(err, "No se pudieron marcar las alertas como leídas."));
+    } finally {
+      setMarcandoTodas(false);
     }
   }
 
@@ -266,10 +327,8 @@ export function CpcAlertsView() {
   const claseEtiqueta = "block text-xs font-medium text-slate-600";
   const claseInput =
     "mt-1 rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100";
-  const claseBotonPrimario =
-    "rounded-md bg-emerald-800 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50";
-  const claseBotonSecundario =
-    "rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50";
+  const claseBotonPrimario = CLASE_BOTON_PRIMARIO;
+  const claseBotonSecundario = CLASE_BOTON_SECUNDARIO;
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -319,14 +378,14 @@ export function CpcAlertsView() {
               inputMode="numeric"
               maxLength={9}
               value={nuevoCpc}
-              disabled={cargandoLista || revisando}
+              disabled={cargandoLista || revisando || agregandoCpc}
               onChange={(e) => setNuevoCpc(e.currentTarget.value)}
               className={`${claseInput} w-44 font-mono`}
             />
           </div>
           <button
             type="submit"
-            disabled={cargandoLista || revisando}
+            disabled={cargandoLista || revisando || agregandoCpc}
             className={claseBotonPrimario}
           >
             Agregar
@@ -354,7 +413,7 @@ export function CpcAlertsView() {
                 <button
                   type="button"
                   aria-label={`Eliminar CPC ${cpc}`}
-                  disabled={revisando || cargandoLista}
+                  disabled={revisando || cargandoLista || cpcEliminando !== null}
                   onClick={() => void eliminarCpc(cpc)}
                   className="text-xs font-medium text-slate-600 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-50"
                 >
@@ -440,7 +499,13 @@ export function CpcAlertsView() {
           <h3 className="text-base font-semibold text-slate-900">Novedades</h3>
           <button
             type="button"
-            disabled={!haySinLeer || revisando || cargandoLista}
+            disabled={
+              !haySinLeer ||
+              revisando ||
+              cargandoLista ||
+              marcandoTodas ||
+              alertaMarcando !== null
+            }
             onClick={() => void marcarTodasLeidas()}
             className={claseBotonSecundario}
           >
@@ -492,7 +557,9 @@ export function CpcAlertsView() {
                 {!alert.leida ? (
                   <button
                     type="button"
-                    disabled={revisando}
+                    disabled={
+                      revisando || alertaMarcando !== null || marcandoTodas
+                    }
                     onClick={() => void marcarLeida(alert.id)}
                     className="text-xs font-medium text-emerald-800 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
                   >

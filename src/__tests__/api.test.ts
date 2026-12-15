@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@tauri-apps/plugin-notification", () => ({
   isPermissionGranted: vi.fn(),
@@ -9,6 +10,7 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 }));
 
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   isPermissionGranted,
@@ -20,16 +22,22 @@ import {
   aCommandError,
   abrirEnlace,
   addCpc,
+  attachFile,
   checkAlerts,
+  deleteAttachment,
   getCpcSettings,
   getProcess,
+  listAttachments,
   moveCard,
   notificarNovedades,
+  openAttachment,
   searchProcesses,
+  seleccionarArchivoAdjunto,
   setCpcSettings,
 } from "../lib/api";
 
 const mockInvoke = invoke as unknown as Mock;
+const mockDialogOpen = open as unknown as Mock;
 const mockOpenUrl = openUrl as unknown as Mock;
 const mockIsPermissionGranted = isPermissionGranted as unknown as Mock;
 const mockRequestPermission = requestPermission as unknown as Mock;
@@ -37,6 +45,7 @@ const mockSendNotification = sendNotification as unknown as Mock;
 
 beforeEach(() => {
   mockInvoke.mockReset();
+  mockDialogOpen.mockReset();
   mockOpenUrl.mockReset();
   mockIsPermissionGranted.mockReset();
   mockRequestPermission.mockReset();
@@ -242,6 +251,97 @@ describe("notificarNovedades", () => {
     mockIsPermissionGranted.mockReset();
     mockIsPermissionGranted.mockRejectedValue(new Error("fallo del plugin"));
     await expect(notificarNovedades(2)).resolves.toBeUndefined();
+  });
+});
+
+describe("adjuntos (attach/list/open/delete)", () => {
+  it("attachFile llama a attach_file con { cardId, rutaOrigen }", async () => {
+    const att = { id: 3, card_id: 7, nombre_local: "a.pdf", ruta_relativa: "r", tamano: 10 };
+    mockInvoke.mockResolvedValue(att);
+
+    const result = await attachFile(7, "C:\\docs\\a.pdf");
+
+    expect(result).toEqual(att);
+    expect(mockInvoke).toHaveBeenCalledWith("attach_file", {
+      cardId: 7,
+      rutaOrigen: "C:\\docs\\a.pdf",
+    });
+  });
+
+  it("listAttachments llama a list_attachments con { cardId }", async () => {
+    mockInvoke.mockResolvedValue([]);
+
+    await listAttachments(7);
+
+    expect(mockInvoke).toHaveBeenCalledWith("list_attachments", { cardId: 7 });
+  });
+
+  it("openAttachment llama a open_attachment con { attachmentId }", async () => {
+    mockInvoke.mockResolvedValue(undefined);
+
+    await openAttachment(9);
+
+    expect(mockInvoke).toHaveBeenCalledWith("open_attachment", {
+      attachmentId: 9,
+    });
+  });
+
+  it("deleteAttachment llama a delete_attachment con { attachmentId }", async () => {
+    mockInvoke.mockResolvedValue(undefined);
+
+    await deleteAttachment(9);
+
+    expect(mockInvoke).toHaveBeenCalledWith("delete_attachment", {
+      attachmentId: 9,
+    });
+  });
+});
+
+describe("seleccionarArchivoAdjunto", () => {
+  it("devuelve la ruta string y abre con multiple:false + filtros", async () => {
+    mockDialogOpen.mockResolvedValue("C:\\docs\\contrato.pdf");
+
+    const result = await seleccionarArchivoAdjunto();
+
+    expect(result).toBe("C:\\docs\\contrato.pdf");
+    expect(mockDialogOpen).toHaveBeenCalledTimes(1);
+    expect(mockDialogOpen).toHaveBeenCalledWith({
+      multiple: false,
+      filters: [
+        {
+          name: "Documentos e imágenes",
+          extensions: [
+            "pdf",
+            "doc",
+            "docx",
+            "xls",
+            "xlsx",
+            "png",
+            "jpg",
+            "jpeg",
+            "txt",
+          ],
+        },
+      ],
+    });
+  });
+
+  it("cancelación (null) → null sin lanzar", async () => {
+    mockDialogOpen.mockResolvedValue(null);
+
+    await expect(seleccionarArchivoAdjunto()).resolves.toBeNull();
+  });
+
+  it("retorno en array (defensivo) → primer elemento string", async () => {
+    mockDialogOpen.mockResolvedValue(["C:\\docs\\uno.pdf"]);
+
+    await expect(seleccionarArchivoAdjunto()).resolves.toBe("C:\\docs\\uno.pdf");
+  });
+
+  it("retorno inesperado (objeto) → null", async () => {
+    mockDialogOpen.mockResolvedValue({ paths: ["C:\\x.pdf"] });
+
+    await expect(seleccionarArchivoAdjunto()).resolves.toBeNull();
   });
 });
 

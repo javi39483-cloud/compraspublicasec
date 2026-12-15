@@ -108,6 +108,16 @@ fn validar_columna(columna: &str) -> Result<(), StoreError> {
     }
 }
 
+fn attachment_desde_fila(row: &Row<'_>) -> rusqlite::Result<Attachment> {
+    Ok(Attachment {
+        id: row.get(0)?,
+        card_id: row.get(1)?,
+        nombre_local: row.get(2)?,
+        ruta_relativa: row.get(3)?,
+        tamano: row.get(4)?,
+    })
+}
+
 fn card_desde_fila(row: &Row<'_>) -> rusqlite::Result<PipelineCard> {
     Ok(PipelineCard {
         id: row.get(0)?,
@@ -339,15 +349,30 @@ impl Store {
         let mut rows = stmt.query(params![card_id])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            out.push(Attachment {
-                id: row.get(0)?,
-                card_id: row.get(1)?,
-                nombre_local: row.get(2)?,
-                ruta_relativa: row.get(3)?,
-                tamano: row.get(4)?,
-            });
+            out.push(attachment_desde_fila(row)?);
         }
         Ok(out)
+    }
+
+    /// Devuelve el adjunto por id, o `None` si no existe la fila.
+    pub fn get_attachment(&self, id: i64) -> Result<Option<Attachment>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, card_id, nombre_local, ruta_relativa, tamano FROM attachments WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(attachment_desde_fila(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Borra la fila del adjunto (no toca archivos). Devuelve `true` solo
+    /// si se borró una fila.
+    pub fn delete_attachment(&self, id: i64) -> Result<bool, StoreError> {
+        let afectadas = self
+            .conn
+            .execute("DELETE FROM attachments WHERE id = ?1", params![id])?;
+        Ok(afectadas > 0)
     }
 
     // --- cache de busqueda ---
@@ -525,5 +550,60 @@ mod tests {
         assert_eq!(store.list_attachments(card.id).unwrap().len(), 1);
         // FK violation surfaces as error, not panic:
         assert!(store.add_attachment(99999, "b.pdf", "b.pdf", 1).is_err());
+    }
+
+    #[test]
+    fn adjunto_get_y_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_en(&ruta_temp(&dir)).unwrap();
+        let card = store
+            .create_card("OCID-ADJ", "T", None, "interesado", "", "")
+            .unwrap();
+        // get de id inexistente → None.
+        assert!(store.get_attachment(99999).unwrap().is_none());
+
+        let att = store
+            .add_attachment(
+                card.id,
+                "contrato.pdf",
+                "attachments/1/abc-contrato.pdf",
+                2048,
+            )
+            .unwrap();
+        // add + get roundtrip.
+        let got = store.get_attachment(att.id).unwrap().expect("debe existir");
+        assert_eq!(got, att);
+        assert_eq!(got.card_id, card.id);
+        assert_eq!(got.nombre_local, "contrato.pdf");
+        assert_eq!(got.ruta_relativa, "attachments/1/abc-contrato.pdf");
+        assert_eq!(got.tamano, 2048);
+
+        // delete existente → true y get posterior → None.
+        assert!(store.delete_attachment(att.id).unwrap());
+        assert!(store.get_attachment(att.id).unwrap().is_none());
+        assert!(store.list_attachments(card.id).unwrap().is_empty());
+
+        // delete de id inexistente (ya borrado) → false.
+        assert!(!store.delete_attachment(att.id).unwrap());
+    }
+
+    #[test]
+    fn mover_tarjeta_persiste_tras_reabrir() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = ruta_temp(&dir);
+        let card_id;
+        {
+            let store = Store::open_en(&ruta).unwrap();
+            let card = store
+                .create_card("OCID-MOV", "T", None, "interesado", "", "")
+                .unwrap();
+            card_id = card.id;
+            store.move_card(card.id, "preparando").unwrap();
+        }
+        let store = Store::open_en(&ruta).unwrap();
+        assert_eq!(
+            store.get_card(card_id).unwrap().unwrap().columna,
+            "preparando"
+        );
     }
 }
