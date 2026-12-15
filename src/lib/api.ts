@@ -129,7 +129,7 @@ export async function notificarNovedades(n: number): Promise<void> {
     }
     if (!concedido) return;
     sendNotification({
-      title: "LicitaEC Escritorio",
+      title: "COMPRASPUBLICASEC",
       body:
         n === 1
           ? "1 contrato nuevo coincide con tus CPC."

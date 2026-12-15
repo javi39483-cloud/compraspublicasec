@@ -26,11 +26,11 @@ pub fn run() {
             // importación nunca impide abrir la app.
             match backup::aplicar_pendiente(&dir) {
                 backup::ApplyResult::Aplicado => {
-                    eprintln!("[licitaec] Importación pendiente aplicada al arrancar.");
+                    eprintln!("[compraspublicasec] Importación pendiente aplicada al arrancar.");
                 }
                 backup::ApplyResult::Error(mensaje) => {
                     eprintln!(
-                        "[licitaec] Importación pendiente omitida: {mensaje} Se conserva la información actual."
+                        "[compraspublicasec] Importación pendiente omitida: {mensaje} Se conserva la información actual."
                     );
                     let nanos = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)

@@ -19,7 +19,7 @@ export function Sidebar({ vista, onSelect }: SidebarProps) {
     <aside className="flex w-60 shrink-0 flex-col bg-emerald-950 text-white">
       <div className="border-b border-white/10 px-5 py-5">
         <h1 className="text-lg font-semibold tracking-tight">
-          LicitaEC Escritorio
+          COMPRASPUBLICASEC
         </h1>
         <p className="mt-1 text-xs text-emerald-100/70">
           Tablero técnico de contratación pública

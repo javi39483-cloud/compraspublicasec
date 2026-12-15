@@ -24,8 +24,8 @@ use crate::commands::{
 use crate::store::{COLUMNAS_VALIDAS, ESQUEMA, Store};
 
 const MANIFEST_NOMBRE: &str = "manifest.json";
-const DB_NOMBRE: &str = "licitaec.sqlite3";
-const APP_ID: &str = "licitaec-escritorio";
+const DB_NOMBRE: &str = "compraspublicasec.sqlite3";
+const APP_ID: &str = "compraspublicasec";
 const VERSION_SOPORTADA: u32 = 1;
 /// Tope de bytes SIN comprimir sumados de todas las entradas del ZIP.
 const MAX_ZIP_BYTES: u64 = 500_000_000;
@@ -130,7 +130,7 @@ fn error(codigo: &str, mensaje: &str) -> CommandError {
 fn invalido() -> CommandError {
     error(
         "INVALID_BACKUP",
-        "Este archivo no es un respaldo válido de LicitaEC Escritorio.",
+        "Este archivo no es un respaldo válido de COMPRASPUBLICASEC.",
     )
 }
 
@@ -205,7 +205,7 @@ pub fn exportar(
 ) -> Result<ExportOutcome, CommandError> {
     // (a) Directorio temporal único; la guardia lo borra en TODO retorno.
     let staging = std::env::temp_dir().join(format!(
-        "licitaec-backup-{}-{}",
+        "compraspublicasec-backup-{}-{}",
         std::process::id(),
         nanos()
     ));
@@ -1214,7 +1214,7 @@ fn es_componente_simple(nombre: &str) -> bool {
 /// pone el marcador en cuarentena). No revalida hashes: se validaron al
 /// importar y el staging es privado de la app.
 ///
-/// Intercambio con rollback: la BD viva pasa a `licitaec-preimport-<n>.sqlite3`
+/// Intercambio con rollback: la BD viva pasa a `compraspublicasec-preimport-<n>.sqlite3`
 /// y `attachments/` a `attachments-preimport-<n>` (copias conservadas); si un
 /// rename falla a mitad, se intenta volver todo atrás.
 pub fn aplicar_pendiente(app_data: &Path) -> ApplyResult {
@@ -1257,7 +1257,7 @@ pub fn aplicar_pendiente(app_data: &Path) -> ApplyResult {
     let live_db = app_data.join(DB_NOMBRE);
     let live_atts = app_data.join("attachments");
     let sufijo = nanos();
-    let backup_db = app_data.join(format!("licitaec-preimport-{sufijo}.sqlite3"));
+    let backup_db = app_data.join(format!("compraspublicasec-preimport-{sufijo}.sqlite3"));
     let backup_atts = app_data.join(format!("attachments-preimport-{sufijo}"));
 
     let mut movio_db = false;
@@ -1506,7 +1506,7 @@ mod tests {
             .map(|e| e.path())
             .filter(|p| {
                 p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                    n.starts_with("licitaec-preimport-") && n.ends_with(".sqlite3")
+                    n.starts_with("compraspublicasec-preimport-") && n.ends_with(".sqlite3")
                 })
             })
             .collect();

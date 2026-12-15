@@ -2,7 +2,7 @@
 //!
 //! Seguridad (handoffs del plan):
 //! - La ruta de la BD se construye internamente desde `app_data_dir` del SO
-//!   con el nombre constante `licitaec.sqlite3` (ver [`ruta_bd`]); jamás
+//!   con el nombre constante `compraspublicasec.sqlite3` (ver [`ruta_bd`]); jamás
 //!   desde entrada del frontend o remota.
 //! - Todos los errores del backend se mapean a mensajes genéricos en
 //!   español POR VARIANTE ([`error_sercop_para_frontend`],
@@ -29,7 +29,7 @@ use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, Ser
 use crate::store::{Alert, Attachment, PipelineCard, Store, StoreError};
 
 /// Nombre constante del archivo de BD local (nunca viene del frontend).
-const NOMBRE_BD: &str = "licitaec.sqlite3";
+const NOMBRE_BD: &str = "compraspublicasec.sqlite3";
 
 /// Estado compartido de la app: store SQLite serializado por un mutex y el
 /// cliente SERCOP construido una sola vez sobre ese mismo store.
@@ -65,7 +65,7 @@ impl AppState {
     }
 }
 
-/// Ruta de la BD: `app_data` (del SO) + nombre constante `licitaec.sqlite3`.
+/// Ruta de la BD: `app_data` (del SO) + nombre constante `compraspublicasec.sqlite3`.
 /// Pura y testeable; nunca acepta rutas del frontend.
 pub fn ruta_bd(app_data: &Path) -> PathBuf {
     app_data.join(NOMBRE_BD)
@@ -905,7 +905,7 @@ pub fn validar_destino_export(destino: &Path, app_data: &Path) -> Result<PathBuf
         return Err(error_destino_export());
     }
     let nombre_txt = nombre_archivo.to_string_lossy();
-    if nombre_txt.starts_with("licitaec-preimport-")
+    if nombre_txt.starts_with("compraspublicasec-preimport-")
         || nombre_txt.starts_with("attachments-preimport-")
     {
         return Err(error_destino_export());
@@ -1048,14 +1048,14 @@ mod tests {
     #[test]
     fn ruta_bd_usa_nombre_constante() {
         let p = ruta_bd(Path::new("datos-app"));
-        assert_eq!(p, Path::new("datos-app").join("licitaec.sqlite3"));
-        assert_eq!(p.file_name().unwrap().to_str().unwrap(), "licitaec.sqlite3");
+        assert_eq!(p, Path::new("datos-app").join("compraspublicasec.sqlite3"));
+        assert_eq!(p.file_name().unwrap().to_str().unwrap(), "compraspublicasec.sqlite3");
     }
 
     #[test]
     fn app_data_es_padre_de_la_bd() {
         let dir = tempfile::tempdir().unwrap();
-        let ruta = dir.path().join("licitaec.sqlite3");
+        let ruta = dir.path().join("compraspublicasec.sqlite3");
         let state = AppState::desde_ruta_bd(&ruta).unwrap();
         assert_eq!(state.app_data, dir.path());
     }
@@ -1458,7 +1458,7 @@ mod tests {
         // Padre inexistente (no se crea).
         es_invalido(&dir.path().join("no-existe").join("respaldo.zip"));
         // La BD viva y el marcador jamás son destino.
-        es_invalido(&app_data.join("licitaec.sqlite3"));
+        es_invalido(&app_data.join("compraspublicasec.sqlite3"));
         es_invalido(&app_data.join("pending-import.json"));
         // Dentro de attachments/ o del staging de importación.
         es_invalido(&app_data.join("attachments").join("respaldo.zip"));
@@ -1469,7 +1469,7 @@ mod tests {
                 .join("respaldo.zip"),
         );
         // Nombres de copias preimportación.
-        es_invalido(&salida.join("licitaec-preimport-123.zip"));
+        es_invalido(&salida.join("compraspublicasec-preimport-123.zip"));
         es_invalido(&salida.join("attachments-preimport-123.zip"));
 
         // Destino válido: padre existente + .zip → ruta normalizada.

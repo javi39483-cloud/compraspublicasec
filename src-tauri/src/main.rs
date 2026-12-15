@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    licitaec_escritorio_lib::run()
+    compraspublicasec_lib::run()
 }

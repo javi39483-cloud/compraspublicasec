@@ -33,13 +33,13 @@ const INTERVALOS_BASE: readonly { valor: number; etiqueta: string }[] = [
   { valor: 720, etiqueta: "12 horas" },
 ];
 
-/** Nombre sugerido del respaldo: `licitaec-respaldo-aaaammdd-hhmm.zip` (hora local). */
+/** Nombre sugerido del respaldo: `compraspublicasec-respaldo-aaaammdd-hhmm.zip` (hora local). */
 function nombreSugeridoRespaldo(): string {
   const ahora = new Date();
   const dos = (n: number): string => String(n).padStart(2, "0");
   const fecha = `${ahora.getFullYear()}${dos(ahora.getMonth() + 1)}${dos(ahora.getDate())}`;
   const hora = `${dos(ahora.getHours())}${dos(ahora.getMinutes())}`;
-  return `licitaec-respaldo-${fecha}-${hora}.zip`;
+  return `compraspublicasec-respaldo-${fecha}-${hora}.zip`;
 }
 
 /**

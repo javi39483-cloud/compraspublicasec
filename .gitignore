@@ -21,7 +21,7 @@ dist-ssr
 *.sln
 *.sw?
 
-# LicitaEC Escritorio
+# COMPRASPUBLICASEC
 node_modules/
 dist/
 *.sqlite3

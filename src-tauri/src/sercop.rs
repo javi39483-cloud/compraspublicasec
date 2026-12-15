@@ -54,7 +54,7 @@ pub(crate) const MAX_BYTES_PROD: usize = 5_000_000;
 
 const TTL_PROD: Duration = Duration::from_secs(300);
 const TIMEOUT_HTTP: Duration = Duration::from_secs(30);
-const USER_AGENT: &str = "LicitaEC-Escritorio/0.1";
+const USER_AGENT: &str = "COMPRASPUBLICASEC/0.1";
 
 // ---------------------------------------------------------------------------
 // Tipos de dominio

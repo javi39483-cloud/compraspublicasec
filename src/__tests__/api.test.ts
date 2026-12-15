@@ -217,7 +217,7 @@ describe("notificarNovedades", () => {
     expect(mockRequestPermission).not.toHaveBeenCalled();
     expect(mockSendNotification).toHaveBeenCalledTimes(1);
     expect(mockSendNotification).toHaveBeenCalledWith({
-      title: "LicitaEC Escritorio",
+      title: "COMPRASPUBLICASEC",
       body: "1 contrato nuevo coincide con tus CPC.",
     });
   });
@@ -234,7 +234,7 @@ describe("notificarNovedades", () => {
       title: string;
       body: string;
     };
-    expect(arg.title).toBe("LicitaEC Escritorio");
+    expect(arg.title).toBe("COMPRASPUBLICASEC");
     expect(arg.body).toContain("3");
     expect(arg.body).toContain("contratos nuevos coinciden con tus CPC.");
   });
@@ -381,7 +381,7 @@ describe("respaldo (export/import/info/reiniciar)", () => {
   it("getInfoLocal llama a get_info_local sin argumentos", async () => {
     const info = {
       app_data: "C:\\datos",
-      ruta_bd: "C:\\datos\\licitaec.sqlite3",
+      ruta_bd: "C:\\datos\\compraspublicasec.sqlite3",
       tamano_bd_bytes: 4096,
       tarjetas: 3,
       adjuntos: 2,
@@ -408,12 +408,12 @@ describe("selectores de respaldo", () => {
   it("seleccionarDestinoRespaldo devuelve la ruta string de save con filtros zip", async () => {
     mockDialogSave.mockResolvedValue("C:\\respaldo.zip");
 
-    const result = await seleccionarDestinoRespaldo("licitaec-respaldo.zip");
+    const result = await seleccionarDestinoRespaldo("compraspublicasec-respaldo.zip");
 
     expect(result).toBe("C:\\respaldo.zip");
     expect(mockDialogSave).toHaveBeenCalledTimes(1);
     expect(mockDialogSave).toHaveBeenCalledWith({
-      defaultPath: "licitaec-respaldo.zip",
+      defaultPath: "compraspublicasec-respaldo.zip",
       filters: [{ name: "Respaldo ZIP", extensions: ["zip"] }],
     });
   });
@@ -422,7 +422,7 @@ describe("selectores de respaldo", () => {
     mockDialogSave.mockResolvedValue(null);
 
     await expect(
-      seleccionarDestinoRespaldo("licitaec-respaldo.zip"),
+      seleccionarDestinoRespaldo("compraspublicasec-respaldo.zip"),
     ).resolves.toBeNull();
   });
 

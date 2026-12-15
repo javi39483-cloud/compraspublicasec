@@ -1,8 +1,8 @@
-# LicitaEC Escritorio — diseño (app gratuita, multiplataforma)
+# COMPRASPUBLICASEC — diseño (app gratuita, multiplataforma)
 
 - Fecha: 2026-12-15
 - Estado: aprobada por el usuario en brainstorming (Parte 1 corregida y Parte 2)
-- Nombre provisional: "LicitaEC Escritorio" (app nueva; verificar marca/disponibilidad antes de distribuir)
+- Nombre: "COMPRASPUBLICASEC" (renombrada desde el nombre provisional "LicitaEC Escritorio" el 2026-12-15; verificar marca/disponibilidad antes de distribuir)
 
 ## 1. Contexto verificado
 

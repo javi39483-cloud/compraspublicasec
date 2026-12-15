@@ -1,4 +1,4 @@
-# LicitaEC Escritorio
+# COMPRASPUBLICASEC
 
 Aplicación de escritorio gratuita para Windows, Linux y macOS que ayuda a
 consultar y preparar trabajo sobre contrataciones públicas del Ecuador desde
@@ -41,19 +41,19 @@ abrirlas. Esto es esperado en esta etapa. Descargá el artefacto de tu sistema
 desde las acciones (Actions) del repositorio:
 
 - **Windows:** descargá el instalador `.exe` (NSIS) del artefacto
-  `licitaec-escritorio-windows` y ejecutalo. Si aparece SmartScreen
+  `compraspublicasec-windows` y ejecutalo. Si aparece SmartScreen
   («Windows protegió tu PC»), elegí **«Más información» → «Ejecutar de todas
   formas»** solo si descargaste la aplicación desde esta fuente oficial.
   Requiere WebView2; el instalador lo descarga si falta en tu equipo.
-- **macOS:** descargá el `.dmg` del artefacto `licitaec-escritorio-macos`,
+- **macOS:** descargá el `.dmg` del artefacto `compraspublicasec-macos`,
   abrilo y arrastrá la aplicación a **Aplicaciones**. Es un binario
   universal (Intel y Apple Silicon), sin firma ni notarización de Apple:
   la primera vez abrila con clic derecho → **«Abrir»** (o permitila desde
   **Ajustes del Sistema → Privacidad y Seguridad**).
-- **Linux:** descargá el artefacto `licitaec-escritorio-ubuntu` y **extraé
+- **Linux:** descargá el artefacto `compraspublicasec-ubuntu` y **extraé
   primero el ZIP**: adentro están los archivos del bundle con nombres
   generados automáticamente según la versión y la arquitectura (por ejemplo
-  `LicitaEC Escritorio_<versión>_amd64.AppImage` o `..._amd64.deb`;
+  `COMPRASPUBLICASEC_<versión>_amd64.AppImage` o `..._amd64.deb`;
   sustituí `archivo.AppImage`/`archivo.deb` de estos ejemplos por el nombre
   real del archivo extraído). El AppImage se ejecuta con
   `chmod +x archivo.AppImage` (y lo corrés con doble clic o desde la
@@ -90,4 +90,4 @@ cargo check --manifest-path src-tauri/Cargo.toml
 
 ## Licencia
 
-MIT — ver `LICENSE`. Copyright 2026 LicitaEC Escritorio contributors.
+MIT — ver `LICENSE`. Copyright 2026 COMPRASPUBLICASEC contributors.
