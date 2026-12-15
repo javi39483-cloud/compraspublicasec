@@ -601,20 +601,17 @@ pub fn validar_e_instalar_staging(
         return Err(invalido());
     }
 
-    // Reemplazo de un pendiente anterior: se quita su staging y marcador
-    // ANTES de crear el nuevo (solo si el ZIP nuevo ya pareo bien hasta aquí).
+    // Pendiente anterior: SOLO se captura su id de staging. No se borra
+    // nada todavía: si el ZIP nuevo falla en cualquier paso posterior
+    // (hashes, validación de BD, escritura del marcador), el pendiente
+    // previo —ya validado— debe sobrevivir intacto. Su staging se elimina
+    // recién DESPUÉS de que el marcador nuevo quedó instalado (rename).
     let marcador = app_data.join("pending-import.json");
-    if marcador.exists() {
-        if let Ok(texto) = fs::read_to_string(&marcador) {
-            if let Ok(previo) = serde_json::from_str::<PendingImport>(&texto) {
-                if es_componente_simple(&previo.staging) {
-                    let _ =
-                        fs::remove_dir_all(app_data.join("imports-staging").join(&previo.staging));
-                }
-            }
-        }
-        let _ = fs::remove_file(&marcador);
-    }
+    let previo_staging: Option<String> = fs::read_to_string(&marcador)
+        .ok()
+        .and_then(|texto| serde_json::from_str::<PendingImport>(&texto).ok())
+        .filter(|previo| es_componente_simple(&previo.staging))
+        .map(|previo| previo.staging);
 
     // (c) Staging nuevo: extraer + verificar hashes + validar la BD.
     let id_staging = format!("{}", nanos());
@@ -631,7 +628,7 @@ pub fn validar_e_instalar_staging(
 
     // (e) Marcador atómico (tmp + rename): solo tras validar todo.
     let pendiente = PendingImport {
-        staging: id_staging,
+        staging: id_staging.clone(),
         creado_en: manifiesto.creada_en.clone(),
     };
     let tmp = app_data.join("pending-import.json.tmp");
@@ -641,9 +638,20 @@ pub fn validar_e_instalar_staging(
     )
     .and_then(|()| fs::rename(&tmp, &marcador));
     if tmp_ok.is_err() {
+        // Falla al instalar el marcador: se limpia SOLO lo nuevo (tmp y el
+        // staging recién creado); el marcador y staging previos quedan
+        // intactos (el rename no ocurrió o no reemplazó).
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_dir_all(&staging_root);
         return Err(error_local());
+    }
+
+    // Recién con el marcador nuevo EN SU LUGAR se retira el staging del
+    // pendiente anterior (best effort: un huérfano aquí es inofensivo).
+    if let Some(previo) = &previo_staging {
+        if *previo != id_staging {
+            let _ = fs::remove_dir_all(app_data.join("imports-staging").join(previo));
+        }
     }
     Ok(outcome)
 }
@@ -1003,6 +1011,75 @@ mod tests {
         let err = validar_e_instalar_staging(&zip_path, &app_data).unwrap_err();
         assert_eq!(err.codigo, "INVALID_BACKUP");
         assert!(!app_data.join("pending-import.json").exists());
+    }
+
+    /// Regresión: un import nuevo que FALLA (sha) no debe destruir un
+    /// pendiente ya validado; y el siguiente import exitoso sí lo reemplaza
+    /// (marcador nuevo + staging anterior eliminado, solo tras el rename).
+    #[test]
+    fn import_fallido_conserva_pendiente_previo_y_exito_lo_reemplaza() {
+        // Fuente A → ZIP válido, validado en el destino.
+        let dir_a = tempfile::tempdir().unwrap();
+        let (app_data_a, _, _) = crear_app_data(&dir_a, "Origen A");
+        let store_a = Store::open_en(&app_data_a.join(DB_NOMBRE)).unwrap();
+        let zip_a = dir_a.path().join("a.zip");
+        exportar(&store_a, &app_data_a, &zip_a).unwrap();
+
+        let dir_dest = tempfile::tempdir().unwrap();
+        let (app_dest, _, _) = crear_app_data(&dir_dest, "Destino");
+        let marcador = app_dest.join("pending-import.json");
+        let leer_marcador = |app: &Path| -> PendingImport {
+            serde_json::from_str(&fs::read_to_string(app.join("pending-import.json")).unwrap())
+                .unwrap()
+        };
+
+        validar_e_instalar_staging(&zip_a, &app_dest).unwrap();
+        let texto_a = fs::read_to_string(&marcador).unwrap();
+        let previo_a = leer_marcador(&app_dest);
+        let staging_a = app_dest.join("imports-staging").join(&previo_a.staging);
+        assert!(staging_a.is_dir(), "staging A recién validado debe existir");
+
+        // ZIP B con sha corrupto (mismo crafting que el test de sha): debe
+        // fallar SIN tocar el marcador ni el staging A.
+        let zip_b = dir_dest.path().join("b.zip");
+        let manifiesto_b = manifest_json(1, &"00".repeat(32), 9);
+        escribir_zip(
+            &zip_b,
+            &[
+                (DB_NOMBRE, b"123456789"),
+                (MANIFEST_NOMBRE, manifiesto_b.as_bytes()),
+            ],
+        )
+        .unwrap();
+        let err = validar_e_instalar_staging(&zip_b, &app_dest).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_BACKUP");
+        assert_eq!(
+            fs::read_to_string(&marcador).unwrap(),
+            texto_a,
+            "el marcador previo debe quedar intacto tras un import fallido"
+        );
+        assert!(
+            staging_a.is_dir(),
+            "el staging previo debe sobrevivir a un import fallido"
+        );
+
+        // Fuente C (contenido distinto) → ZIP válido: reemplaza el
+        // pendiente; el staging A se elimina solo tras instalar el nuevo.
+        let dir_c = tempfile::tempdir().unwrap();
+        let (app_data_c, _, _) = crear_app_data(&dir_c, "Origen C distinto");
+        let store_c = Store::open_en(&app_data_c.join(DB_NOMBRE)).unwrap();
+        let zip_c = dir_c.path().join("c.zip");
+        exportar(&store_c, &app_data_c, &zip_c).unwrap();
+
+        validar_e_instalar_staging(&zip_c, &app_dest).unwrap();
+        let previo_c = leer_marcador(&app_dest);
+        assert_ne!(previo_c.staging, previo_a.staging);
+        let staging_c = app_dest.join("imports-staging").join(&previo_c.staging);
+        assert!(staging_c.is_dir(), "staging C debe existir");
+        assert!(
+            !staging_a.exists(),
+            "el staging A debe eliminarse tras reemplazar el pendiente"
+        );
     }
 
     #[test]
