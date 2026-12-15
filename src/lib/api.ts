@@ -9,10 +9,17 @@
  * ya serializado por el backend — no se parsea ningún string de error.
  */
 import { invoke } from "@tauri-apps/api/core";
+import {
+  isPermissionGranted,
+  requestPermission,
+  sendNotification,
+} from "@tauri-apps/plugin-notification";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   Alert,
   CommandError,
+  CpcSettings,
+  OutcomeRevision,
   PipelineCard,
   RecordOutcome,
   SearchOutcome,
@@ -72,6 +79,60 @@ export function markAlertRead(id: number): Promise<void> {
 /** Marca todas las alertas como leídas. Sin argumentos. */
 export function markAllAlertsRead(): Promise<void> {
   return invoke<void>("mark_all_alerts_read");
+}
+
+/** Ajustes de revisión vigentes. Sin argumentos. */
+export function getCpcSettings(): Promise<CpcSettings> {
+  return invoke<CpcSettings>("get_cpc_settings");
+}
+
+/**
+ * Actualiza los ajustes de revisión. Conversión verificada: Tauri mapea las
+ * claves camelCase JS → snake_case Rust (`maxPaginas` → `max_paginas`,
+ * `intervaloMinutos` → `intervalo_minutos`, igual que `montoUsd` →
+ * `monto_usd` en las tarjetas). Lo omitido se envía como `null` explícito y
+ * el backend conserva el valor vigente.
+ */
+export function setCpcSettings(input: {
+  maxPaginas?: number;
+  intervaloMinutos?: number;
+}): Promise<CpcSettings> {
+  return invoke<CpcSettings>("set_cpc_settings", {
+    maxPaginas: input.maxPaginas ?? null,
+    intervaloMinutos: input.intervaloMinutos ?? null,
+  });
+}
+
+/** Revisa el SERCOP en busca de novedades CPC. Sin argumentos. */
+export function checkAlerts(): Promise<OutcomeRevision> {
+  return invoke<OutcomeRevision>("check_alerts");
+}
+
+/**
+ * Notificación del SO si hay novedades. Flujo del plugin v2 (tipos 2.8.1):
+ * `isPermissionGranted(): Promise<boolean>`; si es falso,
+ * `requestPermission(): Promise<NotificationPermission>` y solo se envía si
+ * resuelve `"granted"`; `sendNotification({ title, body }): void` (síncrono,
+ * NO devuelve promesa). Cualquier error se traga en silencio: una
+ * notificación jamás rompe el flujo de la revisión.
+ */
+export async function notificarNovedades(n: number): Promise<void> {
+  try {
+    let concedido = await isPermissionGranted();
+    if (!concedido) {
+      concedido = (await requestPermission()) === "granted";
+    }
+    if (!concedido) return;
+    sendNotification({
+      title: "LicitaEC Escritorio",
+      body:
+        n === 1
+          ? "1 contrato nuevo coincide con tus CPC."
+          : `${n} contratos nuevos coinciden con tus CPC.`,
+    });
+  } catch {
+    return;
+  }
 }
 
 /**

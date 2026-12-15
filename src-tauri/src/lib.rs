@@ -1,3 +1,4 @@
+pub mod alerts;
 pub mod commands;
 pub mod cpc;
 pub mod sercop;
@@ -10,6 +11,7 @@ use tauri::Manager;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // La ruta de la BD se construye internamente: app_data_dir del SO
             // + nombre constante (ver commands::ruta_bd). Jamás proviene del
@@ -33,6 +35,9 @@ pub fn run() {
             commands::list_alerts,
             commands::mark_alert_read,
             commands::mark_all_alerts_read,
+            commands::check_alerts,
+            commands::get_cpc_settings,
+            commands::set_cpc_settings,
             commands::create_card,
             commands::update_card,
             commands::move_card,

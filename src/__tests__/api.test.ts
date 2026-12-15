@@ -2,25 +2,45 @@ import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
+vi.mock("@tauri-apps/plugin-notification", () => ({
+  isPermissionGranted: vi.fn(),
+  requestPermission: vi.fn(),
+  sendNotification: vi.fn(),
+}));
 
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import {
+  isPermissionGranted,
+  requestPermission,
+  sendNotification,
+} from "@tauri-apps/plugin-notification";
 import {
   PORTAL_OFICIAL,
   aCommandError,
   abrirEnlace,
   addCpc,
+  checkAlerts,
+  getCpcSettings,
   getProcess,
   moveCard,
+  notificarNovedades,
   searchProcesses,
+  setCpcSettings,
 } from "../lib/api";
 
 const mockInvoke = invoke as unknown as Mock;
 const mockOpenUrl = openUrl as unknown as Mock;
+const mockIsPermissionGranted = isPermissionGranted as unknown as Mock;
+const mockRequestPermission = requestPermission as unknown as Mock;
+const mockSendNotification = sendNotification as unknown as Mock;
 
 beforeEach(() => {
   mockInvoke.mockReset();
   mockOpenUrl.mockReset();
+  mockIsPermissionGranted.mockReset();
+  mockRequestPermission.mockReset();
+  mockSendNotification.mockReset();
 });
 
 describe("searchProcesses", () => {
@@ -108,6 +128,120 @@ describe("abrirEnlace", () => {
     await expect(abrirEnlace(PORTAL_OFICIAL)).rejects.toThrow(
       "permission denied",
     );
+  });
+});
+
+describe("checkAlerts", () => {
+  it("llama a check_alerts sin argumentos y resuelve el outcome", async () => {
+    const outcome = {
+      nuevas: 2,
+      revisados: 5,
+      motivo: null,
+      detenido_por: null,
+    };
+    mockInvoke.mockResolvedValue(outcome);
+
+    const result = await checkAlerts();
+
+    expect(result).toEqual(outcome);
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(mockInvoke).toHaveBeenCalledWith("check_alerts");
+  });
+});
+
+describe("cpc settings", () => {
+  it("getCpcSettings llama a get_cpc_settings sin argumentos", async () => {
+    const settings = {
+      max_paginas: 3,
+      intervalo_minutos: 60,
+      ultima_revision: null,
+    };
+    mockInvoke.mockResolvedValue(settings);
+
+    const result = await getCpcSettings();
+
+    expect(result).toEqual(settings);
+    expect(mockInvoke).toHaveBeenCalledWith("get_cpc_settings");
+  });
+
+  it("setCpcSettings envía camelCase con null explícito en lo omitido", async () => {
+    const settings = {
+      max_paginas: 5,
+      intervalo_minutos: 60,
+      ultima_revision: null,
+    };
+    mockInvoke.mockResolvedValue(settings);
+
+    const result = await setCpcSettings({ maxPaginas: 5 });
+
+    expect(result).toEqual(settings);
+    // Tauri mapea `maxPaginas`/`intervaloMinutos` (JS) → `max_paginas`/
+    // `intervalo_minutos` (Rust); lo omitido va como null explícito.
+    expect(mockInvoke).toHaveBeenCalledWith("set_cpc_settings", {
+      maxPaginas: 5,
+      intervaloMinutos: null,
+    });
+
+    mockInvoke.mockClear();
+    await setCpcSettings({ maxPaginas: 2, intervaloMinutos: 120 });
+    expect(mockInvoke).toHaveBeenCalledWith("set_cpc_settings", {
+      maxPaginas: 2,
+      intervaloMinutos: 120,
+    });
+  });
+});
+
+describe("notificarNovedades", () => {
+  it("con permiso concedido envía (singular) sin pedir permiso", async () => {
+    mockIsPermissionGranted.mockResolvedValue(true);
+
+    await notificarNovedades(1);
+
+    expect(mockRequestPermission).not.toHaveBeenCalled();
+    expect(mockSendNotification).toHaveBeenCalledTimes(1);
+    expect(mockSendNotification).toHaveBeenCalledWith({
+      title: "LicitaEC Escritorio",
+      body: "1 contrato nuevo coincide con tus CPC.",
+    });
+  });
+
+  it("sin permiso lo pide y envía solo si la solicitud concede (plural)", async () => {
+    mockIsPermissionGranted.mockResolvedValue(false);
+    mockRequestPermission.mockResolvedValue("granted");
+
+    await notificarNovedades(3);
+
+    expect(mockRequestPermission).toHaveBeenCalledTimes(1);
+    expect(mockSendNotification).toHaveBeenCalledTimes(1);
+    const arg = mockSendNotification.mock.calls[0]?.[0] as {
+      title: string;
+      body: string;
+    };
+    expect(arg.title).toBe("LicitaEC Escritorio");
+    expect(arg.body).toContain("3");
+    expect(arg.body).toContain("contratos nuevos coinciden con tus CPC.");
+  });
+
+  it("si la solicitud es denegada no envía nada", async () => {
+    mockIsPermissionGranted.mockResolvedValue(false);
+    mockRequestPermission.mockResolvedValue("denied");
+
+    await notificarNovedades(2);
+
+    expect(mockSendNotification).not.toHaveBeenCalled();
+  });
+
+  it("traga cualquier error de notificación sin romper el flujo", async () => {
+    mockIsPermissionGranted.mockResolvedValue(true);
+    mockSendNotification.mockImplementation(() => {
+      throw new Error("sin notificaciones");
+    });
+
+    await expect(notificarNovedades(2)).resolves.toBeUndefined();
+
+    mockIsPermissionGranted.mockReset();
+    mockIsPermissionGranted.mockRejectedValue(new Error("fallo del plugin"));
+    await expect(notificarNovedades(2)).resolves.toBeUndefined();
   });
 });
 

@@ -17,9 +17,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::alerts::{
+    ConfigRevision, OutcomeRevision, SETTING_INTERVALO, SETTING_MAX_PAGINAS, SETTING_ULTIMA,
+};
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
 use crate::store::{Alert, PipelineCard, Store, StoreError};
 
@@ -228,6 +231,90 @@ pub fn mark_alert_read(state: State<'_, AppState>, id: i64) -> Result<(), Comman
 #[tauri::command]
 pub fn mark_all_alerts_read(state: State<'_, AppState>) -> Result<(), CommandError> {
     con_store(&state, |s| s.mark_all_alerts_read())
+}
+
+// ---------------------------------------------------------------------------
+// Revisión de novedades por CPC (Task 7)
+// ---------------------------------------------------------------------------
+
+/// Ajustes de la revisión automática/manual de novedades.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpcSettings {
+    pub max_paginas: u32,
+    pub intervalo_minutos: u32,
+    pub ultima_revision: Option<String>,
+}
+
+/// Parsea un setting numérico de forma tolerante: ausencia o texto no
+/// numérico → `None` (luego `acotar_config` aplica el defecto).
+fn parse_u32_leniente(valor: Option<String>) -> Option<u32> {
+    valor.and_then(|v| v.trim().parse::<u32>().ok())
+}
+
+/// Lee los tres settings de revisión con UN lock breve (nunca sobre await)
+/// y los acota a los rangos válidos.
+fn settings_actuales(state: &AppState) -> Result<CpcSettings, CommandError> {
+    let (max_crudo, intervalo_crudo, ultima) = con_store(state, |s| {
+        Ok((
+            s.get_setting(SETTING_MAX_PAGINAS)?,
+            s.get_setting(SETTING_INTERVALO)?,
+            s.get_setting(SETTING_ULTIMA)?,
+        ))
+    })?;
+    let cfg = crate::alerts::acotar_config(
+        parse_u32_leniente(max_crudo),
+        parse_u32_leniente(intervalo_crudo),
+    );
+    Ok(CpcSettings {
+        max_paginas: cfg.max_paginas,
+        intervalo_minutos: cfg.intervalo_minutos,
+        ultima_revision: ultima,
+    })
+}
+
+/// Revisa el SERCOP en busca de novedades que calcen con los CPC del
+/// usuario. Los fallos del SERCOP NO son `Err`: vuelven como
+/// `Ok(OutcomeRevision { detenido_por: Some(..) })` parcial (ver
+/// `alerts::revisar_novedades`); solo un fallo local de store es `Err`.
+#[tauri::command]
+pub async fn check_alerts(state: State<'_, AppState>) -> Result<OutcomeRevision, CommandError> {
+    // Settings leídos con lock breve ANTES del await de red.
+    let actuales = settings_actuales(&state)?;
+    let cfg = ConfigRevision {
+        max_paginas: actuales.max_paginas,
+        intervalo_minutos: actuales.intervalo_minutos,
+    };
+    crate::alerts::revisar_novedades(&state.client, &state.store, &cfg, chrono::Utc::now())
+        .await
+        .map_err(error_store_para_frontend)
+}
+
+/// Devuelve los ajustes de revisión vigentes (acotados) y la marca de la
+/// última revisión tal cual está guardada (`None` si nunca se revisó).
+#[tauri::command]
+pub fn get_cpc_settings(state: State<'_, AppState>) -> Result<CpcSettings, CommandError> {
+    settings_actuales(&state)
+}
+
+/// Actualiza los ajustes de revisión: `Some` reemplaza, `None` conserva el
+/// valor vigente. Persiste ambos valores ya acotados y devuelve el estado
+/// resultante.
+#[tauri::command]
+pub fn set_cpc_settings(
+    state: State<'_, AppState>,
+    max_paginas: Option<u32>,
+    intervalo_minutos: Option<u32>,
+) -> Result<CpcSettings, CommandError> {
+    let actuales = settings_actuales(&state)?;
+    let cfg = crate::alerts::acotar_config(
+        Some(max_paginas.unwrap_or(actuales.max_paginas)),
+        Some(intervalo_minutos.unwrap_or(actuales.intervalo_minutos)),
+    );
+    con_store(&state, |s| {
+        s.set_setting(SETTING_MAX_PAGINAS, &cfg.max_paginas.to_string())?;
+        s.set_setting(SETTING_INTERVALO, &cfg.intervalo_minutos.to_string())
+    })?;
+    settings_actuales(&state)
 }
 
 // ---------------------------------------------------------------------------

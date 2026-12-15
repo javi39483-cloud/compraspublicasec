@@ -95,6 +95,21 @@ export interface Alert {
   creada_en: string;
 }
 
+/** Ajustes de la revisión de novedades por CPC (espejo de `CpcSettings` Rust). */
+export interface CpcSettings {
+  max_paginas: number;
+  intervalo_minutos: number;
+  ultima_revision: string | null;
+}
+
+/** Resultado de una revisión de novedades (espejo de `OutcomeRevision` Rust). */
+export interface OutcomeRevision {
+  nuevas: number;
+  revisados: number;
+  motivo: string | null;
+  detenido_por: string | null;
+}
+
 /** Fila de adjunto de una tarjeta (solo metadatos; sin comandos en esta fase). */
 export interface Attachment {
   id: number;
