@@ -209,6 +209,7 @@ export function PipelineView() {
                         key={card.id}
                         card={card}
                         moviendo={moviendoId === card.id}
+                        hayMovimiento={moviendoId !== null}
                         arrastrando={arrastrandoId === card.id}
                         onDragStart={(e) => {
                           setArrastrandoId(card.id);
@@ -252,6 +253,7 @@ export function PipelineView() {
 interface TarjetaKanbanProps {
   card: PipelineCard;
   moviendo: boolean;
+  hayMovimiento: boolean;
   arrastrando: boolean;
   onDragStart: (e: DragEvent<HTMLElement>) => void;
   onDragEnd: () => void;
@@ -261,6 +263,7 @@ interface TarjetaKanbanProps {
 function TarjetaKanban({
   card,
   moviendo,
+  hayMovimiento,
   arrastrando,
   onDragStart,
   onDragEnd,
@@ -268,7 +271,7 @@ function TarjetaKanban({
 }: TarjetaKanbanProps) {
   return (
     <article
-      draggable={!moviendo}
+      draggable={!hayMovimiento}
       onDragStart={onDragStart}
       onDragEnd={onDragEnd}
       className={`rounded-lg border border-slate-200 bg-white p-3 shadow-sm ${
@@ -393,6 +396,10 @@ function PipelineCardModal({ tarjeta, onClose, onSaved }: ModalProps) {
 
   async function guardar(e: FormEvent<HTMLFormElement>): Promise<void> {
     e.preventDefault();
+    if (titulo.trim() === "") {
+      setError("El título no puede estar vacío.");
+      return;
+    }
     const textoMonto = montoTexto.trim();
     let montoUsd: number | null = null;
     if (textoMonto !== "") {
@@ -545,6 +552,7 @@ function PipelineCardModal({ tarjeta, onClose, onSaved }: ModalProps) {
               <input
                 id="pipeline-titulo"
                 type="text"
+                required
                 value={titulo}
                 disabled={guardando}
                 onChange={(e) => setTitulo(e.currentTarget.value)}
