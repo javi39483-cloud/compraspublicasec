@@ -113,6 +113,10 @@ pub struct ItemProceso {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcesoDetalle {
     pub ocid: String,
+    /// Código del proceso (`tender.id`, p. ej. `CE-20260002969199-2455`).
+    /// El payload NO trae URL por proceso: el `uri` raíz es el portal
+    /// genérico de datos abiertos.
+    pub codigo_proceso: Option<String>,
     pub titulo: Option<String>,
     pub entidad: Option<String>,
     pub entidad_ruc: Option<String>,
@@ -851,6 +855,7 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
 
     Ok(ProcesoDetalle {
         ocid: texto(release.get("ocid")).unwrap_or_else(|| ocid_pedido.to_string()),
+        codigo_proceso: tender.and_then(|t| texto_en(t, &["id"])),
         titulo: tender
             .and_then(|t| texto_en(t, &["title"]))
             .or_else(|| texto(release.get("title"))),
@@ -1236,6 +1241,7 @@ mod tests {
             Some("MINISTERIO DE SALUD PUBLICA MATRIZ")
         );
         assert_eq!(d.entidad_ruc.as_deref(), Some("1760001120001"));
+        assert_eq!(d.codigo_proceso.as_deref(), Some("CE-20260002969199-2455"));
         assert_eq!(d.metodo.as_deref(), Some("direct"));
         assert_eq!(d.estado.as_deref(), Some("complete"));
         assert_eq!(d.monto_usd, Some(103723.2));

@@ -9,6 +9,7 @@
  * ya serializado por el backend — no se parsea ningún string de error.
  */
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   Alert,
   PipelineCard,
@@ -114,4 +115,21 @@ export function moveCard(id: number, columna: string): Promise<PipelineCard> {
 /** Lista las tarjetas del pipeline. Sin argumentos. */
 export function listCards(): Promise<PipelineCard[]> {
   return invoke<PipelineCard[]>("list_cards");
+}
+
+/**
+ * Portal oficial (datos abiertos) del SERCOP. Es una CONSTANTE: el payload
+ * del SERCOP no trae URL por proceso (la raíz `uri` es este portal
+ * genérico), así que jamás se abre una URL proveniente del backend.
+ */
+export const PORTAL_OFICIAL =
+  "https://portal.compraspublicas.gob.ec/sercop/datos_abiertos/";
+
+/**
+ * Abre `url` en el navegador del sistema vía plugin-opener.
+ * El llamador debe pasar SOLO constantes propias (p. ej. `PORTAL_OFICIAL`);
+ * la capability limita los hosts permitidos a `*.compraspublicas.gob.ec`.
+ */
+export function abrirEnlace(url: string): Promise<void> {
+  return openUrl(url);
 }

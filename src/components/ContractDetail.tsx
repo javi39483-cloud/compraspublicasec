@@ -1,0 +1,323 @@
+import { useEffect, useState } from "react";
+import {
+  PORTAL_OFICIAL,
+  abrirEnlace,
+  createCard,
+  getProcess,
+} from "../lib/api";
+import {
+  cuentaRegresiva,
+  formatearFecha,
+  formatearFechaHora,
+  formatearUSD,
+} from "../lib/format";
+import type {
+  CommandError,
+  ProcesoResumen,
+  RecordOutcome,
+} from "../lib/types";
+import { StateBanner } from "./StateBanner";
+
+interface ContractDetailProps {
+  proceso: ProcesoResumen;
+  onCerrar: () => void;
+}
+
+/** Normaliza un rechazo desconocido a `CommandError` sin parsear strings. */
+function aCommandError(e: unknown): CommandError {
+  if (
+    typeof e === "object" &&
+    e !== null &&
+    "codigo" in e &&
+    "mensaje" in e &&
+    typeof (e as { codigo: unknown }).codigo === "string" &&
+    typeof (e as { mensaje: unknown }).mensaje === "string"
+  ) {
+    return e as CommandError;
+  }
+  return {
+    codigo: "ERROR",
+    mensaje: "No se pudo completar la operación. Inténtalo de nuevo.",
+  };
+}
+
+/** Panel de detalle de un proceso seleccionado (columna derecha). */
+export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
+  const [outcome, setOutcome] = useState<RecordOutcome | null>(null);
+  const [cargando, setCargando] = useState(true);
+  const [error, setError] = useState<CommandError | null>(null);
+  const [intento, setIntento] = useState(0);
+  const [guardando, setGuardando] = useState(false);
+  const [guardadoOcid, setGuardadoOcid] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [errorGuardar, setErrorGuardar] = useState<CommandError | null>(null);
+  const [errorEnlace, setErrorEnlace] = useState<string | null>(null);
+
+  // Carga el detalle del proceso seleccionado; ignora respuestas rezagadas
+  // si el usuario cambia de selección antes de que llegue el dato.
+  useEffect(() => {
+    let cancelado = false;
+    setCargando(true);
+    setError(null);
+    setOutcome(null);
+    setFeedback(null);
+    setErrorGuardar(null);
+    setErrorEnlace(null);
+    getProcess(proceso.ocid)
+      .then((out) => {
+        if (cancelado) return;
+        setOutcome(out);
+        setCargando(false);
+      })
+      .catch((e: unknown) => {
+        if (cancelado) return;
+        setError(aCommandError(e));
+        setCargando(false);
+      });
+    return () => {
+      cancelado = true;
+    };
+  }, [proceso.ocid, intento]);
+
+  const detalle = outcome?.detalle ?? null;
+  const codigoProceso = detalle?.codigo_proceso ?? null;
+  const yaGuardado = guardadoOcid === proceso.ocid;
+
+  async function guardarEnPipeline(): Promise<void> {
+    if (detalle === null) return;
+    setGuardando(true);
+    setFeedback(null);
+    setErrorGuardar(null);
+    try {
+      await createCard({
+        ocid: detalle.ocid,
+        titulo: detalle.titulo ?? proceso.titulo ?? detalle.ocid,
+        montoUsd: detalle.monto_usd ?? proceso.monto_usd,
+        columna: "interesado",
+        notas: "",
+        responsable: "",
+      });
+      setGuardadoOcid(detalle.ocid);
+      setFeedback("Guardado en tu pipeline (columna Interesado).");
+    } catch (e) {
+      setErrorGuardar(aCommandError(e));
+    } finally {
+      setGuardando(false);
+    }
+  }
+
+  async function abrirPortal(): Promise<void> {
+    try {
+      await abrirEnlace(PORTAL_OFICIAL);
+      setErrorEnlace(null);
+    } catch {
+      setErrorEnlace(
+        "No se pudo abrir el enlace. Abre el portal desde tu navegador.",
+      );
+    }
+  }
+
+  const regresiva =
+    detalle?.fecha_fin != null
+      ? cuentaRegresiva(detalle.fecha_fin, Date.now())
+      : null;
+
+  const campos: ReadonlyArray<{ etiqueta: string; valor: string }> = [
+    {
+      etiqueta: "Código del proceso",
+      valor: codigoProceso ?? proceso.ocid,
+    },
+    {
+      etiqueta: "Entidad",
+      valor: detalle?.entidad ?? proceso.entidad ?? "—",
+    },
+    ...(detalle?.entidad_ruc != null && detalle.entidad_ruc !== ""
+      ? [{ etiqueta: "RUC de la entidad", valor: detalle.entidad_ruc }]
+      : []),
+    { etiqueta: "Método", valor: detalle?.metodo ?? proceso.metodo ?? "—" },
+    ...(detalle?.estado != null && detalle.estado !== ""
+      ? [{ etiqueta: "Estado", valor: detalle.estado }]
+      : proceso.estado != null && proceso.estado !== ""
+        ? [{ etiqueta: "Estado", valor: proceso.estado }]
+        : []),
+    {
+      etiqueta: "Monto",
+      valor: formatearUSD(detalle?.monto_usd ?? proceso.monto_usd),
+    },
+    {
+      etiqueta: "Fecha de cierre",
+      valor:
+        detalle?.fecha_fin != null
+          ? `${formatearFecha(detalle.fecha_fin)}${regresiva ? ` · ${regresiva}` : ""}`
+          : "—",
+    },
+  ];
+
+  return (
+    <aside
+      aria-label="Detalle del proceso"
+      className="flex w-[420px] shrink-0 flex-col overflow-y-auto border-l border-slate-200 bg-white"
+    >
+      <div className="flex items-start gap-3 border-b border-slate-200 px-5 py-4">
+        <h2 className="min-w-0 flex-1 text-base font-semibold text-slate-900">
+          {detalle?.titulo ?? proceso.titulo ?? proceso.ocid}
+        </h2>
+        <button
+          type="button"
+          onClick={onCerrar}
+          aria-label="Cerrar detalle"
+          className="shrink-0 rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+        >
+          Cerrar
+        </button>
+      </div>
+
+      <div className="flex flex-col gap-4 px-5 py-4">
+        {cargando ? (
+          <div aria-busy="true" className="flex flex-col gap-3">
+            <p className="text-sm text-slate-600">Cargando detalle…</p>
+            <div className="h-4 w-3/4 animate-pulse rounded bg-slate-200" />
+            <div className="h-4 w-1/2 animate-pulse rounded bg-slate-200" />
+            <div className="h-4 w-2/3 animate-pulse rounded bg-slate-200" />
+          </div>
+        ) : error !== null ? (
+          <StateBanner
+            tipo="error"
+            mensaje={error.mensaje}
+            accionLabel="Reintentar"
+            onAccion={() => setIntento((n) => n + 1)}
+          />
+        ) : detalle !== null ? (
+          <>
+            <div className="flex flex-wrap gap-2">
+              {(detalle.metodo ?? proceso.metodo) != null ? (
+                <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
+                  {detalle.metodo ?? proceso.metodo}
+                </span>
+              ) : null}
+              {detalle.estado != null && detalle.estado !== "" ? (
+                <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800">
+                  {detalle.estado}
+                </span>
+              ) : null}
+              {outcome?.obsoleto ? (
+                <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900">
+                  Datos guardados
+                  {outcome.guardada_en != null
+                    ? ` · ${formatearFechaHora(outcome.guardada_en)}`
+                    : ""}
+                </span>
+              ) : null}
+            </div>
+
+            <dl className="flex flex-col gap-3">
+              {campos.map((campo) => (
+                <div key={campo.etiqueta}>
+                  <dt className="text-xs font-medium tracking-wide text-slate-500 uppercase">
+                    {campo.etiqueta}
+                  </dt>
+                  <dd className="mt-0.5 text-sm break-words text-slate-900">
+                    {campo.valor}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+
+            <div className="flex flex-col gap-1.5 border-t border-slate-200 pt-4">
+              <button
+                type="button"
+                onClick={() => void abrirPortal()}
+                className="self-start rounded-md bg-emerald-800 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
+              >
+                Abrir portal oficial del SERCOP
+              </button>
+              {codigoProceso !== null && codigoProceso !== "" ? (
+                <p className="text-xs text-slate-600">
+                  En el portal, busca el código {codigoProceso}.
+                </p>
+              ) : (
+                <p className="text-xs text-slate-600">
+                  El portal no trae enlace por proceso: busca ahí el código
+                  del proceso.
+                </p>
+              )}
+              {errorEnlace !== null ? (
+                <StateBanner tipo="error" mensaje={errorEnlace} />
+              ) : null}
+            </div>
+
+            {detalle.items.length > 0 ? (
+              <div className="border-t border-slate-200 pt-4">
+                <table className="w-full text-sm">
+                  <caption className="pb-2 text-left text-xs font-medium tracking-wide text-slate-500 uppercase">
+                    Ítems
+                  </caption>
+                  <thead>
+                    <tr className="border-b border-slate-200 text-left text-xs text-slate-500">
+                      <th scope="col" className="py-1.5 pr-2 font-medium">
+                        Código CPC
+                      </th>
+                      <th scope="col" className="py-1.5 pr-2 font-medium">
+                        Descripción
+                      </th>
+                      <th scope="col" className="py-1.5 pr-2 text-right font-medium">
+                        Cantidad
+                      </th>
+                      <th scope="col" className="py-1.5 text-right font-medium">
+                        Precio unitario
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {detalle.items.map((item, i) => (
+                      <tr
+                        key={`${item.codigo_cpc ?? "item"}-${i}`}
+                        className="border-b border-slate-100 align-top"
+                      >
+                        <td className="py-1.5 pr-2 whitespace-nowrap text-slate-700">
+                          {item.codigo_cpc ?? "—"}
+                        </td>
+                        <td className="py-1.5 pr-2 text-slate-900">
+                          {item.descripcion ?? "—"}
+                        </td>
+                        <td className="py-1.5 pr-2 text-right whitespace-nowrap text-slate-700">
+                          {item.cantidad === null
+                            ? "—"
+                            : item.cantidad.toLocaleString("en-US")}
+                        </td>
+                        <td className="py-1.5 text-right whitespace-nowrap text-slate-700">
+                          {formatearUSD(item.precio_unitario)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : null}
+
+            <div className="flex flex-col gap-2 border-t border-slate-200 pt-4">
+              <button
+                type="button"
+                disabled={guardando || yaGuardado}
+                onClick={() => void guardarEnPipeline()}
+                className="self-start rounded-md bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {yaGuardado
+                  ? "Guardado en el pipeline"
+                  : guardando
+                    ? "Guardando…"
+                    : "Guardar en pipeline"}
+              </button>
+              {feedback !== null ? (
+                <StateBanner tipo="exito" mensaje={feedback} />
+              ) : null}
+              {errorGuardar !== null ? (
+                <StateBanner tipo="error" mensaje={errorGuardar.mensaje} />
+              ) : null}
+            </div>
+          </>
+        ) : null}
+      </div>
+    </aside>
+  );
+}

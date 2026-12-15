@@ -53,6 +53,8 @@ export interface ItemProceso {
 /** Detalle completo de un proceso (`record`). */
 export interface ProcesoDetalle {
   ocid: string;
+  /** Código del proceso (`tender.id`); el payload no trae URL por proceso. */
+  codigo_proceso: string | null;
   titulo: string | null;
   entidad: string | null;
   entidad_ruc: string | null;

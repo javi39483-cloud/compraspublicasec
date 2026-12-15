@@ -1,50 +1,36 @@
 import { useState } from "react";
-import reactLogo from "./assets/react.svg";
-import { invoke } from "@tauri-apps/api/core";
-import "./App.css";
+import { SearchView } from "./components/SearchView";
+import { Sidebar, type Vista } from "./components/Sidebar";
 
+const TITULOS: Record<Exclude<Vista, "buscar">, string> = {
+  alertas: "Mis CPC y alertas",
+  pipeline: "Pipeline",
+  ajustes: "Ajustes",
+};
+
+/**
+ * Carcasa: sidebar fija + área principal. En esta fase solo «Buscar» es
+ * funcional; el resto muestra un marcador honesto (sin funcionalidad falsa).
+ */
 function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
-
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
-  }
+  const [vista, setVista] = useState<Vista>("buscar");
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
-
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
-    </main>
+    <div className="flex h-full bg-white text-slate-900">
+      <Sidebar vista={vista} onSelect={setVista} />
+      <main className="flex min-w-0 flex-1 flex-col">
+        {vista === "buscar" ? (
+          <SearchView />
+        ) : (
+          <section className="flex flex-1 flex-col px-6 py-5">
+            <h2 className="text-xl font-semibold">{TITULOS[vista]}</h2>
+            <p className="mt-2 text-sm text-slate-600">
+              Esta sección llega en la siguiente fase.
+            </p>
+          </section>
+        )}
+      </main>
+    </div>
   );
 }
 

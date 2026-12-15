@@ -1,0 +1,10 @@
+@import "tailwindcss";
+
+/* Base mínima: la app ocupa todo el alto de la ventana.
+   El resto del estilo vive en clases utilitarias (sin selectores
+   globales de elemento ni @apply). */
+html,
+body,
+#root {
+  height: 100%;
+}

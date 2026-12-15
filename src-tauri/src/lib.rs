@@ -6,15 +6,10 @@ pub mod store;
 use commands::AppState;
 use tauri::Manager;
 
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-#[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             // La ruta de la BD se construye internamente: app_data_dir del SO
             // + nombre constante (ver commands::ruta_bd). Jamás proviene del
@@ -30,7 +25,6 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            greet,
             commands::search_processes,
             commands::get_process,
             commands::list_cpcs,

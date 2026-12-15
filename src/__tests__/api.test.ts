@@ -1,9 +1,13 @@
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  PORTAL_OFICIAL,
+  abrirEnlace,
   addCpc,
   getProcess,
   moveCard,
@@ -11,9 +15,11 @@ import {
 } from "../lib/api";
 
 const mockInvoke = invoke as unknown as Mock;
+const mockOpenUrl = openUrl as unknown as Mock;
 
 beforeEach(() => {
   mockInvoke.mockReset();
+  mockOpenUrl.mockReset();
 });
 
 describe("searchProcesses", () => {
@@ -78,5 +84,28 @@ describe("moveCard", () => {
     await moveCard(7, "ganado");
 
     expect(mockInvoke).toHaveBeenCalledWith("move_card", { id: 7, columna: "ganado" });
+  });
+});
+
+describe("abrirEnlace", () => {
+  it("llama a openUrl con la URL dada (constante del portal)", async () => {
+    mockOpenUrl.mockResolvedValue(undefined);
+
+    await abrirEnlace(PORTAL_OFICIAL);
+
+    expect(PORTAL_OFICIAL).toBe(
+      "https://portal.compraspublicas.gob.ec/sercop/datos_abiertos/",
+    );
+    expect(mockOpenUrl).toHaveBeenCalledTimes(1);
+    expect(mockOpenUrl).toHaveBeenCalledWith(PORTAL_OFICIAL);
+    expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it("propaga el rechazo del opener sin parsear strings", async () => {
+    mockOpenUrl.mockRejectedValue(new Error("permission denied"));
+
+    await expect(abrirEnlace(PORTAL_OFICIAL)).rejects.toThrow(
+      "permission denied",
+    );
   });
 });
