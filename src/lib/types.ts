@@ -180,6 +180,37 @@ export interface InfoLocal {
   tamano_adjuntos_bytes: number;
 }
 
+/** Documento guardado para revisión (o base legal), espejo de `DocEntrada` Rust. */
+export interface DocEntrada {
+  id: string;
+  nombre_original: string;
+  ruta_relativa: string;
+  tamano: number;
+  agregado_en: string;
+  texto_chars: number;
+  tiene_analisis: boolean;
+}
+
+/** Detección de la IA local (Ollama en loopback), espejo de `InfoIA` Rust. */
+export interface InfoIA {
+  disponible: boolean;
+  modelos: string[];
+  detalle: string;
+}
+
+/** Análisis de un documento (IA local o extractivo), espejo de `AnalisisIA` Rust. */
+export interface AnalisisIA {
+  resumen: string;
+  puntos_clave: string[];
+  riesgos: string[];
+  plazos: string[];
+  montos: string[];
+  modelo: string;
+  generado_en: string;
+  fundamento: boolean;
+  con_contexto_proceso: boolean;
+}
+
 /**
  * Error del backend ya mapeado a mensaje genérico en español.
  * `invoke` rechaza con este objeto (el backend lo serializa tal cual);

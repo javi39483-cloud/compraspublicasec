@@ -22,9 +22,15 @@ import {
   aCommandError,
   abrirEnlace,
   addCpc,
+  agregarDocumentosAnalisis,
+  agregarDocumentosLegales,
+  analizarDocumento,
   attachFile,
   checkAlerts,
   deleteAttachment,
+  detectarIA,
+  eliminarDocumentoAnalisis,
+  eliminarDocumentoLegal,
   exportBackup,
   getCpcSettings,
   getInfoLocal,
@@ -32,12 +38,16 @@ import {
   importBackup,
   listAttachments,
   listFavorites,
+  listarDocumentosAnalisis,
+  listarDocumentosLegales,
   moveCard,
   notificarNovedades,
   openAttachment,
   reiniciarApp,
   searchProcesses,
+  seleccionarDocumentosAnalisis,
   toggleFavorite,
+  verTextoDocumento,
   seleccionarArchivoAdjunto,
   seleccionarArchivoRespaldo,
   seleccionarDestinoRespaldo,
@@ -530,6 +540,217 @@ describe("selectores de respaldo", () => {
     mockDialogOpen.mockResolvedValue(null);
 
     await expect(seleccionarArchivoRespaldo()).resolves.toBeNull();
+  });
+});
+
+describe("revisión de documentos (agregar/listar/eliminar/ver texto)", () => {
+  const ENTRADA = {
+    id: "doc-1",
+    nombre_original: "pliego.pdf",
+    ruta_relativa: "analisis/doc-1/original.pdf",
+    tamano: 1234,
+    agregado_en: "2026-12-15T00:00:00Z",
+    texto_chars: 500,
+    tiene_analisis: false,
+  };
+
+  it("agregarDocumentosAnalisis llama a agregar_documentos_analisis con { rutas }", async () => {
+    mockInvoke.mockResolvedValue([ENTRADA]);
+
+    const result = await agregarDocumentosAnalisis(["C:\\docs\\pliego.pdf"]);
+
+    expect(result).toEqual([ENTRADA]);
+    expect(mockInvoke).toHaveBeenCalledWith("agregar_documentos_analisis", {
+      rutas: ["C:\\docs\\pliego.pdf"],
+    });
+  });
+
+  it("listarDocumentosAnalisis llama a listar_documentos_analisis sin argumentos", async () => {
+    mockInvoke.mockResolvedValue([ENTRADA]);
+
+    const result = await listarDocumentosAnalisis();
+
+    expect(result).toEqual([ENTRADA]);
+    expect(mockInvoke).toHaveBeenCalledWith("listar_documentos_analisis");
+  });
+
+  it("eliminarDocumentoAnalisis llama a eliminar_documento_analisis con { id }", async () => {
+    mockInvoke.mockResolvedValue(undefined);
+
+    await eliminarDocumentoAnalisis("doc-1");
+
+    expect(mockInvoke).toHaveBeenCalledWith("eliminar_documento_analisis", {
+      id: "doc-1",
+    });
+  });
+
+  it("verTextoDocumento llama a ver_texto_documento con { id } y resuelve el texto", async () => {
+    mockInvoke.mockResolvedValue("texto extraído");
+
+    const result = await verTextoDocumento("doc-1");
+
+    expect(result).toBe("texto extraído");
+    expect(mockInvoke).toHaveBeenCalledWith("ver_texto_documento", {
+      id: "doc-1",
+    });
+  });
+
+  it("agregarDocumentosLegales llama a agregar_documentos_legales con { rutas }", async () => {
+    mockInvoke.mockResolvedValue([ENTRADA]);
+
+    await agregarDocumentosLegales(["C:\\docs\\ley.txt"]);
+
+    expect(mockInvoke).toHaveBeenCalledWith("agregar_documentos_legales", {
+      rutas: ["C:\\docs\\ley.txt"],
+    });
+  });
+
+  it("listarDocumentosLegales llama a listar_documentos_legales sin argumentos", async () => {
+    mockInvoke.mockResolvedValue([]);
+
+    await listarDocumentosLegales();
+
+    expect(mockInvoke).toHaveBeenCalledWith("listar_documentos_legales");
+  });
+
+  it("eliminarDocumentoLegal llama a eliminar_documento_legal con { id }", async () => {
+    mockInvoke.mockResolvedValue(undefined);
+
+    await eliminarDocumentoLegal("doc-9");
+
+    expect(mockInvoke).toHaveBeenCalledWith("eliminar_documento_legal", {
+      id: "doc-9",
+    });
+  });
+});
+
+describe("IA local (detectar/analizar)", () => {
+  it("detectarIA llama a detectar_ia sin argumentos y resuelve InfoIA", async () => {
+    const info = {
+      disponible: true,
+      modelos: ["qwen3:4b"],
+      detalle: "Ollama local detectado con modelos Qwen",
+    };
+    mockInvoke.mockResolvedValue(info);
+
+    const result = await detectarIA();
+
+    expect(result).toEqual(info);
+    expect(mockInvoke).toHaveBeenCalledWith("detectar_ia");
+  });
+
+  it("analizarDocumento sin modelo ni ocid envía null explícito en ambos", async () => {
+    const analisis = {
+      resumen: "R",
+      puntos_clave: [],
+      riesgos: [],
+      plazos: [],
+      montos: [],
+      modelo: "qwen3:4b",
+      generado_en: "2026-12-15T00:00:00Z",
+      fundamento: false,
+      con_contexto_proceso: false,
+    };
+    mockInvoke.mockResolvedValue(analisis);
+
+    const result = await analizarDocumento("doc-1");
+
+    expect(result).toEqual(analisis);
+    expect(mockInvoke).toHaveBeenCalledWith("analizar_documento", {
+      id: "doc-1",
+      modelo: null,
+      ocid: null,
+    });
+  });
+
+  it("analizarDocumento con modelo lo envía tal cual (ocid null)", async () => {
+    mockInvoke.mockResolvedValue(undefined);
+
+    await analizarDocumento("doc-1", "qwen3:8b");
+
+    expect(mockInvoke).toHaveBeenCalledWith("analizar_documento", {
+      id: "doc-1",
+      modelo: "qwen3:8b",
+      ocid: null,
+    });
+  });
+
+  it("analizarDocumento con ocid pasa el código del proceso tal cual", async () => {
+    const analisis = {
+      resumen: "R",
+      puntos_clave: [],
+      riesgos: [],
+      plazos: [],
+      montos: [],
+      modelo: "extractivo-local",
+      generado_en: "2026-12-15T00:00:00Z",
+      fundamento: false,
+      con_contexto_proceso: true,
+    };
+    mockInvoke.mockResolvedValue(analisis);
+
+    const result = await analizarDocumento(
+      "doc-1",
+      undefined,
+      "SIE-GADCM-2025-005-21126",
+    );
+
+    expect(result).toEqual(analisis);
+    expect(mockInvoke).toHaveBeenCalledWith("analizar_documento", {
+      id: "doc-1",
+      modelo: null,
+      ocid: "SIE-GADCM-2025-005-21126",
+    });
+
+    mockInvoke.mockClear();
+    await analizarDocumento("doc-1", "qwen3:4b", "ocds-5wno2w-SIE-TEST-001");
+    expect(mockInvoke).toHaveBeenCalledWith("analizar_documento", {
+      id: "doc-1",
+      modelo: "qwen3:4b",
+      ocid: "ocds-5wno2w-SIE-TEST-001",
+    });
+  });
+});
+
+describe("seleccionarDocumentosAnalisis", () => {
+  it("abre con multiple:true + filtros y devuelve solo los strings del array", async () => {
+    mockDialogOpen.mockResolvedValue(["C:\\docs\\a.pdf", "C:\\docs\\b.docx"]);
+
+    const result = await seleccionarDocumentosAnalisis();
+
+    expect(result).toEqual(["C:\\docs\\a.pdf", "C:\\docs\\b.docx"]);
+    expect(mockDialogOpen).toHaveBeenCalledTimes(1);
+    expect(mockDialogOpen).toHaveBeenCalledWith({
+      multiple: true,
+      filters: [
+        { name: "Documentos", extensions: ["pdf", "docx", "xlsx", "txt"] },
+      ],
+    });
+  });
+
+  it("retorno en string (defensivo) → [ruta]", async () => {
+    mockDialogOpen.mockResolvedValue("C:\\docs\\uno.txt");
+
+    await expect(seleccionarDocumentosAnalisis()).resolves.toEqual([
+      "C:\\docs\\uno.txt",
+    ]);
+  });
+
+  it("array mixto → solo los strings", async () => {
+    mockDialogOpen.mockResolvedValue(["C:\\docs\\a.txt", 42, null, "C:\\docs\\b.txt"]);
+
+    await expect(seleccionarDocumentosAnalisis()).resolves.toEqual([
+      "C:\\docs\\a.txt",
+      "C:\\docs\\b.txt",
+    ]);
+  });
+
+  it("cancelación (null) u objeto inesperado → [] sin lanzar", async () => {
+    mockDialogOpen.mockResolvedValue(null);
+    await expect(seleccionarDocumentosAnalisis()).resolves.toEqual([]);
+
+    mockDialogOpen.mockResolvedValue({ paths: ["C:\\x.pdf"] });
+    await expect(seleccionarDocumentosAnalisis()).resolves.toEqual([]);
   });
 });
 

@@ -1,4 +1,5 @@
 pub mod alerts;
+pub mod analisis;
 pub mod backup;
 pub mod commands;
 pub mod cpc;
@@ -73,6 +74,15 @@ pub fn run() {
             commands::list_attachments,
             commands::open_attachment,
             commands::delete_attachment,
+            commands::agregar_documentos_analisis,
+            commands::listar_documentos_analisis,
+            commands::eliminar_documento_analisis,
+            commands::ver_texto_documento,
+            commands::agregar_documentos_legales,
+            commands::listar_documentos_legales,
+            commands::eliminar_documento_legal,
+            commands::detectar_ia,
+            commands::analizar_documento,
             commands::export_backup,
             commands::import_backup,
             commands::get_info_local,

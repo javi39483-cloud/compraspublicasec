@@ -1,0 +1,1951 @@
+//! Revisión local de documentos (pliegos/TDR) y análisis con IA local.
+//!
+//! Todo el procesamiento ocurre en la PC del usuario: los documentos se
+//! copian bajo `app_data/analisis/` (copia + texto extraído + último
+//! análisis) o `app_data/base-legal/` (corpus normativo opcional), con
+//! índices JSON `index.json` por destino (sin cambios de esquema SQLite).
+//! El análisis con IA es OPCIONAL y solo contra Ollama en loopback
+//! (`http://127.0.0.1:11434`); si no hay modelo local, se devuelve un
+//! resumen extractivo básico claramente etiquetado (`extractivo-local`)
+//! sin ninguna cita legal inventada. Jamás se llama a servicios externos.
+//!
+//! Errores: se construyen `CommandError` genéricos en español (código +
+//! mensaje estático), sin eco de rutas ni contenido del usuario, siguiendo
+//! el mismo estilo que los adjuntos del pipeline en `commands.rs`.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::commands::{CommandError, origen_es_remoto_o_dispositivo};
+use crate::sercop::{ProcesoDetalle, SercopClient};
+
+/// Base de Ollama en loopback (único destino de red de este módulo).
+pub const OLLAMA_BASE: &str = "http://127.0.0.1:11434";
+
+/// Tamaño máximo de un documento a agregar: 25 MiB (como los adjuntos).
+const MAX_BYTES: u64 = 25 * 1024 * 1024;
+/// Tope de caracteres de texto extraído que se almacenan por documento.
+const MAX_TEXTO_CHARS: usize = 2_000_000;
+/// Tope de caracteres que devuelve `leer_texto` al frontend.
+const MAX_TEXTO_UI_CHARS: usize = 200_000;
+/// Un documento con menos texto legible que esto se rechaza (`SIN_TEXTO`):
+/// típicamente un PDF escaneado sin capa de texto.
+const MIN_TEXTO_CHARS: usize = 20;
+/// Extensiones permitidas para documentos de análisis y de base legal.
+const EXTENSIONES: [&str; 4] = ["pdf", "docx", "xlsx", "txt"];
+
+// ---------------------------------------------------------------------------
+// Errores genéricos (sin eco de rutas/contenido)
+// ---------------------------------------------------------------------------
+
+fn err(codigo: &str, mensaje: &str) -> CommandError {
+    CommandError {
+        codigo: codigo.to_string(),
+        mensaje: mensaje.to_string(),
+    }
+}
+
+fn error_archivo_invalido() -> CommandError {
+    err("INVALID_FILE", "No se pudo leer el archivo seleccionado.")
+}
+
+fn error_tipo_no_permitido() -> CommandError {
+    err(
+        "INVALID_FILE_TYPE",
+        "Tipo de archivo no permitido. Usa PDF, Word, Excel, imágenes o texto.",
+    )
+}
+
+fn error_muy_grande() -> CommandError {
+    err("TOO_LARGE_FILE", "El archivo supera el máximo de 25 MB.")
+}
+
+fn error_sin_texto() -> CommandError {
+    err(
+        "SIN_TEXTO",
+        "Este documento no tiene texto legible (puede ser un PDF escaneado).",
+    )
+}
+
+fn error_no_encontrado() -> CommandError {
+    err("NOT_FOUND", "No se encontró el documento.")
+}
+
+fn error_local() -> CommandError {
+    err("LOCAL_ERROR", "Error al guardar o leer los datos locales.")
+}
+
+fn error_ia() -> CommandError {
+    err(
+        "IA_ERROR",
+        "No se pudo contactar el modelo de IA local. Revisa que Ollama esté ejecutándose.",
+    )
+}
+
+fn error_respuesta_ia() -> CommandError {
+    err(
+        "INVALID_RESPONSE",
+        "La IA local devolvió una respuesta no válida. Inténtalo de nuevo.",
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tipos del manifiesto y del análisis
+// ---------------------------------------------------------------------------
+
+/// Entrada del manifiesto (`index.json`) de un documento guardado. La
+/// comparte el destino de análisis y el de base legal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocEntrada {
+    pub id: String,
+    pub nombre_original: String,
+    /// Ruta POSIX relativa a `app_data`, p. ej. `analisis/<id>/original.pdf`.
+    pub ruta_relativa: String,
+    pub tamano: u64,
+    /// Marca RFC3339 con el instante en que se agregó.
+    pub agregado_en: String,
+    /// Caracteres del texto extraído almacenado (`texto.txt`).
+    pub texto_chars: usize,
+    /// `true` si existe `analisis.json` para este documento.
+    pub tiene_analisis: bool,
+}
+
+/// Estado de la IA local (Ollama en loopback) detectada en esta PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfoIA {
+    pub disponible: bool,
+    pub modelos: Vec<String>,
+    pub detalle: String,
+}
+
+/// Resultado de un análisis (con IA local o extractivo básico).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnalisisIA {
+    pub resumen: String,
+    pub puntos_clave: Vec<String>,
+    pub riesgos: Vec<String>,
+    pub plazos: Vec<String>,
+    pub montos: Vec<String>,
+    /// Modelo usado (`qwen3:4b`, …) o `"extractivo-local"` sin IA.
+    pub modelo: String,
+    pub generado_en: String,
+    /// `true` solo si el análisis con IA citó pasajes de la base legal.
+    /// El fallback extractivo jamás reclama fundamento (`false` siempre).
+    pub fundamento: bool,
+    /// `true` si el análisis contrastó además los datos oficiales del
+    /// proceso (registro OCDS vía la API del SERCOP). `#[serde(default)]`
+    /// para que los `analisis.json` guardados antes de este campo sigan
+    /// deserializando (quedan en `false`).
+    #[serde(default)]
+    pub con_contexto_proceso: bool,
+}
+
+/// Destino de almacenamiento de un documento agregado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinoAnalisis {
+    /// Documentos a revisar: `app_data/analisis/`.
+    Analisis,
+    /// Corpus normativo opcional: `app_data/base-legal/`.
+    Legal,
+}
+
+impl DestinoAnalisis {
+    fn nombre_dir(self) -> &'static str {
+        match self {
+            DestinoAnalisis::Analisis => "analisis",
+            DestinoAnalisis::Legal => "base-legal",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Utilidades de texto
+// ---------------------------------------------------------------------------
+
+/// Recorta `texto` a `max` caracteres (seguro en límites de carácter).
+fn truncar_en(texto: &str, max: usize) -> String {
+    if texto.chars().count() <= max {
+        return texto.to_string();
+    }
+    texto.chars().take(max).collect()
+}
+
+/// Colapsa 3+ saltos de línea consecutivos en 2.
+fn colapsar_saltos(texto: &str) -> String {
+    let mut salida = String::with_capacity(texto.len());
+    let mut seguidos = 0usize;
+    for c in texto.chars() {
+        if c == '\n' {
+            seguidos += 1;
+            if seguidos <= 2 {
+                salida.push(c);
+            }
+        } else {
+            seguidos = 0;
+            salida.push(c);
+        }
+    }
+    salida
+}
+
+fn ahora_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+fn nanos_actuales() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Stem seguro para el id: solo `[A-Za-z0-9-_]`, hasta 40 caracteres.
+/// Vacío tras sanear ⇒ `"documento"`.
+fn stem_seguro(stem: &str) -> String {
+    let saneado: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(40)
+        .collect();
+    let limpio = saneado.trim_matches('-');
+    if limpio.is_empty() {
+        "documento".to_string()
+    } else {
+        limpio.to_string()
+    }
+}
+
+/// Un id válido es un solo componente seguro (`[A-Za-z0-9-_]`): jamás
+/// contiene separadores de ruta ni `..`, así que unirlo a la base nunca
+/// puede escapar del directorio del destino.
+fn id_valido(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 120
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// Extensión de `ruta` en minúsculas y sin punto; `None` si no tiene.
+fn extension_minuscula(ruta: &Path) -> Option<String> {
+    ruta.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .filter(|e| !e.is_empty())
+}
+
+// ---------------------------------------------------------------------------
+// Índice (manifiesto) en disco
+// ---------------------------------------------------------------------------
+
+fn dir_destino(app_data: &Path, destino: DestinoAnalisis) -> PathBuf {
+    app_data.join(destino.nombre_dir())
+}
+
+fn ruta_indice(app_data: &Path, destino: DestinoAnalisis) -> PathBuf {
+    dir_destino(app_data, destino).join("index.json")
+}
+
+/// Carga el manifiesto del destino. Índice ausente o corrupto ⇒ lista
+/// vacía: los archivos en disco NO se borran, solo dejan de listarse
+/// (elección deliberada: un índice dañado no debe destruir documentos).
+fn cargar_indice(app_data: &Path, destino: DestinoAnalisis) -> Vec<DocEntrada> {
+    let ruta = ruta_indice(app_data, destino);
+    let Ok(contenido) = fs::read_to_string(&ruta) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&contenido).unwrap_or_default()
+}
+
+/// Persiste el manifiesto del destino (crea la carpeta si hace falta).
+fn guardar_indice(
+    app_data: &Path,
+    destino: DestinoAnalisis,
+    entradas: &[DocEntrada],
+) -> Result<(), CommandError> {
+    let base = dir_destino(app_data, destino);
+    fs::create_dir_all(&base).map_err(|_| error_local())?;
+    let json = serde_json::to_string_pretty(entradas).map_err(|_| error_local())?;
+    fs::write(ruta_indice(app_data, destino), json).map_err(|_| error_local())
+}
+
+/// Lista los documentos de un destino según su índice. Para documentos de
+/// análisis, `tiene_analisis` se recalcula desde la existencia de
+/// `analisis.json` en disco (verdad del disco, no del índice guardado).
+pub fn listar(app_data: &Path, destino: DestinoAnalisis) -> Vec<DocEntrada> {
+    let mut entradas = cargar_indice(app_data, destino);
+    if destino == DestinoAnalisis::Analisis {
+        for entrada in &mut entradas {
+            if id_valido(&entrada.id) {
+                entrada.tiene_analisis = dir_destino(app_data, destino)
+                    .join(&entrada.id)
+                    .join("analisis.json")
+                    .exists();
+            }
+        }
+    }
+    entradas
+}
+
+// ---------------------------------------------------------------------------
+// Extracción de texto (todo local)
+// ---------------------------------------------------------------------------
+
+/// Extrae el texto de un documento ya copiado al disco de la app.
+/// `ext` es la extensión en minúsculas sin punto (`pdf|docx|xlsx|txt`).
+/// No impone el mínimo de texto legible: eso lo decide el llamador
+/// (`SIN_TEXTO` en `agregar_uno`).
+pub fn extraer_texto(ruta: &Path, ext: &str) -> Result<String, CommandError> {
+    match ext.to_ascii_lowercase().as_str() {
+        "txt" => {
+            let bytes = fs::read(ruta).map_err(|_| error_archivo_invalido())?;
+            Ok(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        "docx" => extraer_docx(ruta),
+        "pdf" => pdf_extract::extract_text(ruta).map_err(|_| {
+            err(
+                "INVALID_FILE",
+                "No se pudo leer el texto del PDF (¿es un PDF escaneado?).",
+            )
+        }),
+        "xlsx" => extraer_xlsx(ruta),
+        _ => Err(error_tipo_no_permitido()),
+    }
+}
+
+/// DOCX: descomprime `word/document.xml` del ZIP y quita las etiquetas con
+/// un escaneo manual (sin dependencia XML nueva). `</w:p>` ⇒ salto de
+/// línea y `<w:tab` ⇒ tabulador antes de quitar etiquetas, como cortes
+/// simples sobre el XML crudo.
+fn extraer_docx(ruta: &Path) -> Result<String, CommandError> {
+    let archivo = fs::File::open(ruta).map_err(|_| error_archivo_invalido())?;
+    let mut zip = zip::ZipArchive::new(archivo).map_err(|_| error_archivo_invalido())?;
+    let mut xml = String::new();
+    {
+        let mut entrada = zip
+            .by_name("word/document.xml")
+            .map_err(|_| error_archivo_invalido())?;
+        entrada
+            .read_to_string(&mut xml)
+            .map_err(|_| error_archivo_invalido())?;
+    }
+    let con_saltos = xml
+        .replace("</w:p>", "\n")
+        .replace("</w:tr>", "\n")
+        .replace("<w:tab", "\t");
+    // Quitar etiquetas: al ver '<' se salta hasta el '>' inclusive.
+    let mut sin_tags = String::with_capacity(con_saltos.len());
+    let mut en_tag = false;
+    for c in con_saltos.chars() {
+        if en_tag {
+            if c == '>' {
+                en_tag = false;
+            }
+        } else if c == '<' {
+            en_tag = true;
+        } else {
+            sin_tags.push(c);
+        }
+    }
+    // Desescape en orden seguro: `&amp;` ÚLTIMO para no desescapar dos
+    // veces (`&amp;lt;` debe quedar como `&lt;`, no como `<`).
+    let desescapado = sin_tags
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    Ok(colapsar_saltos(&desescapado).trim().to_string())
+}
+
+/// Une las celdas no vacías de una fila con `" | "`.
+fn celdas_a_texto(celdas: &[calamine::Data]) -> String {
+    celdas
+        .iter()
+        .map(|c| c.to_string().trim().to_string())
+        .filter(|c| !c.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// XLSX: por cada hoja, una línea `Hoja: <nombre>` y una línea por fila
+/// con sus celdas unidas por `celdas_a_texto`.
+fn extraer_xlsx(ruta: &Path) -> Result<String, CommandError> {
+    use calamine::Reader as _;
+
+    let bytes = fs::read(ruta).map_err(|_| error_archivo_invalido())?;
+    let mut libro: calamine::Xlsx<Cursor<Vec<u8>>> =
+        calamine::open_workbook_from_rs(Cursor::new(bytes))
+            .map_err(|_| error_archivo_invalido())?;
+    let mut salida = String::new();
+    for nombre in libro.sheet_names() {
+        salida.push_str(&format!("Hoja: {nombre}\n"));
+        if let Ok(rango) = libro.worksheet_range(&nombre) {
+            for fila in rango.rows() {
+                let linea = celdas_a_texto(fila);
+                if !linea.is_empty() {
+                    salida.push_str(&linea);
+                    salida.push('\n');
+                }
+            }
+        }
+    }
+    Ok(salida.trim().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Agregar / eliminar / leer documentos
+// ---------------------------------------------------------------------------
+
+/// Genera un id libre en el destino (`doc-<nanos>-<stem saneado>`),
+/// reintentando con timestamps nuevos si la carpeta ya existe (como el
+/// patrón `destino_libree` de los adjuntos: jamás reutilizar un id).
+fn id_libre(app_data: &Path, destino: DestinoAnalisis, stem: &str) -> Result<String, CommandError> {
+    for _ in 0..5 {
+        let id = format!("doc-{}-{}", nanos_actuales(), stem_seguro(stem));
+        if !dir_destino(app_data, destino).join(&id).exists() {
+            return Ok(id);
+        }
+    }
+    Err(error_archivo_invalido())
+}
+
+/// Agrega UN archivo al destino: allowlist por extensión → metadatos y
+/// tamaño → canónico → copia a `analisis/<id>/original<ext>` → extracción
+/// de texto a `texto.txt`. Si la extracción falla (o el texto es < 20
+/// caracteres), se borra la carpeta creada: jamás quedan huérfanos.
+fn agregar_uno(
+    app_data: &Path,
+    ruta_origen: &Path,
+    destino: DestinoAnalisis,
+) -> Result<DocEntrada, CommandError> {
+    if origen_es_remoto_o_dispositivo(ruta_origen) {
+        return Err(error_tipo_no_permitido());
+    }
+    // (1) Allowlist por la extensión declarada del origen (sin tocar disco).
+    let ext_declarada = extension_minuscula(ruta_origen).unwrap_or_default();
+    if !EXTENSIONES.contains(&ext_declarada.as_str()) {
+        return Err(error_tipo_no_permitido());
+    }
+    // (2) Origen: debe existir, ser archivo y no superar el máximo.
+    let meta = fs::metadata(ruta_origen).map_err(|_| error_archivo_invalido())?;
+    if !meta.is_file() {
+        return Err(error_archivo_invalido());
+    }
+    if meta.len() > MAX_BYTES {
+        return Err(error_muy_grande());
+    }
+    // (3) Canónico (error genérico: sin rutas en el mensaje) y allowlist
+    // también sobre su extensión real (un enlace miente por su destino).
+    let canonical = fs::canonicalize(ruta_origen).map_err(|_| error_archivo_invalido())?;
+    let ext = extension_minuscula(&canonical).unwrap_or_default();
+    if !EXTENSIONES.contains(&ext.as_str()) {
+        return Err(error_tipo_no_permitido());
+    }
+    // Nota: NO se re-aplica `origen_es_remoto_o_dispositivo` al canónico:
+    // en Windows `canonicalize` antepone `\\?\`, que esa función marca
+    // como remoto. Como en `adjuntar_archivo`, el chequeo remoto va
+    // sobre la ruta ORIGINAL (ya hecho arriba) y el canónico solo
+    // aporta la extensión real.
+    // (4) Nombre visible: el del archivo real (recortado a 200 como en
+    // adjuntos) y stem saneado para el id.
+    let nombre_original = canonical
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nombre_visible: String = nombre_original.chars().take(200).collect();
+    let nombre_visible = if nombre_visible.is_empty() {
+        "archivo".to_string()
+    } else {
+        nombre_visible
+    };
+    let stem = canonical
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("documento")
+        .to_string();
+
+    // (5) Id libre y carpeta destino.
+    let id = id_libre(app_data, destino, &stem)?;
+    let dir_doc = dir_destino(app_data, destino).join(&id);
+    fs::create_dir_all(&dir_doc).map_err(|_| error_local())?;
+    let nombre_copiado = format!("original.{ext}");
+    let ruta_copia = dir_doc.join(&nombre_copiado);
+    let ruta_relativa = format!("{}/{}/{}", destino.nombre_dir(), id, nombre_copiado);
+
+    // (6) Copia (canónico → `original<ext>`), con cota posterior.
+    let copiado = match fs::copy(&canonical, &ruta_copia) {
+        Ok(n) => n,
+        Err(_) => {
+            let _ = fs::remove_dir_all(&dir_doc);
+            return Err(error_archivo_invalido());
+        }
+    };
+    if copiado > MAX_BYTES {
+        let _ = fs::remove_dir_all(&dir_doc);
+        return Err(error_muy_grande());
+    }
+
+    // (7) Texto desde la COPIA; si falla o es ilegible (< 20 caracteres),
+    // se borra la carpeta completa (copia huérfana jamás).
+    let texto = match extraer_texto(&ruta_copia, &ext) {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dir_doc);
+            return Err(e);
+        }
+    };
+    if texto.trim().chars().count() < MIN_TEXTO_CHARS {
+        let _ = fs::remove_dir_all(&dir_doc);
+        return Err(error_sin_texto());
+    }
+    let texto_guardado = truncar_en(texto.trim(), MAX_TEXTO_CHARS);
+    if fs::write(dir_doc.join("texto.txt"), &texto_guardado).is_err() {
+        let _ = fs::remove_dir_all(&dir_doc);
+        return Err(error_local());
+    }
+
+    Ok(DocEntrada {
+        id,
+        nombre_original: nombre_visible,
+        ruta_relativa,
+        tamano: copiado,
+        agregado_en: ahora_rfc3339(),
+        texto_chars: texto_guardado.chars().count(),
+        tiene_analisis: false,
+    })
+}
+
+/// Agrega documentos al destino indicado. Semántica de éxito parcial: se
+/// conservan los que funcionaron y se devuelven sus entradas; solo si
+/// TODOS fallan se devuelve el primer error (genérico, sin rutas).
+pub fn agregar_documentos(
+    app_data: &Path,
+    raices: &[PathBuf],
+    destino: DestinoAnalisis,
+) -> Result<Vec<DocEntrada>, CommandError> {
+    let mut agregados: Vec<DocEntrada> = Vec::new();
+    let mut primer_error: Option<CommandError> = None;
+    for ruta in raices {
+        match agregar_uno(app_data, ruta, destino) {
+            Ok(entrada) => agregados.push(entrada),
+            Err(e) => {
+                if primer_error.is_none() {
+                    primer_error = Some(e);
+                }
+            }
+        }
+    }
+    if agregados.is_empty() {
+        return Err(primer_error.unwrap_or_else(error_archivo_invalido));
+    }
+    let mut indice = cargar_indice(app_data, destino);
+    indice.extend(agregados.iter().cloned());
+    guardar_indice(app_data, destino, &indice)?;
+    Ok(agregados)
+}
+
+/// Elimina un documento del destino: valida el id (un solo componente
+/// seguro), borra su carpeta completa y su entrada del índice.
+/// Id inválido o ausente ⇒ `NOT_FOUND` genérico.
+pub fn eliminar(app_data: &Path, destino: DestinoAnalisis, id: &str) -> Result<(), CommandError> {
+    if !id_valido(id) {
+        return Err(error_no_encontrado());
+    }
+    let mut indice = cargar_indice(app_data, destino);
+    let pos = indice
+        .iter()
+        .position(|e| e.id == id)
+        .ok_or_else(error_no_encontrado)?;
+    indice.remove(pos);
+    let _ = fs::remove_dir_all(dir_destino(app_data, destino).join(id));
+    guardar_indice(app_data, destino, &indice)
+}
+
+/// Lee el texto extraído de un documento (tope: primeros 200 000
+/// caracteres, para el modal del frontend).
+pub fn leer_texto(
+    app_data: &Path,
+    destino: DestinoAnalisis,
+    id: &str,
+) -> Result<String, CommandError> {
+    if !id_valido(id) {
+        return Err(error_no_encontrado());
+    }
+    let indice = cargar_indice(app_data, destino);
+    if !indice.iter().any(|e| e.id == id) {
+        return Err(error_no_encontrado());
+    }
+    let contenido = fs::read_to_string(dir_destino(app_data, destino).join(id).join("texto.txt"))
+        .map_err(|_| error_no_encontrado())?;
+    Ok(truncar_en(&contenido, MAX_TEXTO_UI_CHARS))
+}
+
+// ---------------------------------------------------------------------------
+// Recuperación de pasajes de la base legal (solape de palabras clave)
+// ---------------------------------------------------------------------------
+
+/// Stopwords cortas en español excluidas de los tokens del documento.
+const STOPWORDS: [&str; 24] = [
+    "de", "la", "el", "en", "y", "a", "los", "del", "se", "las", "por", "un", "para", "con", "no",
+    "una", "su", "al", "lo", "como", "más", "mas", "es", "o",
+];
+
+/// Tokens del texto: palabras en minúscula (separadas por cualquier cosa
+/// que no sea alfanumérico Unicode), longitud ≥ 4, sin stopwords.
+fn tokens_significativos(texto: &str) -> HashSet<String> {
+    texto
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| t.chars().count() >= 4)
+        .filter(|t| !STOPWORDS.contains(t))
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// Párrafos de un texto (separados por líneas en blanco), recortados y
+/// con al menos 40 caracteres.
+fn parrafos(texto: &str) -> Vec<String> {
+    let normalizado = texto.replace("\r\n", "\n");
+    normalizado
+        .split("\n\n")
+        .map(|p| p.trim().to_string())
+        .filter(|p| p.chars().count() >= 40)
+        .collect()
+}
+
+/// Recupera los pasajes del corpus más relevantes para `texto_doc` por
+/// solape de palabras: puntúa cada párrafo nuevo sumando las ocurrencias
+/// (por palabra completa, en minúsculas) de los tokens distintos del
+/// documento, ordena descendente y toma el top `max_pasajes` sin pasar
+/// de `max_chars`. Cada pasaje va como `[P{i}] ({nombre}) {párrafo}`.
+pub fn pasajes_relevantes(
+    texto_doc: &str,
+    corpus: &[(String, String)],
+    max_pasajes: usize,
+    max_chars: usize,
+) -> Vec<String> {
+    let tokens_doc = tokens_significativos(texto_doc);
+    if tokens_doc.is_empty() || max_pasajes == 0 || max_chars == 0 {
+        return Vec::new();
+    }
+    let mut candidatos: Vec<(usize, String, String)> = Vec::new();
+    for (nombre, texto_corpus) in corpus {
+        for parrafo in parrafos(texto_corpus) {
+            let minusculas = parrafo.to_lowercase();
+            let palabras: Vec<&str> = minusculas
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+            if palabras.is_empty() {
+                continue;
+            }
+            let mut puntaje = 0usize;
+            for palabra in &palabras {
+                if tokens_doc.contains(*palabra) {
+                    puntaje += 1;
+                }
+            }
+            if puntaje > 0 {
+                candidatos.push((puntaje, nombre.clone(), parrafo));
+            }
+        }
+    }
+    // Orden estable descendente: en empate manda el orden del corpus.
+    candidatos.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut salida: Vec<String> = Vec::new();
+    let mut acumuladas = 0usize;
+    for (_, nombre, parrafo) in candidatos.iter().take(max_pasajes) {
+        let formateado = format!("[P{}] ({}) {}", salida.len() + 1, nombre, parrafo);
+        let len = formateado.chars().count();
+        if acumuladas > 0 && acumuladas + len > max_chars {
+            break;
+        }
+        if acumuladas == 0 && len > max_chars {
+            salida.push(truncar_en(&formateado, max_chars));
+            break;
+        }
+        acumuladas += len;
+        salida.push(formateado);
+    }
+    salida
+}
+
+// ---------------------------------------------------------------------------
+// Resumen extractivo básico (sin IA)
+// ---------------------------------------------------------------------------
+
+/// Oraciones del texto: se aplana el salto de línea a espacio y se corta
+/// en `". "`, conservando la oración sin el punto final.
+fn oraciones(texto: &str) -> Vec<String> {
+    let plano = texto.replace("\r\n", "\n").replace('\n', " ");
+    plano
+        .split(". ")
+        .map(|s| s.trim().trim_end_matches('.').trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Oraciones que contienen alguna de `claves` (sin distinción de
+/// mayúsculas), hasta `max`, recortadas a 200 caracteres.
+fn oraciones_con(todas: &[String], claves: &[&str], max: usize) -> Vec<String> {
+    let mut salida = Vec::new();
+    for oracion in todas {
+        if salida.len() >= max {
+            break;
+        }
+        let minusculas = oracion.to_lowercase();
+        if claves.iter().any(|c| minusculas.contains(c)) {
+            salida.push(truncar_en(oracion, 200));
+        }
+    }
+    salida
+}
+
+/// Resumen extractivo SIN IA: primeras líneas + oraciones por palabra
+/// clave. Siempre `modelo = "extractivo-local"` y `fundamento = false`.
+pub fn resumen_basico(texto: &str) -> AnalisisIA {
+    // Primeros dos párrafos NO vacíos (sin el mínimo de 40 que usa la
+    // recuperación de pasajes: el resumen debe funcionar con textos cortos).
+    let inicio: Vec<String> = texto
+        .replace("\r\n", "\n")
+        .split("\n\n")
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    let resumen = truncar_en(
+        &inicio.iter().take(2).cloned().collect::<Vec<_>>().join(" "),
+        600,
+    );
+
+    let todas = oraciones(texto);
+    AnalisisIA {
+        resumen,
+        puntos_clave: oraciones_con(
+            &todas,
+            &[
+                "monto",
+                "plazo",
+                "garantía",
+                "garantia",
+                "multa",
+                "precio",
+                "ítem",
+                "pago",
+                "entrega",
+                "vigencia",
+            ],
+            5,
+        ),
+        riesgos: oraciones_con(
+            &todas,
+            &[
+                "multa",
+                "sanción",
+                "sancion",
+                "prohibido",
+                "no podrá",
+                "no podra",
+                "incumplimiento",
+            ],
+            5,
+        ),
+        plazos: oraciones_con(&todas, &["días", "dias", "plazo"], 5),
+        montos: oraciones_con(&todas, &["$", "usd", "presupuesto"], 5),
+        modelo: "extractivo-local".to_string(),
+        generado_en: ahora_rfc3339(),
+        fundamento: false,
+        con_contexto_proceso: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IA local (Ollama en loopback)
+// ---------------------------------------------------------------------------
+
+const DETALLE_NO_DETECTADO: &str = "No se detectó Ollama en esta PC (127.0.0.1:11434). Instala Ollama y descarga un modelo Qwen (ej. qwen3:4b) para análisis con IA.";
+const DETALLE_DETECTADO: &str = "Ollama local detectado con modelos Qwen";
+
+/// Modelos instalados en Ollama según `GET {base}/api/tags`. Cualquier
+/// fallo (red, timeout, HTTP no-2xx, JSON inválido) ⇒ lista vacía.
+async fn modelos_en(base: &str) -> Vec<String> {
+    let base = base.trim_end_matches('/');
+    let cliente = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let respuesta = match cliente.get(format!("{base}/api/tags")).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => return Vec::new(),
+    };
+    // Sin feature `json` de reqwest: se parsea el cuerpo como texto.
+    let texto_cuerpo = match respuesta.text().await {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let valor: serde_json::Value = match serde_json::from_str(&texto_cuerpo) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    valor
+        .get("models")
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Detecta Ollama en `base` (producción: [`OLLAMA_BASE`]). Nunca devuelve
+/// `Err`: sin Ollama la app sigue funcionando con el resumen básico.
+async fn detectar_ia_en(base: &str) -> InfoIA {
+    let modelos = modelos_en(base).await;
+    if modelos.is_empty() {
+        // Distinguir "sin Ollama" de "Ollama sin modelos" haría una
+        // segunda petición; basta el detalle honesto de no-detectado
+        // cuando la lista viene vacía por red, y el de sin-modelos solo
+        // se afirma cuando el servidor respondió OK (lo sabemos porque
+        // `modelos_en` vacío también cubre fallo de red). Para no mentir
+        // se usa el mensaje de no-detectado ante cualquier lista vacía,
+        // que sigue siendo accionable (instalar/descargar).
+        return InfoIA {
+            disponible: false,
+            modelos: Vec::new(),
+            detalle: DETALLE_NO_DETECTADO.to_string(),
+        };
+    }
+    InfoIA {
+        disponible: true,
+        modelos,
+        detalle: DETALLE_DETECTADO.to_string(),
+    }
+}
+
+/// Detecta Ollama en loopback (`http://127.0.0.1:11434`).
+pub async fn detectar_ia() -> InfoIA {
+    detectar_ia_en(OLLAMA_BASE).await
+}
+
+/// Primer modelo que mencione `qwen`, o el primero de la lista.
+fn elegir_modelo(modelos: &[String]) -> Option<String> {
+    modelos
+        .iter()
+        .find(|m| m.to_lowercase().contains("qwen"))
+        .cloned()
+        .or_else(|| modelos.first().cloned())
+}
+
+/// Guarda `analisis.json` del documento y refleja `tiene_analisis` en el
+/// índice (best-effort: `listar` lo recalcula desde el disco).
+fn guardar_analisis(
+    app_data: &Path,
+    doc_id: &str,
+    analisis: &AnalisisIA,
+) -> Result<(), CommandError> {
+    let dir_doc = dir_destino(app_data, DestinoAnalisis::Analisis).join(doc_id);
+    let json = serde_json::to_string_pretty(analisis).map_err(|_| error_local())?;
+    fs::write(dir_doc.join("analisis.json"), json).map_err(|_| error_local())?;
+    let mut indice = cargar_indice(app_data, DestinoAnalisis::Analisis);
+    for entrada in &mut indice {
+        if entrada.id == doc_id {
+            entrada.tiene_analisis = true;
+        }
+    }
+    let _ = guardar_indice(app_data, DestinoAnalisis::Analisis, &indice);
+    Ok(())
+}
+
+/// Forma parcial devuelta por el modelo: claves del JSON pedido en el
+/// prompt, todas con default vacío si el modelo las omite.
+#[derive(Debug, Default, Deserialize)]
+struct AnalisisParcial {
+    #[serde(default)]
+    resumen: String,
+    #[serde(default)]
+    puntos_clave: Vec<String>,
+    #[serde(default)]
+    riesgos: Vec<String>,
+    #[serde(default)]
+    plazos: Vec<String>,
+    #[serde(default)]
+    montos: Vec<String>,
+}
+
+/// Código visible de un proceso: quita el prefijo conocido del publicador
+/// SERCOP (`ocds-5wno2w-`, sin distinción de mayúsculas); el resto queda
+/// intacto. Vacío ⇒ vacío.
+fn codigo_visible(codigo: &str) -> String {
+    let limpio = codigo.trim();
+    let prefijo = "ocds-5wno2w-";
+    if limpio.len() >= prefijo.len() && limpio[..prefijo.len()].eq_ignore_ascii_case(prefijo) {
+        limpio[prefijo.len()..].to_string()
+    } else {
+        limpio.to_string()
+    }
+}
+
+/// Normaliza un código/OCID parcial al OCID completo del registro: si
+/// (en minúsculas) ya empieza con `ocds-` se usa tal cual (recortado);
+/// si no, se antepone el prefijo del publicador SERCOP.
+fn ocid_completo(ocid: &str) -> String {
+    let limpio = ocid.trim();
+    if limpio.to_lowercase().starts_with("ocds-") {
+        limpio.to_string()
+    } else {
+        format!("ocds-5wno2w-{limpio}")
+    }
+}
+
+/// Número para los resúmenes de contexto: `Display` de f64 ya imprime
+/// enteros sin decimales (`12345.0` → `12345`) y decimales tal cual.
+fn numero_contexto(valor: f64) -> String {
+    format!("{valor}")
+}
+
+/// Contexto oficial del proceso listo para el prompt y para el fallback.
+struct ContextoProceso {
+    /// Resumen acotado (≤2500 caracteres) para la sección DATOS DEL PROCESO.
+    resumen: String,
+    /// Prefijo breve (`Proceso {codigo}: … `) para anteponer al resumen
+    /// extractivo cuando no hay IA.
+    prefijo: String,
+}
+
+/// Construye el contexto del proceso desde su detalle OCDS. Líneas con
+/// datos ausentes se omiten; a lo sumo 20 ítems; total acotado a 2500
+/// caracteres. Función pura (testeable sin red).
+fn contexto_desde_detalle(detalle: &ProcesoDetalle) -> ContextoProceso {
+    let codigo = detalle
+        .codigo_proceso
+        .as_deref()
+        .map(codigo_visible)
+        .filter(|c| !c.is_empty())
+        .unwrap_or_else(|| codigo_visible(&detalle.ocid));
+    let tipo_o_metodo = detalle
+        .tipo_proceso
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| detalle.metodo.as_deref().filter(|s| !s.trim().is_empty()));
+
+    let mut lineas: Vec<String> = Vec::new();
+    if !codigo.is_empty() {
+        lineas.push(format!("Código: {codigo}"));
+    }
+    if let Some(titulo) = detalle.titulo.as_deref().filter(|s| !s.trim().is_empty()) {
+        lineas.push(format!("Título: {}", titulo.trim()));
+    }
+    if let Some(entidad) = detalle.entidad.as_deref().filter(|s| !s.trim().is_empty()) {
+        match detalle
+            .entidad_ruc
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(ruc) => lineas.push(format!("Entidad: {} (RUC {})", entidad.trim(), ruc.trim())),
+            None => lineas.push(format!("Entidad: {}", entidad.trim())),
+        }
+    }
+    if let Some(tipo) = tipo_o_metodo {
+        lineas.push(format!("Tipo/Método: {}", tipo.trim()));
+    }
+    if let Some(monto) = detalle.monto_usd {
+        lineas.push(format!("Monto: {}", numero_contexto(monto)));
+    }
+    if let Some(estado) = detalle.estado.as_deref().filter(|s| !s.trim().is_empty()) {
+        lineas.push(format!("Estado: {}", estado.trim()));
+    }
+    if let Some(cierre) = detalle
+        .fecha_fin
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        lineas.push(format!("Cierre: {}", cierre.trim()));
+    }
+    if detalle.items.is_empty() {
+        lineas.push("Ítems: (sin ítems en el record)".to_string());
+    } else {
+        lineas.push("Ítems:".to_string());
+        for item in detalle.items.iter().take(20) {
+            let mut partes: Vec<String> = Vec::new();
+            if let Some(desc) = item.descripcion.as_deref().filter(|s| !s.trim().is_empty()) {
+                partes.push(desc.trim().to_string());
+            }
+            if let Some(cpc) = item.codigo_cpc.as_deref().filter(|s| !s.trim().is_empty()) {
+                partes.push(format!("CPC {}", cpc.trim()));
+            }
+            if let Some(cantidad) = item.cantidad {
+                partes.push(format!("Cantidad {}", numero_contexto(cantidad)));
+            }
+            if let Some(precio) = item.precio_unitario {
+                partes.push(format!("Precio {}", numero_contexto(precio)));
+            }
+            lineas.push(format!("- {}", partes.join(" | ")));
+        }
+    }
+    let resumen = truncar_en(&lineas.join("\n"), 2500);
+
+    // Prefijo del fallback: "Proceso {codigo}: {entidad} · {tipo} · Monto {monto}. "
+    let mut segmentos: Vec<String> = Vec::new();
+    if let Some(entidad) = detalle.entidad.as_deref().filter(|s| !s.trim().is_empty()) {
+        segmentos.push(entidad.trim().to_string());
+    }
+    if let Some(tipo) = tipo_o_metodo {
+        segmentos.push(tipo.trim().to_string());
+    }
+    if let Some(monto) = detalle.monto_usd {
+        segmentos.push(format!("Monto {}", numero_contexto(monto)));
+    }
+    let prefijo = if codigo.is_empty() && segmentos.is_empty() {
+        String::new()
+    } else if segmentos.is_empty() {
+        format!("Proceso {codigo}. ")
+    } else if codigo.is_empty() {
+        format!("Proceso: {}. ", segmentos.join(" · "))
+    } else {
+        format!("Proceso {codigo}: {}. ", segmentos.join(" · "))
+    };
+
+    ContextoProceso { resumen, prefijo }
+}
+
+/// Obtiene el contexto oficial del proceso si hay cliente SERCOP y un
+/// código no vacío. CUALQUIER error del registro (404, red, parseo) ⇒
+/// `None`: el análisis continúa sin contexto, jamás falla por esto.
+async fn contexto_del_proceso(
+    sercop: Option<&SercopClient>,
+    ocid: Option<&str>,
+) -> Option<ContextoProceso> {
+    let cliente = sercop?;
+    let codigo = ocid?.trim();
+    if codigo.is_empty() {
+        return None;
+    }
+    match cliente.record(&ocid_completo(codigo)).await {
+        Ok(outcome) => Some(contexto_desde_detalle(&outcome.detalle)),
+        Err(_) => None,
+    }
+}
+
+/// Analiza un documento contra Ollama en `base` (producción:
+/// [`OLLAMA_BASE`]). Sin modelo disponible devuelve el resumen básico
+/// extractivo (nunca `Err` por ausencia de IA).
+async fn analizar_en(
+    app_data: &Path,
+    doc_id: &str,
+    modelo: Option<String>,
+    sercop: Option<&SercopClient>,
+    ocid: Option<&str>,
+    base: &str,
+) -> Result<AnalisisIA, CommandError> {
+    let texto_doc = leer_texto(app_data, DestinoAnalisis::Analisis, doc_id)?;
+    if texto_doc.trim().chars().count() < MIN_TEXTO_CHARS {
+        return Err(error_sin_texto());
+    }
+
+    // Corpus legal opcional: texto de cada documento de la base legal
+    // (los que fallen al leerse se saltan en silencio).
+    let mut corpus: Vec<(String, String)> = Vec::new();
+    for entrada in cargar_indice(app_data, DestinoAnalisis::Legal) {
+        if !id_valido(&entrada.id) {
+            continue;
+        }
+        let ruta_texto = dir_destino(app_data, DestinoAnalisis::Legal)
+            .join(&entrada.id)
+            .join("texto.txt");
+        if let Ok(texto_legal) = fs::read_to_string(&ruta_texto) {
+            corpus.push((entrada.nombre_original, texto_legal));
+        }
+    }
+    let pasajes = pasajes_relevantes(&texto_doc, &corpus, 6, 6000);
+
+    // Contexto oficial del proceso (opcional): si el registro OCDS se
+    // puede leer, el análisis contrasta el documento contra él; si no,
+    // se continúa sin contexto (nunca es motivo de error).
+    let contexto = contexto_del_proceso(sercop, ocid).await;
+
+    // Modelo efectivo: el pedido (sin tocar la red para detectarlo), o el
+    // Qwen detectado, o el primero detectado, o ninguno ⇒ extractivo.
+    let modelo_efectivo: Option<String> = match modelo {
+        Some(pedido) if !pedido.trim().is_empty() => Some(pedido.trim().to_string()),
+        _ => {
+            let info = detectar_ia_en(base).await;
+            if info.disponible {
+                elegir_modelo(&info.modelos)
+            } else {
+                None
+            }
+        }
+    };
+
+    let resultado = match modelo_efectivo {
+        None => {
+            let mut basico = resumen_basico(&texto_doc);
+            if let Some(ctx) = &contexto {
+                basico.con_contexto_proceso = true;
+                basico.resumen = truncar_en(&format!("{}{}", ctx.prefijo, basico.resumen), 1000);
+            }
+            basico
+        }
+        Some(modelo_usado) => {
+            let pasajes_texto = if pasajes.is_empty() {
+                "(sin base legal cargada)".to_string()
+            } else {
+                pasajes.join("\n\n")
+            };
+            let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
+            let contenido_usuario = match &contexto {
+                Some(ctx) => {
+                    instruccion_sistema.push_str(
+                        " Contrasta el documento contra los datos del proceso (montos, ítems, plazos) y menciónalo en riesgos si hay inconsistencias.",
+                    );
+                    format!(
+                        "DOCUMENTO:\n{}\n\nDATOS DEL PROCESO (registro oficial OCDS):\n{}\n\nPASAJES LEGALES:\n{}",
+                        truncar_en(&texto_doc, 12000),
+                        ctx.resumen,
+                        pasajes_texto
+                    )
+                }
+                None => format!(
+                    "DOCUMENTO:\n{}\n\nPASAJES LEGALES:\n{}",
+                    truncar_en(&texto_doc, 12000),
+                    pasajes_texto
+                ),
+            };
+            let cuerpo = serde_json::json!({
+                "model": modelo_usado,
+                "stream": false,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": instruccion_sistema
+                    },
+                    {
+                        "role": "user",
+                        "content": contenido_usuario
+                    }
+                ]
+            });
+            let cliente = reqwest::Client::builder()
+                .timeout(Duration::from_secs(180))
+                .build()
+                .map_err(|_| error_ia())?;
+            let base_limpia = base.trim_end_matches('/');
+            let cuerpo_texto = serde_json::to_string(&cuerpo).map_err(|_| error_ia())?;
+            let respuesta = cliente
+                .post(format!("{base_limpia}/api/chat"))
+                .header("content-type", "application/json")
+                .body(cuerpo_texto)
+                .send()
+                .await
+                .map_err(|_| error_ia())?;
+            if !respuesta.status().is_success() {
+                return Err(error_ia());
+            }
+            let texto_respuesta = respuesta.text().await.map_err(|_| error_respuesta_ia())?;
+            let valor: serde_json::Value =
+                serde_json::from_str(&texto_respuesta).map_err(|_| error_respuesta_ia())?;
+            let contenido = valor
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .ok_or_else(error_respuesta_ia)?;
+            // El modelo puede envolver el JSON en texto/markdown: se toma
+            // el primer '{'..último '}' del contenido.
+            let inicio = contenido.find('{').ok_or_else(error_respuesta_ia)?;
+            let fin = contenido.rfind('}').ok_or_else(error_respuesta_ia)?;
+            if fin < inicio {
+                return Err(error_respuesta_ia());
+            }
+            let parcial: AnalisisParcial =
+                serde_json::from_str(&contenido[inicio..=fin]).map_err(|_| error_respuesta_ia())?;
+            if parcial.resumen.trim().is_empty() {
+                return Err(error_respuesta_ia());
+            }
+            AnalisisIA {
+                resumen: parcial.resumen,
+                puntos_clave: parcial.puntos_clave,
+                riesgos: parcial.riesgos,
+                plazos: parcial.plazos,
+                montos: parcial.montos,
+                modelo: modelo_usado,
+                generado_en: ahora_rfc3339(),
+                fundamento: !pasajes.is_empty(),
+                con_contexto_proceso: contexto.is_some(),
+            }
+        }
+    };
+
+    guardar_analisis(app_data, doc_id, &resultado)?;
+    Ok(resultado)
+}
+
+/// Analiza un documento con el modelo local de Ollama (loopback) o, si no
+/// hay ninguno, con el resumen básico extractivo. Si se pasa un cliente
+/// SERCOP y un código/OCID de proceso, el análisis contrasta además el
+/// documento contra el registro oficial OCDS de ese proceso (best-effort:
+/// si el registro no se puede leer, se analiza sin contexto).
+pub async fn analizar(
+    app_data: &Path,
+    doc_id: &str,
+    modelo: Option<&str>,
+    sercop: Option<&SercopClient>,
+    ocid: Option<&str>,
+) -> Result<AnalisisIA, CommandError> {
+    analizar_en(
+        app_data,
+        doc_id,
+        modelo.map(|m| m.to_string()),
+        sercop,
+        ocid,
+        OLLAMA_BASE,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TEXTO_LARGO: &str = "Pliego de contratación para la adquisición de insumos médicos. El presupuesto referencial es de USD 50000 dólares. La garantía de fiel cumplimiento equivale al diez por ciento del monto. El plazo de entrega es de treinta días calendario desde la firma del contrato. La multa por incumplimiento asciende al uno por ciento diario. El pago se realizará contra entrega total a satisfacción. Está prohibido ceder el contrato sin autorización escrita de la entidad.";
+
+    fn dir_temporal() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    /// Crea un DOCX mínimo válido (un `word/document.xml`) en `ruta`.
+    fn crear_docx(ruta: &Path, parrafos_docx: &[&str]) {
+        let archivo = fs::File::create(ruta).unwrap();
+        let mut zip = zip::ZipWriter::new(archivo);
+        let opciones = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", opciones).unwrap();
+        let mut xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:document xmlns:w=\"urn:x\">\
+             <w:body>",
+        );
+        for p in parrafos_docx {
+            xml.push_str(&format!("<w:p><w:r><w:t>{p}</w:t></w:r></w:p>"));
+        }
+        xml.push_str("</w:body></w:document>");
+        zip.write_all(xml.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    /// PDF mínimo uncomprimido con una línea de texto y xref correcto.
+    fn pdf_minimo(texto: &str) -> Vec<u8> {
+        let escapado = texto
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let flujo = format!("BT /F1 24 Tf 100 700 Td ({escapado}) Tj ET");
+        let objetos: Vec<String> = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{}\nendstream", flujo.len(), flujo),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        ];
+        let mut salida = String::from("%PDF-1.4\n");
+        let mut offsets: Vec<usize> = Vec::new();
+        for (i, cuerpo) in objetos.iter().enumerate() {
+            offsets.push(salida.len());
+            salida.push_str(&format!("{} 0 obj\n{}\nendobj\n", i + 1, cuerpo));
+        }
+        let xref_pos = salida.len();
+        salida.push_str(&format!("xref\n0 {}\n", objetos.len() + 1));
+        salida.push_str("0000000000 65535 f \n");
+        for off in &offsets {
+            salida.push_str(&format!("{:010} 00000 n \n", off));
+        }
+        salida.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objetos.len() + 1,
+            xref_pos
+        ));
+        salida.into_bytes()
+    }
+
+    #[test]
+    fn extraer_txt_y_docx() {
+        let dir = dir_temporal();
+        let txt = dir.path().join("t.txt");
+        fs::write(&txt, "texto plano de prueba").unwrap();
+        assert_eq!(extraer_texto(&txt, "txt").unwrap(), "texto plano de prueba");
+
+        let docx = dir.path().join("t.docx");
+        crear_docx(
+            &docx,
+            &["Primera linea del pliego", "Segunda linea del pliego"],
+        );
+        let texto = extraer_texto(&docx, "docx").unwrap();
+        assert!(texto.contains("Primera linea del pliego"), "{texto}");
+        assert!(texto.contains("Segunda linea del pliego"), "{texto}");
+        assert!(
+            texto.contains('\n'),
+            "párrafos separados por salto: {texto:?}"
+        );
+    }
+
+    #[test]
+    fn extraer_pdf_minimo_contiene_texto() {
+        let dir = dir_temporal();
+        let pdf = dir.path().join("t.pdf");
+        fs::write(&pdf, pdf_minimo("Hola mundo pliegos")).unwrap();
+        let texto = extraer_texto(&pdf, "pdf").unwrap();
+        assert!(
+            texto.contains("Hola mundo"),
+            "el PDF mínimo debe extraerse: {texto:?}"
+        );
+    }
+
+    #[test]
+    fn extraer_pdf_basura_es_error() {
+        let dir = dir_temporal();
+        let pdf = dir.path().join("basura.pdf");
+        fs::write(&pdf, b"esto no es un pdf en absoluto").unwrap();
+        let err = extraer_texto(&pdf, "pdf").unwrap_err();
+        assert_eq!(err.codigo, "INVALID_FILE");
+    }
+
+    #[test]
+    fn celdas_a_texto_une_no_vacias() {
+        let celdas = vec![
+            calamine::Data::String("Presupuesto".to_string()),
+            calamine::Data::Float(50000.0),
+            calamine::Data::Empty,
+            calamine::Data::String(" USD ".to_string()),
+        ];
+        let linea = celdas_a_texto(&celdas);
+        assert!(linea.contains("Presupuesto"), "{linea}");
+        assert!(linea.contains("50000"), "{linea}");
+        assert!(linea.contains("USD"), "{linea}");
+        assert_eq!(linea.matches(" | ").count(), 2, "{linea}");
+    }
+
+    /// XLSX mínimo válido (workbook + una hoja con shared strings).
+    fn crear_xlsx(ruta: &Path) {
+        let archivo = fs::File::create(ruta).unwrap();
+        let mut zip = zip::ZipWriter::new(archivo);
+        let opciones = zip::write::SimpleFileOptions::default();
+        let entradas: [(&str, &str); 6] = [
+            (
+                "[Content_Types].xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/></Types>",
+            ),
+            (
+                "_rels/.rels",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+            ),
+            (
+                "xl/workbook.xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Presupuesto\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/></Relationships>",
+            ),
+            (
+                "xl/sharedStrings.xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"2\" uniqueCount=\"2\"><si><t>Presupuesto referencial</t></si><si><t>USD 50000</t></si></sst>",
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"s\"><v>1</v></c></row></sheetData></worksheet>",
+            ),
+        ];
+        for (nombre, contenido) in entradas {
+            zip.start_file(nombre, opciones).unwrap();
+            zip.write_all(contenido.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn extraer_xlsx_minimo_contiene_celdas() {
+        let dir = dir_temporal();
+        let xlsx = dir.path().join("t.xlsx");
+        crear_xlsx(&xlsx);
+        let texto = extraer_texto(&xlsx, "xlsx").unwrap();
+        assert!(texto.contains("Hoja: Presupuesto"), "{texto}");
+        assert!(texto.contains("Presupuesto referencial"), "{texto}");
+        assert!(texto.contains("USD 50000"), "{texto}");
+    }
+
+    #[test]
+    fn agregar_txt_y_docx_crea_manifiesto_y_texto() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let origen_txt = dir.path().join("pliego.txt");
+        fs::write(&origen_txt, TEXTO_LARGO).unwrap();
+        let origen_docx = dir.path().join("tdr.docx");
+        crear_docx(&origen_docx, &[TEXTO_LARGO]);
+
+        let agregados = agregar_documentos(
+            &app_data,
+            &[origen_txt, origen_docx],
+            DestinoAnalisis::Analisis,
+        )
+        .unwrap();
+        assert_eq!(agregados.len(), 2);
+
+        let listados = listar(&app_data, DestinoAnalisis::Analisis);
+        assert_eq!(listados.len(), 2);
+        for entrada in &listados {
+            assert!(
+                entrada.ruta_relativa.starts_with("analisis/"),
+                "{}",
+                entrada.ruta_relativa
+            );
+            assert!(entrada.texto_chars >= MIN_TEXTO_CHARS);
+            assert!(!entrada.tiene_analisis);
+            let dir_doc = app_data.join("analisis").join(&entrada.id);
+            assert!(dir_doc.join("texto.txt").exists());
+            let texto = fs::read_to_string(dir_doc.join("texto.txt")).unwrap();
+            assert!(texto.contains("presupuesto referencial"), "{texto}");
+        }
+        // El original copiado existe con la extensión esperada.
+        assert!(
+            listados
+                .iter()
+                .any(|e| e.ruta_relativa.ends_with("original.txt"))
+        );
+        assert!(
+            listados
+                .iter()
+                .any(|e| e.ruta_relativa.ends_with("original.docx"))
+        );
+    }
+
+    #[test]
+    fn agregar_rechaza_exe_sin_crear_carpeta() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let origen = dir.path().join("malo.exe");
+        fs::write(&origen, TEXTO_LARGO).unwrap();
+        let err = agregar_documentos(&app_data, &[origen], DestinoAnalisis::Analisis).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_FILE_TYPE");
+        assert!(listar(&app_data, DestinoAnalisis::Analisis).is_empty());
+        let base = app_data.join("analisis");
+        if base.exists() {
+            assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn agregar_rechaza_grande() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let origen = dir.path().join("grande.txt");
+        let f = fs::File::create(&origen).unwrap();
+        f.set_len(MAX_BYTES + 1).unwrap();
+        drop(f);
+        let err = agregar_documentos(&app_data, &[origen], DestinoAnalisis::Analisis).unwrap_err();
+        assert_eq!(err.codigo, "TOO_LARGE_FILE");
+        assert!(listar(&app_data, DestinoAnalisis::Analisis).is_empty());
+    }
+
+    #[test]
+    fn agregar_sin_texto_legible_no_deja_huerfanos() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let origen = dir.path().join("corto.txt");
+        fs::write(&origen, "  corto ").unwrap();
+        let err = agregar_documentos(&app_data, &[origen], DestinoAnalisis::Analisis).unwrap_err();
+        assert_eq!(err.codigo, "SIN_TEXTO");
+        assert!(listar(&app_data, DestinoAnalisis::Analisis).is_empty());
+        let base = app_data.join("analisis");
+        if base.exists() {
+            assert_eq!(
+                fs::read_dir(&base).unwrap().count(),
+                0,
+                "sin carpetas huérfanas"
+            );
+        }
+    }
+
+    #[test]
+    fn pasajes_relevantes_elige_el_relevante() {
+        let doc = "La garantía de fiel cumplimiento equivale al diez por ciento del monto \
+                   y la multa por incumplimiento genera sanción económica diaria.";
+        let irrelevante = "Las vacaciones anuales del personal administrativo se regulan \
+                           en el reglamento interno de recursos humanos de la entidad.";
+        let relevante = "La garantía de fiel cumplimiento cubre el monto del contrato \
+                         y su incumplimiento genera multa y sanción diaria.";
+        let corpus = vec![
+            ("Reglamento interno".to_string(), irrelevante.to_string()),
+            ("Ley de contratación".to_string(), relevante.to_string()),
+        ];
+        let pasajes = pasajes_relevantes(doc, &corpus, 6, 6000);
+        assert_eq!(pasajes.len(), 1, "{pasajes:?}");
+        assert!(
+            pasajes[0].starts_with("[P1] (Ley de contratación)"),
+            "{}",
+            pasajes[0]
+        );
+        assert!(pasajes[0].contains("garantía"), "{}", pasajes[0]);
+    }
+
+    #[test]
+    fn resumen_basico_extrae_por_claves() {
+        let analisis = resumen_basico(TEXTO_LARGO);
+        assert!(!analisis.resumen.is_empty());
+        assert!(analisis.resumen.chars().count() <= 600);
+        assert!(
+            analisis
+                .puntos_clave
+                .iter()
+                .any(|s| s.to_lowercase().contains("plazo")),
+            "{:?}",
+            analisis.puntos_clave
+        );
+        assert!(
+            analisis
+                .riesgos
+                .iter()
+                .any(|s| s.to_lowercase().contains("multa")),
+            "{:?}",
+            analisis.riesgos
+        );
+        assert!(
+            analisis
+                .plazos
+                .iter()
+                .any(|s| s.to_lowercase().contains("días")),
+            "{:?}",
+            analisis.plazos
+        );
+        assert!(
+            analisis.montos.iter().any(|s| s.contains("USD")),
+            "{:?}",
+            analisis.montos
+        );
+        assert_eq!(analisis.modelo, "extractivo-local");
+        assert!(!analisis.fundamento);
+    }
+
+    #[tokio::test]
+    async fn detectar_ia_con_modelos_mock() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [{"name": "llama3:8b"}, {"name": "qwen3:4b"}]
+            })))
+            .mount(&server)
+            .await;
+        let info = detectar_ia_en(&server.uri()).await;
+        assert!(info.disponible);
+        assert_eq!(info.modelos, vec!["llama3:8b", "qwen3:4b"]);
+        assert_eq!(info.detalle, DETALLE_DETECTADO);
+        // La elección prefiere Qwen aunque no sea el primero.
+        assert_eq!(elegir_modelo(&info.modelos).as_deref(), Some("qwen3:4b"));
+    }
+
+    #[tokio::test]
+    async fn detectar_ia_sin_ollama_es_no_disponible() {
+        // Puerto 9 (discard): conexión rechazada de inmediato.
+        let info = detectar_ia_en("http://127.0.0.1:9").await;
+        assert!(!info.disponible);
+        assert!(info.modelos.is_empty());
+        assert!(
+            info.detalle.contains("No se detectó Ollama"),
+            "{}",
+            info.detalle
+        );
+    }
+
+    /// Siembra un documento de análisis y uno legal en un app_data temporal.
+    fn sembrar_app(dir: &tempfile::TempDir) -> (PathBuf, String) {
+        let app_data = dir.path().join("app");
+        let origen = dir.path().join("pliego.txt");
+        fs::write(&origen, TEXTO_LARGO).unwrap();
+        let agregados =
+            agregar_documentos(&app_data, &[origen], DestinoAnalisis::Analisis).unwrap();
+        let id = agregados[0].id.clone();
+
+        let origen_legal = dir.path().join("ley.txt");
+        fs::write(
+            &origen_legal,
+            "La garantía de fiel cumplimiento equivale al diez por ciento del monto \
+             del contrato y su incumplimiento genera multa diaria y sanción \
+             económica conforme a la ley.",
+        )
+        .unwrap();
+        agregar_documentos(&app_data, &[origen_legal], DestinoAnalisis::Legal).unwrap();
+        (app_data, id)
+    }
+
+    #[tokio::test]
+    async fn analizar_con_mock_y_fundamento() {
+        let dir = dir_temporal();
+        let (app_data, id) = sembrar_app(&dir);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [{"name": "qwen3:4b"}]
+            })))
+            .mount(&server)
+            .await;
+        let contenido_ia = serde_json::json!({
+            "resumen": "Resumen del pliego de prueba.",
+            "puntos_clave": ["Presupuesto USD 50000"],
+            "riesgos": ["Multa diaria por incumplimiento [P1]"],
+            "plazos": ["Entrega en treinta días"],
+            "montos": ["USD 50000"]
+        })
+        .to_string();
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "message": {"content": contenido_ia}
+            })))
+            .mount(&server)
+            .await;
+
+        let analisis = analizar_en(&app_data, &id, None, None, None, &server.uri())
+            .await
+            .unwrap();
+        assert_eq!(analisis.modelo, "qwen3:4b");
+        assert_eq!(analisis.resumen, "Resumen del pliego de prueba.");
+        assert_eq!(analisis.montos, vec!["USD 50000".to_string()]);
+        assert!(
+            analisis.fundamento,
+            "con pasaje legal citado hay fundamento"
+        );
+
+        let ruta_json = app_data.join("analisis").join(&id).join("analisis.json");
+        assert!(ruta_json.exists(), "analisis.json guardado");
+        let listados = listar(&app_data, DestinoAnalisis::Analisis);
+        assert!(listados[0].tiene_analisis);
+    }
+
+    #[tokio::test]
+    async fn analizar_chat_500_es_ia_error() {
+        let dir = dir_temporal();
+        let (app_data, id) = sembrar_app(&dir);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [{"name": "qwen3:4b"}]
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let err = analizar_en(&app_data, &id, None, None, None, &server.uri())
+            .await
+            .unwrap_err();
+        assert_eq!(err.codigo, "IA_ERROR");
+    }
+
+    #[tokio::test]
+    async fn analizar_sin_modelos_cae_a_extractivo() {
+        let dir = dir_temporal();
+        let (app_data, id) = sembrar_app(&dir);
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": []
+            })))
+            .mount(&server)
+            .await;
+        let analisis = analizar_en(&app_data, &id, None, None, None, &server.uri())
+            .await
+            .unwrap();
+        assert_eq!(analisis.modelo, "extractivo-local");
+        assert!(!analisis.fundamento);
+        assert!(!analisis.con_contexto_proceso);
+        assert!(
+            analisis.resumen.contains("presupuesto referencial"),
+            "{}",
+            analisis.resumen
+        );
+    }
+
+    // --- Contexto del proceso (registro OCDS vía SERCOP) -------------------
+
+    const RECORD_JSON: &str = r#"{"releases":[{"ocid":"ocds-5wno2w-SIE-TEST-001","buyer":{"id":"EC-RUC-1799999999001","name":"ENTIDAD DE PRUEBA"},"tender":{"id":"SIE-TEST-001","title":"Adquisición de insumos de prueba","procurementMethod":"sie","procurementMethodDetails":"Subasta Inversa Electrónica","status":"active","value":{"amount":12345},"procuringEntity":{"id":"EC-RUC-1799999999001","name":"ENTIDAD DE PRUEBA"},"tenderPeriod":{"endDate":"2026-03-01T00:00:00Z"}},"awards":[{"items":[{"description":"Insumo médico A","quantity":10,"classification":{"id":"3310000000"},"unit":{"value":{"amount":100.5}}},{"description":"Insumo médico B","quantity":5,"classification":{"id":"3310000001"},"unit":{"value":{"amount":200}}}]}]}]}"#;
+
+    /// Cliente SERCOP de test contra el mismo MockServer (base `{uri}/api`,
+    /// así el record se pide en `/api/record`).
+    fn cliente_sercop_mock(
+        server: &MockServer,
+    ) -> (tempfile::TempDir, crate::sercop::SercopClient) {
+        let dir = dir_temporal();
+        let store = crate::store::Store::open_en(&dir.path().join("test.db")).unwrap();
+        let cliente = crate::sercop::SercopClient::en_test(
+            format!("{}/api", server.uri()),
+            std::sync::Arc::new(std::sync::Mutex::new(store)),
+            std::time::Duration::from_secs(300),
+            vec![std::time::Duration::from_millis(1)],
+            crate::sercop::MAX_BYTES_PROD,
+        )
+        .unwrap();
+        (dir, cliente)
+    }
+
+    async fn montar_ollama_ok(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [{"name": "qwen3:4b"}]
+            })))
+            .mount(server)
+            .await;
+        let contenido_ia = serde_json::json!({
+            "resumen": "Resumen con contexto.",
+            "puntos_clave": ["Presupuesto USD 50000"],
+            "riesgos": [],
+            "plazos": ["Entrega en treinta días"],
+            "montos": ["USD 50000"]
+        })
+        .to_string();
+        Mock::given(method("POST"))
+            .and(path("/api/chat"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "message": {"content": contenido_ia}
+            })))
+            .mount(server)
+            .await;
+    }
+
+    async fn montar_record_ok(server: &MockServer) {
+        Mock::given(method("GET"))
+            .and(path("/api/record"))
+            .and(query_param("ocid", "ocds-5wno2w-SIE-TEST-001"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(RECORD_JSON.to_string(), "application/json"),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[test]
+    fn resumen_proceso_omite_partes_ausentes_y_normaliza_ocid() {
+        assert_eq!(ocid_completo("SIE-1"), "ocds-5wno2w-SIE-1");
+        assert_eq!(
+            ocid_completo("  OCDS-5wno2w-SIE-1 "),
+            "OCDS-5wno2w-SIE-1",
+            "ya completo: se usa tal cual (recortado)"
+        );
+
+        let detalle = ProcesoDetalle {
+            ocid: "ocds-5wno2w-X-1".to_string(),
+            codigo_proceso: None,
+            titulo: Some("  Título X ".to_string()),
+            entidad: Some("ENTIDAD X".to_string()),
+            entidad_ruc: None,
+            metodo: Some("sie".to_string()),
+            tipo_proceso: None,
+            estado: None,
+            monto_usd: None,
+            fecha_fin: None,
+            items: Vec::new(),
+            documentos: Vec::new(),
+        };
+        let ctx = contexto_desde_detalle(&detalle);
+        assert!(ctx.resumen.contains("Código: X-1"), "{}", ctx.resumen);
+        assert!(ctx.resumen.contains("Título: Título X"), "{}", ctx.resumen);
+        assert!(
+            ctx.resumen.contains("Entidad: ENTIDAD X"),
+            "{}",
+            ctx.resumen
+        );
+        assert!(
+            !ctx.resumen.contains("RUC"),
+            "sin RUC si es None: {}",
+            ctx.resumen
+        );
+        assert!(ctx.resumen.contains("Tipo/Método: sie"), "{}", ctx.resumen);
+        assert!(!ctx.resumen.contains("Monto:"), "{}", ctx.resumen);
+        assert!(
+            ctx.resumen.contains("Ítems: (sin ítems en el record)"),
+            "{}",
+            ctx.resumen
+        );
+        assert_eq!(ctx.prefijo, "Proceso X-1: ENTIDAD X · sie. ");
+    }
+
+    #[tokio::test]
+    async fn analizar_con_contexto_proceso_usa_record_y_marca_contexto() {
+        let dir = dir_temporal();
+        let (app_data, id) = sembrar_app(&dir);
+        let server = MockServer::start().await;
+        montar_ollama_ok(&server).await;
+        montar_record_ok(&server).await;
+        let (_dir_sercop, cliente) = cliente_sercop_mock(&server);
+
+        // Código corto → se normaliza a ocds-5wno2w-SIE-TEST-001 al pedir
+        // el record (el mock solo casa con query_param exacto).
+        let analisis = analizar_en(
+            &app_data,
+            &id,
+            None,
+            Some(&cliente),
+            Some("SIE-TEST-001"),
+            &server.uri(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(analisis.modelo, "qwen3:4b");
+        assert!(analisis.con_contexto_proceso);
+        assert!(analisis.fundamento, "la base legal sembrada aporta pasajes");
+
+        // El cuerpo enviado al chat incluye la sección del proceso.
+        let recibidas = server.received_requests().await.unwrap();
+        let chat = recibidas
+            .iter()
+            .find(|r| r.url.path() == "/api/chat")
+            .expect("debe haber una petición al chat");
+        let cuerpo = String::from_utf8_lossy(&chat.body).into_owned();
+        assert!(
+            cuerpo.contains("DATOS DEL PROCESO (registro oficial OCDS)"),
+            "{cuerpo}"
+        );
+        assert!(cuerpo.contains("ENTIDAD DE PRUEBA"), "{cuerpo}");
+        assert!(cuerpo.contains("12345"), "{cuerpo}");
+        assert!(cuerpo.contains("Insumo médico A"), "{cuerpo}");
+        assert!(
+            cuerpo.contains("Contrasta el documento contra los datos del proceso"),
+            "{cuerpo}"
+        );
+    }
+
+    #[tokio::test]
+    async fn analizar_contexto_404_continua_sin_contexto() {
+        let dir = dir_temporal();
+        let (app_data, id) = sembrar_app(&dir);
+        let server = MockServer::start().await;
+        montar_ollama_ok(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/api/record"))
+            .and(query_param("ocid", "ocds-5wno2w-SIE-TEST-001"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        let (_dir_sercop, cliente) = cliente_sercop_mock(&server);
+
+        let analisis = analizar_en(
+            &app_data,
+            &id,
+            None,
+            Some(&cliente),
+            Some("SIE-TEST-001"),
+            &server.uri(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            analisis.modelo, "qwen3:4b",
+            "el análisis no falla por el 404"
+        );
+        assert!(!analisis.con_contexto_proceso);
+
+        let recibidas = server.received_requests().await.unwrap();
+        let chat = recibidas
+            .iter()
+            .find(|r| r.url.path() == "/api/chat")
+            .expect("debe haber una petición al chat");
+        let cuerpo = String::from_utf8_lossy(&chat.body).into_owned();
+        assert!(!cuerpo.contains("DATOS DEL PROCESO"), "{cuerpo}");
+    }
+
+    #[tokio::test]
+    async fn analizar_fallback_con_contexto_antepone_proceso() {
+        let dir = dir_temporal();
+        let (app_data, id) = sembrar_app(&dir);
+        let server = MockServer::start().await;
+        // Sin modelos en Ollama ⇒ fallback extractivo, pero con contexto.
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": []
+            })))
+            .mount(&server)
+            .await;
+        montar_record_ok(&server).await;
+        let (_dir_sercop, cliente) = cliente_sercop_mock(&server);
+
+        let analisis = analizar_en(
+            &app_data,
+            &id,
+            None,
+            Some(&cliente),
+            Some("SIE-TEST-001"),
+            &server.uri(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(analisis.modelo, "extractivo-local");
+        assert!(analisis.con_contexto_proceso);
+        assert!(!analisis.fundamento);
+        assert!(
+            analisis
+                .resumen
+                .starts_with("Proceso SIE-TEST-001: ENTIDAD DE PRUEBA"),
+            "{}",
+            analisis.resumen
+        );
+        assert!(
+            analisis.resumen.contains("Monto 12345"),
+            "{}",
+            analisis.resumen
+        );
+        assert!(
+            analisis.resumen.contains("presupuesto referencial"),
+            "{}",
+            analisis.resumen
+        );
+    }
+
+    #[test]
+    fn eliminar_y_leer_texto() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let origen = dir.path().join("pliego.txt");
+        fs::write(&origen, TEXTO_LARGO).unwrap();
+        let agregados =
+            agregar_documentos(&app_data, &[origen], DestinoAnalisis::Analisis).unwrap();
+        let id = agregados[0].id.clone();
+
+        let texto = leer_texto(&app_data, DestinoAnalisis::Analisis, &id).unwrap();
+        assert!(texto.contains("garantía de fiel cumplimiento"), "{texto}");
+
+        // Id con traversal: jamás sale de la carpeta del destino.
+        let err = eliminar(&app_data, DestinoAnalisis::Analisis, "../fuera").unwrap_err();
+        assert_eq!(err.codigo, "NOT_FOUND");
+        assert_eq!(listar(&app_data, DestinoAnalisis::Analisis).len(), 1);
+
+        eliminar(&app_data, DestinoAnalisis::Analisis, &id).unwrap();
+        assert!(listar(&app_data, DestinoAnalisis::Analisis).is_empty());
+        assert!(!app_data.join("analisis").join(&id).exists());
+        let err = leer_texto(&app_data, DestinoAnalisis::Analisis, &id).unwrap_err();
+        assert_eq!(err.codigo, "NOT_FOUND");
+    }
+}

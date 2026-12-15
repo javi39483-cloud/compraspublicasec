@@ -25,6 +25,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::alerts::{
     ConfigRevision, OutcomeRevision, SETTING_INTERVALO, SETTING_MAX_PAGINAS, SETTING_ULTIMA,
 };
+use crate::analisis::{AnalisisIA, DestinoAnalisis, DocEntrada, InfoIA};
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
 use crate::store::{Alert, Attachment, Favorite, NuevoFavorite, PipelineCard, Store, StoreError};
 
@@ -833,6 +834,105 @@ pub fn delete_attachment(
     }
     con_store(&state, |s| s.delete_attachment(attachment_id))?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Revisión de documentos (pliegos) + base legal + IA local (Ollama loopback)
+// ---------------------------------------------------------------------------
+
+/// Agrega documentos a revisar (rutas elegidas con el selector, ya en el
+/// disco del usuario). Éxito parcial: devuelve las entradas agregadas.
+#[tauri::command]
+pub fn agregar_documentos_analisis(
+    state: State<'_, AppState>,
+    rutas: Vec<String>,
+) -> Result<Vec<DocEntrada>, CommandError> {
+    let paths: Vec<PathBuf> = rutas.iter().map(PathBuf::from).collect();
+    crate::analisis::agregar_documentos(&state.app_data, &paths, DestinoAnalisis::Analisis)
+}
+
+/// Lista los documentos de revisión guardados en esta PC.
+#[tauri::command]
+pub fn listar_documentos_analisis(
+    state: State<'_, AppState>,
+) -> Result<Vec<DocEntrada>, CommandError> {
+    Ok(crate::analisis::listar(
+        &state.app_data,
+        DestinoAnalisis::Analisis,
+    ))
+}
+
+/// Elimina un documento de revisión (carpeta completa + entrada).
+#[tauri::command]
+pub fn eliminar_documento_analisis(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), CommandError> {
+    crate::analisis::eliminar(&state.app_data, DestinoAnalisis::Analisis, &id)
+}
+
+/// Devuelve el texto extraído de un documento de revisión (acotado).
+#[tauri::command]
+pub fn ver_texto_documento(state: State<'_, AppState>, id: String) -> Result<String, CommandError> {
+    crate::analisis::leer_texto(&state.app_data, DestinoAnalisis::Analisis, &id)
+}
+
+/// Agrega documentos normativos a la base legal local opcional.
+#[tauri::command]
+pub fn agregar_documentos_legales(
+    state: State<'_, AppState>,
+    rutas: Vec<String>,
+) -> Result<Vec<DocEntrada>, CommandError> {
+    let paths: Vec<PathBuf> = rutas.iter().map(PathBuf::from).collect();
+    crate::analisis::agregar_documentos(&state.app_data, &paths, DestinoAnalisis::Legal)
+}
+
+/// Lista los documentos de la base legal local.
+#[tauri::command]
+pub fn listar_documentos_legales(
+    state: State<'_, AppState>,
+) -> Result<Vec<DocEntrada>, CommandError> {
+    Ok(crate::analisis::listar(
+        &state.app_data,
+        DestinoAnalisis::Legal,
+    ))
+}
+
+/// Elimina un documento de la base legal (carpeta completa + entrada).
+#[tauri::command]
+pub fn eliminar_documento_legal(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), CommandError> {
+    crate::analisis::eliminar(&state.app_data, DestinoAnalisis::Legal, &id)
+}
+
+/// Detecta Ollama en loopback (nunca es `Err`: sin IA se informa en el
+/// propio resultado para que la UI siga con el resumen básico).
+#[tauri::command]
+pub async fn detectar_ia(_state: State<'_, AppState>) -> Result<InfoIA, CommandError> {
+    Ok(crate::analisis::detectar_ia().await)
+}
+
+/// Analiza un documento con el modelo local (o resumen básico sin IA).
+/// `modelo` omitido ⇒ se usa el Qwen detectado en Ollama. `ocid` (código
+/// corto u OCID completo) es OPCIONAL: si viene y el registro oficial se
+/// puede leer, el análisis contrasta además contra ese proceso.
+#[tauri::command]
+pub async fn analizar_documento(
+    state: State<'_, AppState>,
+    id: String,
+    modelo: Option<String>,
+    ocid: Option<String>,
+) -> Result<AnalisisIA, CommandError> {
+    crate::analisis::analizar(
+        &state.app_data,
+        &id,
+        modelo.as_deref(),
+        Some(&state.client),
+        ocid.as_deref(),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------

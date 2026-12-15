@@ -1,5 +1,11 @@
 /** Vistas disponibles en la carcasa de la app. */
-export type Vista = "buscar" | "infimas" | "alertas" | "pipeline" | "ajustes";
+export type Vista =
+  | "buscar"
+  | "infimas"
+  | "alertas"
+  | "pipeline"
+  | "revisar"
+  | "ajustes";
 
 interface SidebarProps {
   vista: Vista;
@@ -11,6 +17,7 @@ const ITEMS: ReadonlyArray<{ id: Vista; label: string }> = [
   { id: "infimas", label: "Ínfimas" },
   { id: "alertas", label: "Mis CPC y alertas" },
   { id: "pipeline", label: "Pipeline" },
+  { id: "revisar", label: "Revisar pliegos" },
   { id: "ajustes", label: "Ajustes" },
 ];
 

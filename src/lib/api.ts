@@ -18,12 +18,15 @@ import {
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   Alert,
+  AnalisisIA,
   Attachment,
   CommandError,
   CpcSettings,
+  DocEntrada,
   ExportOutcome,
   Favorite,
   ImportOutcome,
+  InfoIA,
   InfoLocal,
   OutcomeRevision,
   PipelineCard,
@@ -281,6 +284,92 @@ export async function seleccionarArchivoAdjunto(): Promise<string | null> {
     return typeof primero === "string" ? primero : null;
   }
   return null;
+}
+
+/**
+ * Selector de documentos para revisión/análisis (PDF, DOCX, XLSX, TXT,
+ * selección múltiple). Retorno defensivo como `unknown`: string → `[ruta]`;
+ * array → solo sus strings; cualquier otra cosa → `[]`.
+ */
+export async function seleccionarDocumentosAnalisis(): Promise<string[]> {
+  const seleccionado: unknown = await open({
+    multiple: true,
+    filters: [
+      { name: "Documentos", extensions: ["pdf", "docx", "xlsx", "txt"] },
+    ],
+  });
+  if (typeof seleccionado === "string") return [seleccionado];
+  if (Array.isArray(seleccionado)) {
+    return seleccionado.filter(
+      (v): v is string => typeof v === "string",
+    );
+  }
+  return [];
+}
+
+/**
+ * Agrega documentos de revisión desde rutas del disco del usuario.
+ * Arg `rutas` tal cual (éxito parcial: devuelve los agregados).
+ */
+export function agregarDocumentosAnalisis(
+  rutas: string[],
+): Promise<DocEntrada[]> {
+  return invoke<DocEntrada[]>("agregar_documentos_analisis", { rutas });
+}
+
+/** Documentos de revisión guardados en esta PC. Sin argumentos. */
+export function listarDocumentosAnalisis(): Promise<DocEntrada[]> {
+  return invoke<DocEntrada[]>("listar_documentos_analisis");
+}
+
+/** Elimina un documento de revisión. Arg `id`. */
+export function eliminarDocumentoAnalisis(id: string): Promise<void> {
+  return invoke<void>("eliminar_documento_analisis", { id });
+}
+
+/** Texto extraído de un documento de revisión (acotado). Arg `id`. */
+export function verTextoDocumento(id: string): Promise<string> {
+  return invoke<string>("ver_texto_documento", { id });
+}
+
+/** Agrega documentos normativos a la base legal local. Arg `rutas`. */
+export function agregarDocumentosLegales(
+  rutas: string[],
+): Promise<DocEntrada[]> {
+  return invoke<DocEntrada[]>("agregar_documentos_legales", { rutas });
+}
+
+/** Documentos de la base legal local. Sin argumentos. */
+export function listarDocumentosLegales(): Promise<DocEntrada[]> {
+  return invoke<DocEntrada[]>("listar_documentos_legales");
+}
+
+/** Elimina un documento de la base legal. Arg `id`. */
+export function eliminarDocumentoLegal(id: string): Promise<void> {
+  return invoke<void>("eliminar_documento_legal", { id });
+}
+
+/** Detecta Ollama local (loopback). Sin argumentos; nunca rechaza por ausencia de IA. */
+export function detectarIA(): Promise<InfoIA> {
+  return invoke<InfoIA>("detectar_ia");
+}
+
+/**
+ * Analiza un documento con IA local (u resumen básico si no hay modelo).
+ * Args `id`, `modelo` (`modelo ?? null`: omitido ⇒ Qwen detectado) y
+ * `ocid` opcional (`ocid ?? null`): código/OCID del proceso para
+ * contrastar el documento contra el registro oficial OCDS.
+ */
+export function analizarDocumento(
+  id: string,
+  modelo?: string,
+  ocid?: string,
+): Promise<AnalisisIA> {
+  return invoke<AnalisisIA>("analizar_documento", {
+    id,
+    modelo: modelo ?? null,
+    ocid: ocid ?? null,
+  });
 }
 
 /** Exporta el respaldo ZIP completo (BD + adjuntos) a `destino`. Arg `destino`. */
