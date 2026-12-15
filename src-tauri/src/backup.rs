@@ -853,6 +853,15 @@ fn u64_en(buf: &[u8], off: usize) -> u64 {
 /// exacto (declarado+12+size_of_record == locator_abs). Conteos:
 /// ZIP64 max(total64@+32, on_disk64@+24); ZIP32 max(total16, on_disk16@+8)
 /// — liberales, ≥ la fuente de alocación de zip-rs en ambos casos.
+/// ENVENENADO (asimetría SEC-6): si un candidato ZIP64 no resuelve por
+/// seek EXACTO (locator ausente/mala firma, error de lectura, registro
+/// desplazado del offset declarado — zip-rs lo encuentra por búsqueda de
+/// firma entre declarado y locator y aloca por su conteo —, o cierre
+/// inexacto), TODO el helper devuelve `None` de inmediato: jamás se salta
+/// en silencio hacia el conteo de otro candidato mientras zip-rs podría
+/// alocar por el registro desplazado. Los candidatos no-ZIP64 truncados o
+/// con comentario que no cabe sí se saltan (el finder de zip-rs también
+/// los rechaza, sin conteo posible).
 fn contar_entradas_zip(r: &mut (impl Read + Seek), file_size: u64) -> Option<u64> {
     const EOCD: &[u8] = &[0x50, 0x4B, 0x05, 0x06];
     const LOCATOR: &[u8] = &[0x50, 0x4B, 0x06, 0x07];
@@ -880,41 +889,39 @@ fn contar_entradas_zip(r: &mut (impl Read + Seek), file_size: u64) -> Option<u64
         let cd_offset = u32_en(&cola, p + 16);
 
         // Resolución liberal por candidato: ningún chequeo de cotas/CD/
-        // discos/versiones — solo el conteo que allocaría. Lo irresoluble
-        // (lecturas fallidas, locator/registro ausentes o sin cierre exacto)
-        // simplemente no cuenta como resoluble.
+        // discos/versiones — solo el conteo que allocaría. Excepción
+        // ZIP64: cualquier fallo de resolución exacta ENVENENA (None
+        // inmediato de todo el helper, sin seguir escaneando) — zip-rs
+        // resuelve registros DESPLAZADOS por búsqueda de firma, así que
+        // saltar un ZIP64 irresoluble-exacto mientras otro candidato
+        // resuelve reabriría el diferencial (Some(chico) aquí vs.
+        // alocación enorme allá).
         let es_zip64 = total16 == 0xFFFF || cd_offset == 0xFFFF_FFFF;
-        let count_candidato: Option<u64> = if es_zip64 {
+        if es_zip64 {
             if abs_start < 20 {
-                None
-            } else {
-                let locator_abs = abs_start - 20;
-                let mut locator = [0u8; 20];
-                let resuelve = leer_exact_en(r, locator_abs, &mut locator).is_some()
-                    && locator[0..4] == *LOCATOR;
-                if resuelve {
-                    let eocd64_offset = u64_en(&locator, 8);
-                    let mut registro = [0u8; 56];
-                    let cierra = leer_exact_en(r, eocd64_offset, &mut registro).is_some()
-                        && registro[0..4] == *REGISTRO64
-                        && eocd64_offset
-                            .checked_add(12)
-                            .and_then(|c| c.checked_add(u64_en(&registro, 4)))
-                            == Some(locator_abs);
-                    if cierra {
-                        Some(std::cmp::max(u64_en(&registro, 32), u64_en(&registro, 24)))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+                return None;
             }
+            let locator_abs = abs_start - 20;
+            let mut locator = [0u8; 20];
+            if leer_exact_en(r, locator_abs, &mut locator).is_none() || locator[0..4] != *LOCATOR {
+                return None;
+            }
+            let eocd64_offset = u64_en(&locator, 8);
+            let mut registro = [0u8; 56];
+            if leer_exact_en(r, eocd64_offset, &mut registro).is_none()
+                || registro[0..4] != *REGISTRO64
+            {
+                return None;
+            }
+            let cierre = eocd64_offset
+                .checked_add(12)
+                .and_then(|c| c.checked_add(u64_en(&registro, 4)));
+            if cierre != Some(locator_abs) {
+                return None;
+            }
+            resolubles.push(std::cmp::max(u64_en(&registro, 32), u64_en(&registro, 24)));
         } else {
-            Some(std::cmp::max(total16, on_disk16) as u64)
-        };
-        if let Some(count) = count_candidato {
-            resolubles.push(count);
+            resolubles.push(std::cmp::max(total16, on_disk16) as u64);
         }
     }
 
@@ -1813,6 +1820,21 @@ mod tests {
         ambiguo.extend_from_slice(&eocd(5, 5, 10, 0, &[]));
         ambiguo.extend_from_slice(&eocd(7, 7, 10, 0, &[]));
         assert_eq!(contar(&ambiguo), None);
+
+        // ENVENENADO: registro EOCD64 DESPLAZADO del offset declarado.
+        // El locator declara R-16 pero la firma del registro está en R
+        // (total64=on_disk64=20000, cierre exacto desde la posición
+        // desplazada): zip-rs lo encuentra por búsqueda de firma y aloca
+        // 20000; el seek exacto lee ceros → sin veneno esto devolvería
+        // Some(5) del candidato chico previo. Debe ser None inmediato.
+        let mut envenenado = vec![0u8; 100];
+        envenenado[0..22].copy_from_slice(&eocd(5, 5, 10, 0, &[]));
+        // Firma del registro en 100; size cierra desde ahí: locator en 200.
+        envenenado.extend_from_slice(&registro64(20_000, 200 - 100 - 12));
+        envenenado.resize(200, 0);
+        envenenado.extend_from_slice(&locator(100 - 16));
+        envenenado.extend_from_slice(&eocd(0xFFFF, 0xFFFF, 0, 0, &[]));
+        assert_eq!(contar(&envenenado), None);
     }
 
     #[test]
