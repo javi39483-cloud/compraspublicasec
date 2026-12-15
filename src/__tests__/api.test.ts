@@ -7,6 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   PORTAL_OFICIAL,
+  aCommandError,
   abrirEnlace,
   addCpc,
   getProcess,
@@ -107,5 +108,30 @@ describe("abrirEnlace", () => {
     await expect(abrirEnlace(PORTAL_OFICIAL)).rejects.toThrow(
       "permission denied",
     );
+  });
+});
+
+describe("aCommandError", () => {
+  const FALLBACK = "Mensaje de respaldo.";
+
+  it("pasa tal cual un CommandError del backend (codigo+mensaje string)", () => {
+    const err = { codigo: "RATE_LIMIT", mensaje: "Demasiadas solicitudes." };
+    expect(aCommandError(err, FALLBACK)).toEqual(err);
+  });
+
+  it("una instancia Error cae al fallback", () => {
+    expect(aCommandError(new Error("boom"), FALLBACK)).toEqual({
+      codigo: "ERROR",
+      mensaje: FALLBACK,
+    });
+  });
+
+  it("string plano u otros desconocidos caen al fallback", () => {
+    for (const malo of ["texto suelto", null, undefined, 42, { codigo: 7 }]) {
+      expect(aCommandError(malo, FALLBACK)).toEqual({
+        codigo: "ERROR",
+        mensaje: FALLBACK,
+      });
+    }
   });
 });

@@ -5,6 +5,8 @@ interface StateBannerProps {
   mensaje: string;
   accionLabel?: string;
   onAccion?: () => void;
+  /** Deshabilita el botón de acción (p. ej. mientras hay otra carga en curso). */
+  accionDeshabilitada?: boolean;
 }
 
 const CLASES: Record<TipoBanner, string> = {
@@ -23,6 +25,7 @@ export function StateBanner({
   mensaje,
   accionLabel,
   onAccion,
+  accionDeshabilitada,
 }: StateBannerProps) {
   return (
     <div
@@ -34,7 +37,8 @@ export function StateBanner({
         <button
           type="button"
           onClick={onAccion}
-          className="shrink-0 rounded-md border border-current px-3 py-1 text-xs font-semibold hover:bg-black/5"
+          disabled={accionDeshabilitada === true}
+          className="shrink-0 rounded-md border border-current px-3 py-1 text-xs font-semibold hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {accionLabel}
         </button>

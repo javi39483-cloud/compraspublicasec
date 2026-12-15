@@ -1,7 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
-import { searchProcesses } from "../lib/api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { aCommandError, searchProcesses } from "../lib/api";
 import { formatearFechaHora, formatearUSD } from "../lib/format";
-import { filtrarPorMetodo } from "../lib/searchFilters";
+import {
+  construirParams,
+  filtrarPorMetodo,
+  parsePaginaDestino,
+} from "../lib/searchFilters";
 import type {
   CommandError,
   ProcesoResumen,
@@ -12,24 +16,6 @@ import { ContractDetail } from "./ContractDetail";
 import { StateBanner } from "./StateBanner";
 
 const ANO_ACTUAL = new Date().getFullYear();
-
-/** Normaliza un rechazo desconocido a `CommandError` sin parsear strings. */
-function aCommandError(e: unknown): CommandError {
-  if (
-    typeof e === "object" &&
-    e !== null &&
-    "codigo" in e &&
-    "mensaje" in e &&
-    typeof (e as { codigo: unknown }).codigo === "string" &&
-    typeof (e as { mensaje: unknown }).mensaje === "string"
-  ) {
-    return e as CommandError;
-  }
-  return {
-    codigo: "ERROR",
-    mensaje: "No se pudo completar la búsqueda. Inténtalo de nuevo.",
-  };
-}
 
 /**
  * Vista de búsqueda: filtros → tabla de procesos → paginación.
@@ -55,27 +41,30 @@ export function SearchView() {
   const [ultimosParams, setUltimosParams] = useState<SearchParams | null>(
     null,
   );
+  // Secuencia de búsquedas: solo la última llamada aplica su respuesta
+  // (las acciones de banners pueden disparar sin pasar por los controles
+  // deshabilitados durante la carga).
+  const seqRef = useRef(0);
 
   async function buscar(
     paginaDestino: number,
     paramsExplicitos?: SearchParams,
   ): Promise<void> {
+    const seq = ++seqRef.current;
     let params: SearchParams;
     if (paramsExplicitos !== undefined) {
       params = paramsExplicitos;
     } else {
-      const anoNum = Number(ano);
-      if (!Number.isInteger(anoNum) || anoNum < 2000 || anoNum > 2100) {
+      const construidos = construirParams(
+        { ano, texto, entidad, proveedor },
+        paginaDestino,
+      );
+      if (construidos === null) {
         setErrorLocal("Revisa el año (entre 2000 y 2100).");
+        setCargando(false);
         return;
       }
-      params = {
-        year: anoNum,
-        page: Math.max(1, paginaDestino),
-        search: texto.trim() === "" ? undefined : texto.trim(),
-        buyer: entidad.trim() === "" ? undefined : entidad.trim(),
-        supplier: proveedor.trim() === "" ? undefined : proveedor.trim(),
-      };
+      params = construidos;
     }
     setCargando(true);
     setError(null);
@@ -83,13 +72,31 @@ export function SearchView() {
     setUltimosParams(params);
     try {
       const outcome = await searchProcesses(params);
+      if (seq !== seqRef.current) return; // respuesta rezagada: no aplica
       setResultado(outcome);
       setPagina(outcome.pagina.pagina);
+      setPaginaInput("");
     } catch (e) {
+      if (seq !== seqRef.current) return; // respuesta rezagada: no aplica
       // Se conserva el último resultado bueno visible bajo el aviso.
-      setError(aCommandError(e));
+      setError(
+        aCommandError(e, "No se pudo completar la búsqueda. Inténtalo de nuevo."),
+      );
     } finally {
-      setCargando(false);
+      if (seq === seqRef.current) setCargando(false);
+    }
+  }
+
+  /**
+   * Paginar con los params YA ENVIADOS (no con lo que haya ahora en los
+   * inputs): editar filtros y luego «Siguiente» no cambia los criterios.
+   * Solo sin búsqueda previa se construye desde los inputs actuales.
+   */
+  function buscarConParamsBase(paginaDestino: number): void {
+    if (ultimosParams !== null) {
+      void buscar(paginaDestino, { ...ultimosParams, page: paginaDestino });
+    } else {
+      void buscar(paginaDestino);
     }
   }
 
@@ -120,13 +127,13 @@ export function SearchView() {
   }
 
   function irAPagina(): void {
-    const destino = Number(paginaInput);
-    if (!Number.isInteger(destino) || destino < 1) {
-      void buscar(1);
+    const destino = parsePaginaDestino(paginaInput);
+    if (destino === null) {
+      setErrorLocal("Revisa el número de página (un entero desde 1).");
       setPaginaInput("");
       return;
     }
-    void buscar(destino);
+    buscarConParamsBase(destino);
   }
 
   const metodosDisponibles = useMemo<readonly string[]>(() => {
@@ -137,8 +144,13 @@ export function SearchView() {
         unicos.add(p.metodo);
       }
     }
+    // El filtro activo debe seguir visible en el select aunque la página
+    // actual ya no lo contenga (si no, el select controlado se ve vacío).
+    if (metodoFiltro !== "" && !unicos.has(metodoFiltro)) {
+      unicos.add(metodoFiltro);
+    }
     return [...unicos].sort((a, b) => a.localeCompare(b));
-  }, [resultado]);
+  }, [resultado, metodoFiltro]);
 
   const procesosPagina = resultado?.pagina.procesos ?? [];
   const visibles = filtrarPorMetodo(procesosPagina, metodoFiltro);
@@ -152,6 +164,8 @@ export function SearchView() {
   const claseInput =
     "mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100";
   const claseEtiqueta = "block text-xs font-medium text-slate-600";
+  const claseBotonSecundario =
+    "rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50";
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -280,6 +294,7 @@ export function SearchView() {
               mensaje={error.mensaje}
               accionLabel="Reintentar"
               onAccion={reintentar}
+              accionDeshabilitada={cargando}
             />
           ) : null}
 
@@ -296,6 +311,7 @@ export function SearchView() {
               mensaje="Sin resultados en el SERCOP para los criterios indicados. Prueba con otros términos o cambia el año."
               accionLabel="Limpiar filtros"
               onAccion={limpiar}
+              accionDeshabilitada={cargando}
             />
           ) : null}
 
@@ -305,7 +321,14 @@ export function SearchView() {
               mensaje={`Ningún proceso de esta página coincide con el método ${metodoFiltro}. Quita el filtro de método o cambia de página.`}
               accionLabel="Quitar filtro de método"
               onAccion={() => setMetodoFiltro("")}
+              accionDeshabilitada={cargando}
             />
+          ) : null}
+
+          {cargando ? (
+            <p role="status" className="text-sm text-slate-600">
+              Cargando…
+            </p>
           ) : null}
 
           {resultado !== null || cargando ? (
@@ -334,7 +357,7 @@ export function SearchView() {
                   </tr>
                 </thead>
                 {cargando ? (
-                  <tbody aria-busy="true">
+                  <tbody>
                     {[1, 2, 3, 4].map((n) => (
                       <tr
                         key={n}
@@ -361,12 +384,17 @@ export function SearchView() {
                           }`}
                         >
                           <td className="px-4 py-2.5 text-slate-700">
-                            <span
-                              className="block max-w-44 truncate"
+                            <button
+                              type="button"
                               title={p.ocid}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSeleccionado(p);
+                              }}
+                              className="block max-w-44 truncate text-left text-slate-700 hover:underline focus-visible:outline-2 focus-visible:outline-emerald-700"
                             >
                               {p.ocid}
-                            </span>
+                            </button>
                           </td>
                           <td className="px-4 py-2.5 text-slate-900">
                             {p.titulo ?? "—"}
@@ -394,8 +422,8 @@ export function SearchView() {
               <button
                 type="button"
                 disabled={pagina <= 1 || cargando}
-                onClick={() => void buscar(pagina - 1)}
-                className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => buscarConParamsBase(pagina - 1)}
+                className={claseBotonSecundario}
               >
                 Anterior
               </button>
@@ -405,8 +433,8 @@ export function SearchView() {
               <button
                 type="button"
                 disabled={cargando}
-                onClick={() => void buscar(pagina + 1)}
-                className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => buscarConParamsBase(pagina + 1)}
+                className={claseBotonSecundario}
               >
                 Siguiente
               </button>
@@ -428,7 +456,7 @@ export function SearchView() {
                   type="button"
                   disabled={cargando}
                   onClick={irAPagina}
-                  className="rounded-md border border-slate-300 px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                  className={claseBotonSecundario}
                 >
                   Ir
                 </button>

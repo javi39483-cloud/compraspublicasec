@@ -12,6 +12,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type {
   Alert,
+  CommandError,
   PipelineCard,
   RecordOutcome,
   SearchOutcome,
@@ -132,4 +133,27 @@ export const PORTAL_OFICIAL =
  */
 export function abrirEnlace(url: string): Promise<void> {
   return openUrl(url);
+}
+
+/**
+ * Normaliza un rechazo desconocido a `CommandError` SIN parsear strings:
+ * si ya es un objeto con `codigo`/`mensaje` string (error del backend),
+ * pasa tal cual; en cualquier otro caso (Error, string, null…) devuelve
+ * el fallback indicado por el llamador.
+ */
+export function aCommandError(
+  e: unknown,
+  mensajeFallback: string,
+): CommandError {
+  if (
+    typeof e === "object" &&
+    e !== null &&
+    "codigo" in e &&
+    "mensaje" in e &&
+    typeof (e as { codigo: unknown }).codigo === "string" &&
+    typeof (e as { mensaje: unknown }).mensaje === "string"
+  ) {
+    return e as CommandError;
+  }
+  return { codigo: "ERROR", mensaje: mensajeFallback };
 }

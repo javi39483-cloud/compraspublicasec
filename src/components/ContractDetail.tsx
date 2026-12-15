@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   PORTAL_OFICIAL,
+  aCommandError,
   abrirEnlace,
   createCard,
   getProcess,
@@ -23,24 +24,6 @@ interface ContractDetailProps {
   onCerrar: () => void;
 }
 
-/** Normaliza un rechazo desconocido a `CommandError` sin parsear strings. */
-function aCommandError(e: unknown): CommandError {
-  if (
-    typeof e === "object" &&
-    e !== null &&
-    "codigo" in e &&
-    "mensaje" in e &&
-    typeof (e as { codigo: unknown }).codigo === "string" &&
-    typeof (e as { mensaje: unknown }).mensaje === "string"
-  ) {
-    return e as CommandError;
-  }
-  return {
-    codigo: "ERROR",
-    mensaje: "No se pudo completar la operación. Inténtalo de nuevo.",
-  };
-}
-
 /** Panel de detalle de un proceso seleccionado (columna derecha). */
 export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
   const [outcome, setOutcome] = useState<RecordOutcome | null>(null);
@@ -48,10 +31,21 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
   const [error, setError] = useState<CommandError | null>(null);
   const [intento, setIntento] = useState(0);
   const [guardando, setGuardando] = useState(false);
-  const [guardadoOcid, setGuardadoOcid] = useState<string | null>(null);
+  // OCIDs ya guardados en esta sesión de panel: persiste al cambiar de
+  // proceso (el efecto por-ocid NO lo resetea) para no duplicar tarjetas.
+  const [guardados, setGuardados] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorGuardar, setErrorGuardar] = useState<CommandError | null>(null);
   const [errorEnlace, setErrorEnlace] = useState<string | null>(null);
+  const [abriendoPortal, setAbriendoPortal] = useState(false);
+  // Espejo del ocid visible, sincronizado en efecto: una continuación
+  // asíncrona de un guardado solo muestra feedback si sigue en ese ocid.
+  const ocidActualRef = useRef(proceso.ocid);
+  useEffect(() => {
+    ocidActualRef.current = proceso.ocid;
+  }, [proceso.ocid]);
 
   // Carga el detalle del proceso seleccionado; ignora respuestas rezagadas
   // si el usuario cambia de selección antes de que llegue el dato.
@@ -71,7 +65,12 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
       })
       .catch((e: unknown) => {
         if (cancelado) return;
-        setError(aCommandError(e));
+        setError(
+          aCommandError(
+            e,
+            "No se pudo completar la operación. Inténtalo de nuevo.",
+          ),
+        );
         setCargando(false);
       });
     return () => {
@@ -81,10 +80,11 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
 
   const detalle = outcome?.detalle ?? null;
   const codigoProceso = detalle?.codigo_proceso ?? null;
-  const yaGuardado = guardadoOcid === proceso.ocid;
+  const yaGuardado = guardados.has(proceso.ocid);
 
   async function guardarEnPipeline(): Promise<void> {
     if (detalle === null) return;
+    const ocidObjetivo = proceso.ocid;
     setGuardando(true);
     setFeedback(null);
     setErrorGuardar(null);
@@ -97,16 +97,30 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
         notas: "",
         responsable: "",
       });
-      setGuardadoOcid(detalle.ocid);
-      setFeedback("Guardado en tu pipeline (columna Interesado).");
+      // El guardado siempre se atribuye al ocid capturado, aunque el
+      // usuario ya haya cambiado de proceso; el feedback visible solo
+      // aparece si sigue viendo ese mismo proceso.
+      setGuardados((prev) => new Set(prev).add(ocidObjetivo));
+      if (ocidActualRef.current === ocidObjetivo) {
+        setFeedback("Guardado en tu pipeline (columna Interesado).");
+      }
     } catch (e) {
-      setErrorGuardar(aCommandError(e));
+      if (ocidActualRef.current === ocidObjetivo) {
+        setErrorGuardar(
+          aCommandError(
+            e,
+            "No se pudo completar la operación. Inténtalo de nuevo.",
+          ),
+        );
+      }
     } finally {
       setGuardando(false);
     }
   }
 
   async function abrirPortal(): Promise<void> {
+    if (abriendoPortal) return;
+    setAbriendoPortal(true);
     try {
       await abrirEnlace(PORTAL_OFICIAL);
       setErrorEnlace(null);
@@ -114,6 +128,8 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
       setErrorEnlace(
         "No se pudo abrir el enlace. Abre el portal desde tu navegador.",
       );
+    } finally {
+      setAbriendoPortal(false);
     }
   }
 
@@ -165,8 +181,9 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
         <button
           type="button"
           onClick={onCerrar}
+          disabled={guardando}
           aria-label="Cerrar detalle"
-          className="shrink-0 rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
+          className="shrink-0 rounded-md border border-slate-300 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Cerrar
         </button>
@@ -226,8 +243,9 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
             <div className="flex flex-col gap-1.5 border-t border-slate-200 pt-4">
               <button
                 type="button"
+                disabled={abriendoPortal}
                 onClick={() => void abrirPortal()}
-                className="self-start rounded-md bg-emerald-800 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700"
+                className="self-start rounded-md bg-emerald-800 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 Abrir portal oficial del SERCOP
               </button>
