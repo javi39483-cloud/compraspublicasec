@@ -35,17 +35,33 @@ archivos. El código nuevo de este proyecto se publica bajo la licencia MIT
 
 ## Instalación (versiones sin firmar)
 
-Las versiones distribuidas actualmente **no están firmadas digitalmente**,
-por lo que el sistema operativo puede mostrar advertencias al instalar o
-abrir la aplicación. Esto es esperado en esta etapa:
+Las aplicaciones se distribuyen como artefactos de CI sin firma digital de
+pago; por eso el sistema operativo puede mostrar advertencias al instalar o
+abrirlas. Esto es esperado en esta etapa. Descargá el artefacto de tu sistema
+desde las acciones (Actions) del repositorio:
 
-- **Windows:** puede aparecer la pantalla de SmartScreen («Windows protegió
-  tu PC»). Elegí **«Más información» → «Ejecutar de todas formas»** solo si
-  descargaste la aplicación desde esta fuente oficial.
-- **macOS:** puede aparecer el mensaje de que la aplicación no puede abrirse
-  porque proviene de un desarrollador no identificado. Podés abrirla con
-  clic derecho → **«Abrir»**, o permitirla desde **Ajustes del Sistema →
-  Privacidad y Seguridad**.
+- **Windows:** descargá el instalador `.exe` (NSIS) del artefacto
+  `licitaec-escritorio-windows` y ejecutalo. Si aparece SmartScreen
+  («Windows protegió tu PC»), elegí **«Más información» → «Ejecutar de todas
+  formas»** solo si descargaste la aplicación desde esta fuente oficial.
+  Requiere WebView2; el instalador lo descarga si falta en tu equipo.
+- **macOS:** descargá el `.dmg` del artefacto `licitaec-escritorio-macos`,
+  abrilo y arrastrá la aplicación a **Aplicaciones**. Es un binario
+  universal (Intel y Apple Silicon), sin firma ni notarización de Apple:
+  la primera vez abrila con clic derecho → **«Abrir»** (o permitila desde
+  **Ajustes del Sistema → Privacidad y Seguridad**).
+- **Linux:** descargá el artefacto `licitaec-escritorio-ubuntu`: el
+  AppImage se ejecuta con `chmod +x archivo.AppImage` (y lo corrés con
+  doble clic o desde la terminal); el paquete `.deb` se instala con
+  `sudo apt install ./archivo.deb`. Las dependencias WebKitGTK las resuelve
+  el paquete `.deb`.
+
+### Datos locales al desinstalar
+
+La aplicación guarda tus datos (tarjetas, adjuntos y respaldos) en la
+carpeta de datos de tu usuario. **Desinstalar la aplicación NO borra tus
+datos**: quedan en tu equipo y podés borrarlos manualmente si querés.
+Tus respaldos `.zip` se restauran desde **Ajustes** dentro de la aplicación.
 
 ## Desarrollo
 
