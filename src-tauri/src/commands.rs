@@ -474,8 +474,15 @@ pub fn resolver_adjunto(app_data: &Path, attachment: &Attachment) -> Result<Path
     let rel = validar_ruta_relativa(&attachment.ruta_relativa)?;
     // Forma estricta (misma regla que el respaldo): el card_id de la ruta
     // debe ser el de ESTE adjunto.
-    let (card_de_la_ruta, _nombre) = forma_ruta_adjunto(&attachment.ruta_relativa)?;
+    let (card_de_la_ruta, nombre) = forma_ruta_adjunto(&attachment.ruta_relativa)?;
     if card_de_la_ruta != attachment.card_id {
+        return Err(error_ruta_adjunto());
+    }
+    // Defensa en profundidad (SEC-1): la extensión del componente final
+    // debe estar en la allowlist — una fila plantada con .exe se rechaza
+    // aunque el archivo exista y quede contenido en attachments/. Las
+    // filas legítimas (creadas por adjuntar_archivo) siempre pasan.
+    if !extension_permitida(Path::new(&nombre)) {
         return Err(error_ruta_adjunto());
     }
     let base = app_data.join("attachments");
@@ -841,16 +848,82 @@ fn tamano_adjuntos(app_data: &Path) -> u64 {
     total
 }
 
-/// Exporta un respaldo ZIP completo. El lock del store se mantiene durante
-/// TODO el export (incluida la escritura del ZIP): el snapshot se toma con
+/// Error genérico de destino de respaldo (sin eco de la ruta recibida).
+fn error_destino_export() -> CommandError {
+    CommandError::nuevo(
+        "INVALID_DESTINATION",
+        "El destino del respaldo no es válido. Elige una carpeta existente y un nombre que termine en .zip.",
+    )
+}
+
+/// Valida el destino elegido para el respaldo ZIP ANTES de tocar disco y
+/// devuelve la ruta absoluta normalizada: extensión `.zip`, padre
+/// existente (se canoniza, jamás se crea), nombre final normal, no un
+/// enlace simbólico, y fuera de las rutas internas de la app (BD viva,
+/// marcador, staging, adjuntos y copias preimportación).
+pub fn validar_destino_export(destino: &Path, app_data: &Path) -> Result<PathBuf, CommandError> {
+    // Extensión .zip (sin distinción de mayúsculas).
+    match destino.extension().and_then(|e| e.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("zip") => {}
+        _ => return Err(error_destino_export()),
+    }
+    // Componente final: nombre de archivo normal (file_name() es None para
+    // ".", ".." o rutas que terminan en separador).
+    let Some(nombre_archivo) = destino.file_name() else {
+        return Err(error_destino_export());
+    };
+    if nombre_archivo.is_empty() {
+        return Err(error_destino_export());
+    }
+    // Padre: presente, existente como directorio (NO se crea nada).
+    let padre = destino
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(error_destino_export)?;
+    let canon_padre = fs::canonicalize(padre).map_err(|_| error_destino_export())?;
+    if !canon_padre.is_dir() {
+        return Err(error_destino_export());
+    }
+    let dest_abs = canon_padre.join(nombre_archivo);
+
+    // El destino final, si existe, no puede ser un enlace simbólico (un
+    // symlink apuntaría el ZIP a un archivo arbitrario del usuario).
+    if let Ok(meta) = fs::symlink_metadata(&dest_abs) {
+        if meta.file_type().is_symlink() {
+            return Err(error_destino_export());
+        }
+    }
+
+    // Nunca dentro de la maquinaria interna de la app: comparación contra
+    // app_data canonizado cuando exista (el real siempre existe).
+    let canon_app = fs::canonicalize(app_data).unwrap_or_else(|_| app_data.to_path_buf());
+    if dest_abs == canon_app.join(NOMBRE_BD)
+        || dest_abs == canon_app.join("pending-import.json")
+        || dest_abs.starts_with(canon_app.join("imports-staging"))
+        || dest_abs.starts_with(canon_app.join("attachments"))
+    {
+        return Err(error_destino_export());
+    }
+    let nombre_txt = nombre_archivo.to_string_lossy();
+    if nombre_txt.starts_with("licitaec-preimport-")
+        || nombre_txt.starts_with("attachments-preimport-")
+    {
+        return Err(error_destino_export());
+    }
+    Ok(dest_abs)
+}
+
+/// Exporta un respaldo ZIP completo. El destino se valida ANTES de tomar el
+/// lock (sin crear directorios). El lock del store se mantiene durante TODO
+/// el export (incluida la escritura del ZIP): el snapshot se toma con
 /// `VACUUM INTO` dentro del lock, así ningún cambio concurrente se cuela.
 #[tauri::command]
 pub fn export_backup(
     state: State<'_, AppState>,
     destino: String,
 ) -> Result<crate::backup::ExportOutcome, CommandError> {
-    let destino_zip = PathBuf::from(&destino);
     let app_data = state.app_data.clone();
+    let destino_zip = validar_destino_export(Path::new(&destino), &app_data)?;
     let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
     crate::backup::exportar(&store, &app_data, &destino_zip)
 }
@@ -1347,5 +1420,77 @@ mod tests {
             .join("carpeta");
         fs::create_dir_all(&carpeta).unwrap();
         es_invalido(&con_ruta(&format!("attachments/{card_id}/carpeta")));
+    }
+
+    #[test]
+    fn resolver_adjunto_rechaza_exe_aunque_exista() {
+        // SEC-1: una fila plantada con extensión ejecutable se rechaza en
+        // el resolver aunque el archivo exista bajo attachments/<card>/.
+        let (_store, app_data, card_id, _dir) = fixture_adjunto();
+        let dir_card = app_data.join("attachments").join(card_id.to_string());
+        fs::create_dir_all(&dir_card).unwrap();
+        fs::write(dir_card.join("x.exe"), b"MZ-falso").unwrap();
+        let plantado = Attachment {
+            id: 99,
+            card_id,
+            nombre_local: "x.exe".to_string(),
+            ruta_relativa: format!("attachments/{card_id}/x.exe"),
+            tamano: 7,
+        };
+        let err = resolver_adjunto(&app_data, &plantado).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_ATTACHMENT");
+    }
+
+    #[test]
+    fn validar_destino_export_casos() {
+        let dir = tempfile::tempdir().unwrap();
+        let app_data = dir.path().join("app");
+        fs::create_dir_all(app_data.join("attachments")).unwrap();
+        let salida = dir.path().join("salida");
+        fs::create_dir_all(&salida).unwrap();
+        let es_invalido = |destino: &Path| {
+            let err = validar_destino_export(destino, &app_data).unwrap_err();
+            assert_eq!(err.codigo, "INVALID_DESTINATION", "destino: {destino:?}");
+        };
+
+        // Extensión distinta de .zip.
+        es_invalido(&salida.join("respaldo.txt"));
+        // Padre inexistente (no se crea).
+        es_invalido(&dir.path().join("no-existe").join("respaldo.zip"));
+        // La BD viva y el marcador jamás son destino.
+        es_invalido(&app_data.join("licitaec.sqlite3"));
+        es_invalido(&app_data.join("pending-import.json"));
+        // Dentro de attachments/ o del staging de importación.
+        es_invalido(&app_data.join("attachments").join("respaldo.zip"));
+        es_invalido(
+            &app_data
+                .join("imports-staging")
+                .join("123")
+                .join("respaldo.zip"),
+        );
+        // Nombres de copias preimportación.
+        es_invalido(&salida.join("licitaec-preimport-123.zip"));
+        es_invalido(&salida.join("attachments-preimport-123.zip"));
+
+        // Destino válido: padre existente + .zip → ruta normalizada.
+        let ok = validar_destino_export(&salida.join("respaldo.ZIP"), &app_data).unwrap();
+        let esperado = fs::canonicalize(&salida).unwrap().join("respaldo.ZIP");
+        assert_eq!(ok, esperado);
+
+        // Symlink como componente final: rechazado si el SO permite
+        // crearlo en el entorno de test (puede requerir privilegio).
+        let real = salida.join("real.zip");
+        fs::write(&real, b"zip-valido").unwrap();
+        let enlace = salida.join("enlace.zip");
+        #[cfg(windows)]
+        let creado = std::os::windows::fs::symlink_file(&real, &enlace);
+        #[cfg(not(windows))]
+        let creado = std::os::unix::fs::symlink(&real, &enlace);
+        match creado {
+            Ok(()) => es_invalido(&enlace),
+            Err(e) => {
+                eprintln!("symlink no creable en este entorno (salto registrado): {e}");
+            }
+        }
     }
 }

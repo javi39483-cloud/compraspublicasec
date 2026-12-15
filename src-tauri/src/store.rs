@@ -5,9 +5,12 @@ use rusqlite::{Error as SqliteError, Row, params};
 use serde::Serialize;
 
 /// Columnas validas del pipeline (conjunto exacto).
-const COLUMNAS_VALIDAS: [&str; 5] = ["interesado", "preparando", "enviada", "ganado", "perdido"];
+pub(crate) const COLUMNAS_VALIDAS: [&str; 5] =
+    ["interesado", "preparando", "enviada", "ganado", "perdido"];
 
-const ESQUEMA: &str = "
+/// Esquema SQL de la BD local (fuente única: la validación de respaldos
+/// compara la firma de un ZIP importado contra este mismo esquema).
+pub(crate) const ESQUEMA: &str = "
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS user_cpcs(cpc TEXT PRIMARY KEY, creado_en TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, ocid TEXT NOT NULL, cpc TEXT NOT NULL,

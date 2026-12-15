@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,10 +18,10 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::commands::{
-    CommandError, error_store_para_frontend, forma_ruta_adjunto, resolver_adjunto,
-    validar_ruta_relativa,
+    CommandError, error_store_para_frontend, extension_permitida, forma_ruta_adjunto,
+    resolver_adjunto, validar_ruta_relativa,
 };
-use crate::store::Store;
+use crate::store::{COLUMNAS_VALIDAS, ESQUEMA, Store};
 
 const MANIFEST_NOMBRE: &str = "manifest.json";
 const DB_NOMBRE: &str = "licitaec.sqlite3";
@@ -31,6 +31,29 @@ const VERSION_SOPORTADA: u32 = 1;
 const MAX_ZIP_BYTES: u64 = 500_000_000;
 /// Tope de entradas del ZIP (y de adjuntos listados en el manifiesto).
 const MAX_ENTRADAS: usize = 10_000;
+/// Tope del archivo ZIP en disco antes de parsearlo (SEC-6).
+const MAX_ARCHIVO_ZIP_BYTES: u64 = 600_000_000;
+
+// --- SEC-2/SEC-5: topes por valor y presupuestos de texto por tabla ---
+// (medidos con .len() sobre los valores ya materializados; generosos para
+// datos legítimos de la app).
+const MAX_VALOR_SETTINGS: usize = 4096;
+const MAX_TEXTO_SETTINGS: u64 = 4_000_000;
+const MAX_CPC: usize = 64;
+const MAX_TEXTO_USER_CPCS: u64 = 1_000_000;
+const MAX_OCID_ALERTA: usize = 300;
+const MAX_TEXTO_ALERTS: u64 = 16_000_000;
+const MAX_OCID_TARJETA: usize = 300;
+const MAX_TITULO_TARJETA: usize = 500;
+const MAX_NOTAS_TARJETA: usize = 10_000;
+const MAX_RESPONSABLE_TARJETA: usize = 200;
+const MAX_TEXTO_PIPELINE: u64 = 64_000_000;
+const MAX_NOMBRE_LOCAL: usize = 200;
+const MAX_RUTA_RELATIVA: usize = 500;
+const MAX_TEXTO_ATTACHMENTS: u64 = 16_000_000;
+const MAX_CLAVE_CACHE: usize = 500;
+const MAX_RESPUESTA_CACHE: usize = 5_000_000;
+const MAX_TEXTO_SEARCH_CACHE: u64 = 128_000_000;
 /// Tope de filas por tabla en la BD importada.
 const MAX_FILAS_TABLA: i64 = 100_000;
 /// Tope para leer el manifiesto en memoria (1 MB).
@@ -261,12 +284,9 @@ pub fn exportar(
         adjuntos,
     };
 
-    // (e) ZIP: BD primero, adjuntos después, manifiesto al final.
-    if let Some(padre) = destino_zip.parent() {
-        if !padre.as_os_str().is_empty() {
-            fs::create_dir_all(padre).map_err(|_| error_local())?;
-        }
-    }
+    // (e) ZIP: BD primero, adjuntos después, manifiesto al final. El padre
+    // del destino YA EXISTE (lo garantiza validar_destino_export en la capa
+    // de comandos): jamás se crean directorios arbitrarios aquí (SEC-4).
     let archivo_zip = fs::File::create(destino_zip).map_err(|_| error_local())?;
     let incluidos = manifiesto.adjuntos.len();
     {
@@ -346,9 +366,101 @@ fn leer_manifiesto(archive: &mut ZipArchive<fs::File>) -> Result<Manifest, Comma
     serde_json::from_slice::<Manifest>(&buf).map_err(|_| invalido())
 }
 
+/// Firma estructural de una tabla vía PRAGMAs: `table_xinfo`
+/// (cid, nombre, tipo normalizado, notnull, default, pk, hidden) en orden
+/// + `index_list` (nombre, unique, origin, partial) con sus `index_info`
+/// (seqno, cid, nombre). Igualdad exacta contra la firma canónica = el
+/// esquema ES EL NUESTRO, columna a columna (orden incluido).
+fn firma_tabla(conn: &rusqlite::Connection, tabla: &str) -> Result<String, CommandError> {
+    let mut sig = String::new();
+    {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_xinfo({tabla})"))
+            .map_err(|_| invalido())?;
+        let mut filas = stmt.query([]).map_err(|_| invalido())?;
+        while let Some(fila) = filas.next().map_err(|_| invalido())? {
+            let cid: i64 = fila.get(0).map_err(|_| invalido())?;
+            let nombre: String = fila.get(1).map_err(|_| invalido())?;
+            let tipo: String = fila.get(2).map_err(|_| invalido())?;
+            let notnull: i64 = fila.get(3).map_err(|_| invalido())?;
+            let dflt: rusqlite::types::Value = fila.get(4).map_err(|_| invalido())?;
+            let pk: i64 = fila.get(5).map_err(|_| invalido())?;
+            let hidden: i64 = fila.get(6).map_err(|_| invalido())?;
+            sig.push_str(&format!(
+                "col:{cid}:{nombre}:{}:{notnull}:{dflt:?}:{pk}:{hidden};",
+                tipo.to_uppercase().trim()
+            ));
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA index_list({tabla})"))
+            .map_err(|_| invalido())?;
+        let mut filas = stmt.query([]).map_err(|_| invalido())?;
+        while let Some(fila) = filas.next().map_err(|_| invalido())? {
+            let nombre: String = fila.get(1).map_err(|_| invalido())?;
+            let unique: i64 = fila.get(2).map_err(|_| invalido())?;
+            let origin: String = fila.get(3).map_err(|_| invalido())?;
+            let partial: i64 = fila.get(4).map_err(|_| invalido())?;
+            sig.push_str(&format!("idx:{nombre}:{unique}:{origin}:{partial};"));
+            // Nombre de índice de la BD (ajeno): literal escapado.
+            let escapado = nombre.replace('\'', "''");
+            let mut stmt2 = conn
+                .prepare(&format!("PRAGMA index_info('{escapado}')"))
+                .map_err(|_| invalido())?;
+            let mut cols = stmt2.query([]).map_err(|_| invalido())?;
+            while let Some(col) = cols.next().map_err(|_| invalido())? {
+                let seqno: i64 = col.get(0).map_err(|_| invalido())?;
+                let cid: i64 = col.get(1).map_err(|_| invalido())?;
+                let cname: String = col.get(2).map_err(|_| invalido())?;
+                sig.push_str(&format!("icol:{seqno}:{cid}:{cname};"));
+            }
+        }
+    }
+    Ok(sig)
+}
+
+/// Firmas canónicas de las 6 tablas: ESQUEMA aplicado sobre una BD en
+/// memoria con el mismo SQLite bundled (SEC-3).
+fn firmas_canonicas() -> Result<Vec<(String, String)>, CommandError> {
+    let conn = rusqlite::Connection::open_in_memory().map_err(|_| invalido())?;
+    conn.execute_batch(ESQUEMA).map_err(|_| invalido())?;
+    let mut out = Vec::new();
+    for tabla in TABLAS_PERMITIDAS {
+        out.push((tabla.to_string(), firma_tabla(&conn, tabla)?));
+    }
+    Ok(out)
+}
+
+/// Largo máximo por valor (SEC-5; `.len()` en bytes, consistente).
+fn exigir_largo(valor: &str, max: usize) -> Result<(), CommandError> {
+    if valor.len() > max {
+        Err(invalido())
+    } else {
+        Ok(())
+    }
+}
+
+/// Fecha-hora RFC3339 parseable (mismo formato que guarda la app).
+fn exigir_rfc3339(valor: &str) -> Result<(), CommandError> {
+    chrono::DateTime::parse_from_rfc3339(valor).map_err(|_| invalido())?;
+    Ok(())
+}
+
+/// Suma al presupuesto agregado de texto con checked_add y tope (SEC-5).
+fn sumar_presupuesto(actual: &mut u64, incremento: usize, max: u64) -> Result<(), CommandError> {
+    *actual = actual.checked_add(incremento as u64).ok_or_else(invalido)?;
+    if *actual > max {
+        Err(invalido())
+    } else {
+        Ok(())
+    }
+}
+
 /// Validaciones de la BD ya extraída en staging (sin `Store::open_en`, que
 /// enmascararía una BD ajena creando tablas): quick_check, objetos
-/// permitidos, FKs, conteos y pareo estricto filas↔manifiesto.
+/// permitidos, FKs, conteos, firma exacta de esquema (SEC-3) y
+/// materialización tipada con topes de largo/agregado (SEC-3/SEC-5).
 /// Devuelve el conteo de tarjetas (`pipeline_cards`).
 fn validar_bd_staged(ruta_db: &Path, manifiesto: &Manifest) -> Result<usize, CommandError> {
     let conn = rusqlite::Connection::open(ruta_db).map_err(|_| invalido())?;
@@ -406,7 +518,6 @@ fn validar_bd_staged(ruta_db: &Path, manifiesto: &Manifest) -> Result<usize, Com
     }
 
     // Conteos por tabla (nombres constantes, sin interpolación de entrada).
-    let mut tarjetas: usize = 0;
     for tabla in TABLAS_PERMITIDAS {
         let conteo: i64 = conn
             .query_row(&format!("SELECT COUNT(*) FROM {tabla}"), [], |f| f.get(0))
@@ -414,38 +525,163 @@ fn validar_bd_staged(ruta_db: &Path, manifiesto: &Manifest) -> Result<usize, Com
         if conteo > MAX_FILAS_TABLA {
             return Err(invalido());
         }
-        if tabla == "pipeline_cards" {
-            tarjetas = conteo.max(0) as usize;
+    }
+
+    // SEC-3: la firma del esquema debe ser EXACTA a la canónica (ESQUEMA
+    // aplicado sobre una BD en memoria): columnas (orden incluido), tipos
+    // normalizados, NOT NULL, defaults, PKs, ocultas e índices por tabla.
+    {
+        let mut staged: Vec<(String, String)> = Vec::new();
+        for tabla in TABLAS_PERMITIDAS {
+            staged.push((tabla.to_string(), firma_tabla(&conn, tabla)?));
+        }
+        if staged != firmas_canonicas()? {
+            return Err(invalido());
         }
     }
 
-    // Tarjetas existentes (para juzgar filas de adjuntos).
-    let ids_tarjetas: HashSet<i64> = {
+    // SEC-3/SEC-5: materialización TIPADA de cada tabla. Cualquier valor
+    // con tipo SQLite inesperado (p. ej. BLOB en un TEXT) hace fallar la
+    // extracción a String/i64/f64 y rechaza el respaldo; además se exigen
+    // largos máximos por valor y presupuestos agregados de texto por tabla.
+    {
         let mut stmt = conn
-            .prepare("SELECT id FROM pipeline_cards")
+            .prepare("SELECT key, value FROM settings")
             .map_err(|_| invalido())?;
         let mut filas = stmt.query([]).map_err(|_| invalido())?;
+        let mut presupuesto: u64 = 0;
+        while let Some(fila) = filas.next().map_err(|_| invalido())? {
+            let key: String = fila.get(0).map_err(|_| invalido())?;
+            let value: String = fila.get(1).map_err(|_| invalido())?;
+            exigir_largo(&value, MAX_VALOR_SETTINGS)?;
+            sumar_presupuesto(&mut presupuesto, key.len(), MAX_TEXTO_SETTINGS)?;
+            sumar_presupuesto(&mut presupuesto, value.len(), MAX_TEXTO_SETTINGS)?;
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare("SELECT cpc, creado_en FROM user_cpcs")
+            .map_err(|_| invalido())?;
+        let mut filas = stmt.query([]).map_err(|_| invalido())?;
+        let mut presupuesto: u64 = 0;
+        while let Some(fila) = filas.next().map_err(|_| invalido())? {
+            let cpc: String = fila.get(0).map_err(|_| invalido())?;
+            let creado_en: String = fila.get(1).map_err(|_| invalido())?;
+            exigir_largo(&cpc, MAX_CPC)?;
+            let digitos =
+                (cpc.len() == 5 || cpc.len() == 9) && cpc.bytes().all(|b| b.is_ascii_digit());
+            if !digitos {
+                return Err(invalido());
+            }
+            exigir_rfc3339(&creado_en)?;
+            sumar_presupuesto(&mut presupuesto, cpc.len(), MAX_TEXTO_USER_CPCS)?;
+            sumar_presupuesto(&mut presupuesto, creado_en.len(), MAX_TEXTO_USER_CPCS)?;
+        }
+    }
+    {
+        let mut stmt = conn
+            .prepare("SELECT id, ocid, cpc, leida, creada_en FROM alerts")
+            .map_err(|_| invalido())?;
+        let mut filas = stmt.query([]).map_err(|_| invalido())?;
+        let mut presupuesto: u64 = 0;
+        while let Some(fila) = filas.next().map_err(|_| invalido())? {
+            let _id: i64 = fila.get(0).map_err(|_| invalido())?;
+            let ocid: String = fila.get(1).map_err(|_| invalido())?;
+            let cpc: String = fila.get(2).map_err(|_| invalido())?;
+            let leida: i64 = fila.get(3).map_err(|_| invalido())?;
+            let creada_en: String = fila.get(4).map_err(|_| invalido())?;
+            exigir_largo(&ocid, MAX_OCID_ALERTA)?;
+            exigir_largo(&cpc, MAX_CPC)?;
+            if leida != 0 && leida != 1 {
+                return Err(invalido());
+            }
+            exigir_rfc3339(&creada_en)?;
+            sumar_presupuesto(&mut presupuesto, ocid.len(), MAX_TEXTO_ALERTS)?;
+            sumar_presupuesto(&mut presupuesto, cpc.len(), MAX_TEXTO_ALERTS)?;
+            sumar_presupuesto(&mut presupuesto, creada_en.len(), MAX_TEXTO_ALERTS)?;
+        }
+    }
+
+    // Tarjetas: tipadas + ids existentes (para juzgar filas de adjuntos).
+    let (ids_tarjetas, tarjetas): (HashSet<i64>, usize) = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, ocid, titulo, monto_usd, columna, notas, responsable, creada_en, actualizada_en FROM pipeline_cards",
+            )
+            .map_err(|_| invalido())?;
+        let mut filas = stmt.query([]).map_err(|_| invalido())?;
+        let mut presupuesto: u64 = 0;
         let mut ids = HashSet::new();
         while let Some(fila) = filas.next().map_err(|_| invalido())? {
-            ids.insert(fila.get::<_, i64>(0).map_err(|_| invalido())?);
+            let id: i64 = fila.get(0).map_err(|_| invalido())?;
+            let ocid: String = fila.get(1).map_err(|_| invalido())?;
+            let titulo: String = fila.get(2).map_err(|_| invalido())?;
+            let monto: Option<f64> = fila.get(3).map_err(|_| invalido())?;
+            let columna: String = fila.get(4).map_err(|_| invalido())?;
+            let notas: String = fila.get(5).map_err(|_| invalido())?;
+            let responsable: String = fila.get(6).map_err(|_| invalido())?;
+            let creada_en: String = fila.get(7).map_err(|_| invalido())?;
+            let actualizada_en: String = fila.get(8).map_err(|_| invalido())?;
+            exigir_largo(&ocid, MAX_OCID_TARJETA)?;
+            exigir_largo(&titulo, MAX_TITULO_TARJETA)?;
+            exigir_largo(&notas, MAX_NOTAS_TARJETA)?;
+            exigir_largo(&responsable, MAX_RESPONSABLE_TARJETA)?;
+            if let Some(m) = monto {
+                if !m.is_finite() || m < 0.0 {
+                    return Err(invalido());
+                }
+            }
+            if !COLUMNAS_VALIDAS.contains(&columna.as_str()) {
+                return Err(invalido());
+            }
+            exigir_rfc3339(&creada_en)?;
+            exigir_rfc3339(&actualizada_en)?;
+            for texto in [
+                ocid.len(),
+                titulo.len(),
+                columna.len(),
+                notas.len(),
+                responsable.len(),
+                creada_en.len(),
+                actualizada_en.len(),
+            ] {
+                sumar_presupuesto(&mut presupuesto, texto, MAX_TEXTO_PIPELINE)?;
+            }
+            ids.insert(id);
         }
-        ids
+        let total = ids.len();
+        (ids, total)
     };
 
-    // Filas de adjuntos: las de forma estricta + tarjeta existente deben
-    // tener su archivo en el manifiesto; las demás se aceptan como
-    // omitidas de importación (el resolver fallará cerrado al abrirlas).
-    // Y toda entrada del manifiesto debe tener su fila válida (pareo
-    // estricto: un par manipulado se rechaza entero).
+    // Filas de adjuntos (tipadas): TODA fila debe pasar la allowlist de
+    // extensión (SEC-1) y los topes; las de forma estricta + tarjeta
+    // existente deben tener su archivo en el manifiesto; las demás se
+    // aceptan como omitidas de importación (el resolver fallará cerrado
+    // al abrirlas). Toda entrada del manifiesto debe tener su fila
+    // válida (pareo estricto: un par manipulado se rechaza entero).
     let rutas_validas: HashSet<String> = {
         let mut stmt = conn
-            .prepare("SELECT card_id, ruta_relativa FROM attachments")
+            .prepare("SELECT id, card_id, nombre_local, ruta_relativa, tamano FROM attachments")
             .map_err(|_| invalido())?;
         let mut filas = stmt.query([]).map_err(|_| invalido())?;
+        let mut presupuesto: u64 = 0;
         let mut validas = HashSet::new();
         while let Some(fila) = filas.next().map_err(|_| invalido())? {
-            let card_id: i64 = fila.get(0).map_err(|_| invalido())?;
-            let ruta: String = fila.get(1).map_err(|_| invalido())?;
+            let _id: i64 = fila.get(0).map_err(|_| invalido())?;
+            let card_id: i64 = fila.get(1).map_err(|_| invalido())?;
+            let nombre_local: String = fila.get(2).map_err(|_| invalido())?;
+            let ruta: String = fila.get(3).map_err(|_| invalido())?;
+            let tamano: i64 = fila.get(4).map_err(|_| invalido())?;
+            exigir_largo(&nombre_local, MAX_NOMBRE_LOCAL)?;
+            exigir_largo(&ruta, MAX_RUTA_RELATIVA)?;
+            if tamano < 0 {
+                return Err(invalido());
+            }
+            if !extension_permitida(Path::new(&ruta)) {
+                return Err(invalido());
+            }
+            sumar_presupuesto(&mut presupuesto, nombre_local.len(), MAX_TEXTO_ATTACHMENTS)?;
+            sumar_presupuesto(&mut presupuesto, ruta.len(), MAX_TEXTO_ATTACHMENTS)?;
             if let Ok((card_ruta, _)) = forma_ruta_adjunto(&ruta) {
                 if card_ruta == card_id && ids_tarjetas.contains(&card_id) {
                     validas.insert(ruta);
@@ -454,6 +690,25 @@ fn validar_bd_staged(ruta_db: &Path, manifiesto: &Manifest) -> Result<usize, Com
         }
         validas
     };
+    {
+        let mut stmt = conn
+            .prepare("SELECT clave, respuesta_json, guardada_en FROM search_cache")
+            .map_err(|_| invalido())?;
+        let mut filas = stmt.query([]).map_err(|_| invalido())?;
+        let mut presupuesto: u64 = 0;
+        while let Some(fila) = filas.next().map_err(|_| invalido())? {
+            let clave: String = fila.get(0).map_err(|_| invalido())?;
+            let respuesta: String = fila.get(1).map_err(|_| invalido())?;
+            let guardada_en: String = fila.get(2).map_err(|_| invalido())?;
+            exigir_largo(&clave, MAX_CLAVE_CACHE)?;
+            exigir_largo(&respuesta, MAX_RESPUESTA_CACHE)?;
+            serde_json::from_str::<serde_json::Value>(&respuesta).map_err(|_| invalido())?;
+            exigir_rfc3339(&guardada_en)?;
+            sumar_presupuesto(&mut presupuesto, clave.len(), MAX_TEXTO_SEARCH_CACHE)?;
+            sumar_presupuesto(&mut presupuesto, respuesta.len(), MAX_TEXTO_SEARCH_CACHE)?;
+            sumar_presupuesto(&mut presupuesto, guardada_en.len(), MAX_TEXTO_SEARCH_CACHE)?;
+        }
+    }
     let rutas_manifiesto: HashSet<&str> = manifiesto
         .adjuntos
         .iter()
@@ -481,15 +736,32 @@ fn extraer_y_validar(
     manifiesto: &Manifest,
     staging_root: &Path,
 ) -> Result<ImportOutcome, CommandError> {
-    // BD (tope: tamaño del manifiesto; +1 lo detecta extraer_* al exceder).
+    // SEC-2: cap efectivo por entrada = min(tamano del manifiesto,
+    // MAX_ZIP_BYTES - extraidos acumulados en ESTE import). El streaming
+    // aborta ANTES de escribir el chunk que excede el cap: a disco jamás
+    // llega más que el cap efectivo. Y el size de cabecera debe coincidir
+    // EXACTO con el tamano del manifiesto.
+    let mut extraidos: u64 = 0;
+    let cap_efectivo = |extraidos: u64, tamano_manifiesto: u64| -> u64 {
+        std::cmp::min(tamano_manifiesto, MAX_ZIP_BYTES.saturating_sub(extraidos))
+    };
+
+    // BD.
     let staging_db = staging_root.join(DB_NOMBRE);
     {
         let mut entrada = archive.by_name(DB_NOMBRE).map_err(|_| invalido())?;
-        let (tamano, sha256) =
-            extraer_entrada_limitada(&mut entrada, &staging_db, manifiesto.db.tamano)?;
+        if entrada.size() != manifiesto.db.tamano {
+            return Err(invalido());
+        }
+        let (tamano, sha256) = extraer_entrada_limitada(
+            &mut entrada,
+            &staging_db,
+            cap_efectivo(extraidos, manifiesto.db.tamano),
+        )?;
         if tamano != manifiesto.db.tamano || sha256 != manifiesto.db.sha256 {
             return Err(invalido());
         }
+        extraidos = extraidos.checked_add(tamano).ok_or_else(invalido)?;
     }
 
     // Adjuntos del manifiesto (pareo con el ZIP ya verificado por el llamador).
@@ -499,10 +771,18 @@ fn extraer_y_validar(
         let mut entrada = archive
             .by_name(&adjunto.ruta_relativa)
             .map_err(|_| invalido())?;
-        let (tamano, sha256) = extraer_entrada_limitada(&mut entrada, &destino, adjunto.tamano)?;
+        if entrada.size() != adjunto.tamano {
+            return Err(invalido());
+        }
+        let (tamano, sha256) = extraer_entrada_limitada(
+            &mut entrada,
+            &destino,
+            cap_efectivo(extraidos, adjunto.tamano),
+        )?;
         if tamano != adjunto.tamano || sha256 != adjunto.sha256 {
             return Err(invalido());
         }
+        extraidos = extraidos.checked_add(tamano).ok_or_else(invalido)?;
     }
 
     let tarjetas = validar_bd_staged(&staging_db, manifiesto)?;
@@ -513,6 +793,113 @@ fn extraer_y_validar(
     })
 }
 
+/// Suma tamaños con `checked_add`: `None` si desborda u64. Los tamaños
+/// vienen del ZIP/manifiesto (controlados por el atacante), jamás se suman
+/// con `+` a secas (SEC-2).
+fn sumar_tamanos(tamanos: &[u64]) -> Option<u64> {
+    let mut suma: u64 = 0;
+    for tamano in tamanos {
+        suma = suma.checked_add(*tamano)?;
+    }
+    Some(suma)
+}
+
+/// Última aparición de `patron` en `hay`.
+fn buscar_ultimo(hay: &[u8], patron: &[u8]) -> Option<usize> {
+    if hay.len() < patron.len() {
+        return None;
+    }
+    (0..=hay.len() - patron.len())
+        .rev()
+        .find(|&i| &hay[i..i + patron.len()] == patron)
+}
+
+/// Cuenta entradas declarada en el directorio central, leída SOLO de la
+/// cola del archivo (sin parsear el ZIP): busca el EOCD
+/// (sig 0x06054b50; total u16 en offset+10, comentario u16 en offset+20 y
+/// el registro debe terminar exactamente al final de la cola). Si el total
+/// es el centinela 0xFFFF, resuelve el ZIP64: locator de 20 bytes
+/// inmediatamente antes del EOCD y, hacia atrás, el registro EOCD64
+/// (0x06064b50) cuyo tamaño declarado cierra justo antes del locator; el
+/// total u64 está en offset+32 del registro. `None` = no encontrado
+/// (en cuyo caso `ZipArchive::new` fallará genéricamente). SEC-6.
+fn contar_entradas_eocd(cola: &[u8]) -> Option<u64> {
+    const EOCD: &[u8] = &[0x50, 0x4B, 0x05, 0x06];
+    const LOCATOR: &[u8] = &[0x50, 0x4B, 0x06, 0x07];
+    const REGISTRO64: &[u8] = &[0x50, 0x4B, 0x06, 0x06];
+    if cola.len() < 22 {
+        return None;
+    }
+    let mut inicio = cola.len() - 22;
+    loop {
+        if cola[inicio..inicio + 4] == *EOCD {
+            let largo_comentario =
+                u16::from_le_bytes([cola[inicio + 20], cola[inicio + 21]]) as usize;
+            if inicio + 22 + largo_comentario == cola.len() {
+                let total = u16::from_le_bytes([cola[inicio + 10], cola[inicio + 11]]);
+                if total != 0xFFFF {
+                    return Some(total as u64);
+                }
+                // ZIP64: locator de 20 bytes justo antes del EOCD.
+                if inicio < 20 || cola[inicio - 20..inicio - 16] != *LOCATOR {
+                    return None;
+                }
+                let fin_locator = inicio - 20;
+                // Registro EOCD64 hacia atrás: su tamaño declarado
+                // (size_of_record + 12) debe cerrar en el locator.
+                let mut candidato = buscar_ultimo(&cola[..fin_locator], REGISTRO64);
+                while let Some(rec) = candidato {
+                    if rec + 12 <= cola.len() {
+                        let mut b = [0u8; 8];
+                        b.copy_from_slice(&cola[rec + 4..rec + 12]);
+                        let tamano_registro = u64::from_le_bytes(b) as usize;
+                        if rec + 12 + tamano_registro == fin_locator && rec + 40 <= cola.len() {
+                            let mut b = [0u8; 8];
+                            b.copy_from_slice(&cola[rec + 32..rec + 40]);
+                            return Some(u64::from_le_bytes(b));
+                        }
+                    }
+                    candidato = if rec == 0 {
+                        None
+                    } else {
+                        buscar_ultimo(&cola[..rec], REGISTRO64)
+                    };
+                }
+                return None;
+            }
+        }
+        if inicio == 0 {
+            return None;
+        }
+        inicio -= 1;
+    }
+}
+
+/// Prechequeo SEC-6 sobre el archivo ZIP en disco, ANTES de ZipArchive::new:
+/// archivo regular, tamaño acotado y conteo EOCD declarado ≤ MAX_ENTRADAS.
+fn prechequeo_eocd(zip_path: &Path) -> Result<(), CommandError> {
+    let meta = fs::metadata(zip_path).map_err(|_| invalido())?;
+    if !meta.is_file() || meta.len() > MAX_ARCHIVO_ZIP_BYTES {
+        return Err(invalido());
+    }
+    let a_leer = std::cmp::min(meta.len(), 65_557 + 22 + 56);
+    if a_leer == 0 {
+        return Ok(()); // Vacío: ZipArchive::new fallará genéricamente.
+    }
+    let mut cola = vec![0u8; a_leer as usize];
+    let mut archivo = fs::File::open(zip_path).map_err(|_| invalido())?;
+    archivo
+        .seek(SeekFrom::Start(meta.len() - a_leer))
+        .map_err(|_| invalido())?;
+    archivo.read_exact(&mut cola).map_err(|_| invalido())?;
+    if let Some(cuenta) = contar_entradas_eocd(&cola) {
+        if cuenta > MAX_ENTRADAS as u64 {
+            return Err(invalido());
+        }
+    }
+    Ok(())
+}
+
 /// Valida un ZIP de respaldo e instala su contenido en staging (Fase A: la
 /// BD viva NO se toca). En éxito deja `pending-import.json`; en cualquier
 /// error elimina el staging creado y no escribe marcador.
@@ -520,6 +907,8 @@ pub fn validar_e_instalar_staging(
     zip_path: &Path,
     app_data: &Path,
 ) -> Result<ImportOutcome, CommandError> {
+    // SEC-6: prechequeo del directorio central ANTES de parsear el ZIP.
+    prechequeo_eocd(zip_path)?;
     let archivo = fs::File::open(zip_path).map_err(|_| invalido())?;
     let mut archive = ZipArchive::new(archivo).map_err(|_| invalido())?;
 
@@ -529,8 +918,8 @@ pub fn validar_e_instalar_staging(
         return Err(invalido());
     }
     let mut nombres: Vec<String> = Vec::with_capacity(total);
+    let mut tamanos_cabecera: Vec<u64> = Vec::with_capacity(total);
     let mut vistos: HashSet<String> = HashSet::new();
-    let mut suma_sin_comprimir: u64 = 0;
     for i in 0..total {
         let entrada = archive.by_index(i).map_err(|_| invalido())?;
         if entrada.is_dir() {
@@ -546,12 +935,9 @@ pub fn validar_e_instalar_staging(
                 return Err(invalido());
             }
         }
-        suma_sin_comprimir += entrada.size();
-        if suma_sin_comprimir > MAX_ZIP_BYTES {
-            return Err(invalido_con_mensaje(
-                "El respaldo es demasiado grande para restaurarlo.",
-            ));
-        }
+        // SEC-2: se acumulan los tamaños de cabecera y se suman DESPUÉS con
+        // checked_add (un manifiesto/ZIP hostil no puede desbordar u64).
+        tamanos_cabecera.push(entrada.size());
         // Nombre POSIX normalizado (en Windows enclosed_name usa `\`).
         let nombre = encerrado.to_string_lossy().replace('\\', "/");
         let clasifica =
@@ -563,6 +949,14 @@ pub fn validar_e_instalar_staging(
             return Err(invalido());
         }
         nombres.push(nombre);
+    }
+    match sumar_tamanos(&tamanos_cabecera) {
+        Some(suma) if suma <= MAX_ZIP_BYTES => {}
+        _ => {
+            return Err(invalido_con_mensaje(
+                "El respaldo es demasiado grande para restaurarlo.",
+            ));
+        }
     }
 
     // (b) Manifiesto (en memoria, con tope) y sus invariantes.
@@ -582,10 +976,35 @@ pub fn validar_e_instalar_staging(
     }
     let mut rutas_manifiesto: HashSet<String> = HashSet::new();
     for adjunto in &manifiesto.adjuntos {
+        // SEC-1: ningún adjunto del manifiesto puede ser ejecutable (la
+        // extensión de la ruta dista de confianza: la juzga la allowlist).
         if forma_ruta_adjunto(&adjunto.ruta_relativa).is_err()
+            || !extension_permitida(Path::new(&adjunto.ruta_relativa))
             || !rutas_manifiesto.insert(adjunto.ruta_relativa.clone())
         {
             return Err(invalido());
+        }
+    }
+    // SEC-2: topes INDEPENDIENTES de los campos del atacante, antes de
+    // extraer nada: cada tamano y la suma acumulada (checked) ≤ MAX_ZIP_BYTES.
+    if manifiesto.db.tamano > MAX_ZIP_BYTES
+        || manifiesto.adjuntos.iter().any(|a| a.tamano > MAX_ZIP_BYTES)
+    {
+        return Err(invalido_con_mensaje(
+            "El respaldo es demasiado grande para restaurarlo.",
+        ));
+    }
+    {
+        let mut tamanos_manifest: Vec<u64> = Vec::with_capacity(manifiesto.adjuntos.len() + 1);
+        tamanos_manifest.push(manifiesto.db.tamano);
+        tamanos_manifest.extend(manifiesto.adjuntos.iter().map(|a| a.tamano));
+        match sumar_tamanos(&tamanos_manifest) {
+            Some(suma) if suma <= MAX_ZIP_BYTES => {}
+            _ => {
+                return Err(invalido_con_mensaje(
+                    "El respaldo es demasiado grande para restaurarlo.",
+                ));
+            }
         }
     }
     // Pareo estricto ZIP↔manifiesto: mismos adjuntos, ni uno más ni uno menos.
@@ -631,12 +1050,13 @@ pub fn validar_e_instalar_staging(
         staging: id_staging.clone(),
         creado_en: manifiesto.creada_en.clone(),
     };
-    let tmp = app_data.join("pending-import.json.tmp");
-    let tmp_ok = fs::write(
-        &tmp,
-        serde_json::to_string(&pendiente).map_err(|_| error_local())?,
-    )
-    .and_then(|()| fs::rename(&tmp, &marcador));
+    // tmp ÚNICO por staging (imports concurrentes no se pisan el tmp) y
+    // serialización plegada en la cadena: ningún `?` saltea la limpieza.
+    let tmp = app_data.join(format!("pending-import-{id_staging}.tmp"));
+    let tmp_ok = serde_json::to_string(&pendiente)
+        .map_err(|_| error_local())
+        .and_then(|texto| fs::write(&tmp, texto).map_err(|_| error_local()))
+        .and_then(|()| fs::rename(&tmp, &marcador).map_err(|_| error_local()));
     if tmp_ok.is_err() {
         // Falla al instalar el marcador: se limpia SOLO lo nuevo (tmp y el
         // staging recién creado); el marcador y staging previos quedan
@@ -842,6 +1262,54 @@ mod tests {
         }
         writer.finish().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    fn entrada_bytes(ruta: &Path, nombre: &str) -> Vec<u8> {
+        let file = fs::File::open(ruta).unwrap();
+        let mut archive = ZipArchive::new(file).unwrap();
+        let mut entry = archive.by_name(nombre).unwrap();
+        let mut datos = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut datos).unwrap();
+        datos
+    }
+
+    /// (sha256 hex, tamano) de un contenido arbitrario vía archivo temporal.
+    fn sha_de_contenido(dir: &tempfile::TempDir, nombre: &str, contenido: &[u8]) -> (String, u64) {
+        let ruta = dir.path().join(nombre);
+        fs::write(&ruta, contenido).unwrap();
+        (sha256_archivo(&ruta).unwrap(), contenido.len() as u64)
+    }
+
+    /// ZIP con la BD de `ruta_db` (hashes correctos del archivo) + los
+    /// adjuntos dados, para paquetes cuyo rechazo debe atribuirse a las
+    /// validaciones de contenido (SEC-1/3/5), no a hashes rotos.
+    fn zip_con_bd(
+        dir: &tempfile::TempDir,
+        nombre_zip: &str,
+        ruta_db: &Path,
+        adjuntos: Vec<AdjuntoEntry>,
+        entradas_adjuntos: &[(&str, &[u8])],
+    ) -> PathBuf {
+        let bytes_db = fs::read(ruta_db).unwrap();
+        let manifiesto = Manifest {
+            version: 1,
+            creada_en: "2026-12-15T00:00:00Z".to_string(),
+            app: APP_ID.to_string(),
+            db: DbEntry {
+                archivo: DB_NOMBRE.to_string(),
+                sha256: sha256_archivo(ruta_db).unwrap(),
+                tamano: bytes_db.len() as u64,
+            },
+            adjuntos,
+        };
+        let json = serde_json::to_string(&manifiesto).unwrap();
+        let mut entradas: Vec<(&str, &[u8])> = vec![(DB_NOMBRE, &bytes_db)];
+        entradas.extend_from_slice(entradas_adjuntos);
+        let bytes_json = json.as_bytes();
+        entradas.push((MANIFEST_NOMBRE, bytes_json));
+        let ruta_zip = dir.path().join(nombre_zip);
+        escribir_zip(&ruta_zip, &entradas).unwrap();
+        ruta_zip
     }
 
     fn manifest_json(version: u32, sha_db: &str, tamano_db: u64) -> String {
@@ -1100,6 +1568,268 @@ mod tests {
         }
         assert!(!dir.path().join("evil.txt").exists());
         assert!(!app_data.join("pending-import.json").exists());
+    }
+
+    #[test]
+    fn sumar_tamanos_checked() {
+        assert_eq!(sumar_tamanos(&[]), Some(0));
+        assert_eq!(sumar_tamanos(&[1, 2, 3]), Some(6));
+        assert_eq!(sumar_tamanos(&[u64::MAX]), Some(u64::MAX));
+        assert_eq!(sumar_tamanos(&[u64::MAX, 1]), None);
+        assert_eq!(sumar_tamanos(&[u64::MAX - 1, 2]), None);
+    }
+
+    #[test]
+    fn contar_entradas_eocd_casos() {
+        fn eocd(total: u16) -> Vec<u8> {
+            let mut v = vec![0u8; 22];
+            v[0..4].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+            v[10..12].copy_from_slice(&total.to_le_bytes());
+            v
+        }
+        // EOCD normal tras basura previa: total 5.
+        let mut cola = vec![0xAAu8; 40];
+        cola.extend_from_slice(&eocd(5));
+        assert_eq!(contar_entradas_eocd(&cola), Some(5));
+        // ZIP64: registro (total u64 20000 en offset+32) + locator + EOCD 0xFFFF.
+        let mut registro = vec![0u8; 40];
+        registro[0..4].copy_from_slice(&[0x50, 0x4B, 0x06, 0x06]);
+        registro[4..12].copy_from_slice(&28u64.to_le_bytes()); // size_of_record
+        registro[32..40].copy_from_slice(&20_000u64.to_le_bytes());
+        let mut locator = vec![0u8; 20];
+        locator[0..4].copy_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
+        let mut cola64 = registro;
+        cola64.extend_from_slice(&locator);
+        cola64.extend_from_slice(&eocd(0xFFFF));
+        assert_eq!(contar_entradas_eocd(&cola64), Some(20_000));
+        // Basura sin firmas y cola vacía/corta.
+        assert_eq!(contar_entradas_eocd(&[0xAAu8; 64]), None);
+        assert_eq!(contar_entradas_eocd(&[]), None);
+        assert_eq!(contar_entradas_eocd(&[0x50, 0x4B]), None);
+    }
+
+    #[test]
+    fn import_rechaza_adjunto_exe() {
+        // SEC-1: manifiesto+BD+entrada pareados y con hashes correctos,
+        // pero la ruta es .exe → rechazo en la fase de manifiesto.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta_db = dir.path().join("origen.sqlite3");
+        let contenido: &[u8] = b"MZ-ejecutable-falso";
+        let card_id;
+        {
+            let store = Store::open_en(&ruta_db).unwrap();
+            let card = store
+                .create_card("OCID-EXE", "Tarjeta", None, "interesado", "", "")
+                .unwrap();
+            card_id = card.id;
+            store
+                .add_attachment(
+                    card.id,
+                    "evil.exe",
+                    &format!("attachments/{card_id}/evil.exe"),
+                    contenido.len() as i64,
+                )
+                .unwrap();
+        }
+        let ruta_relativa = format!("attachments/{card_id}/evil.exe");
+        let (sha, tamano) = sha_de_contenido(&dir, "contenido.bin", contenido);
+        let zip_path = zip_con_bd(
+            &dir,
+            "exe.zip",
+            &ruta_db,
+            vec![AdjuntoEntry {
+                ruta_relativa: ruta_relativa.clone(),
+                nombre_local: "evil.exe".to_string(),
+                tamano,
+                sha256: sha,
+            }],
+            &[(&ruta_relativa, contenido)],
+        );
+        let destino = dir.path().join("destino");
+        fs::create_dir_all(&destino).unwrap();
+        let err = validar_e_instalar_staging(&zip_path, &destino).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_BACKUP");
+        assert!(!destino.join("pending-import.json").exists());
+        assert!(!destino.join("imports-staging").exists());
+    }
+
+    #[test]
+    fn import_rechaza_db_tamano_sobre_cap() {
+        // SEC-2: manifiesto exportado legítimo con db.tamano inflado a 600MB
+        // (entry real chica): rechazo por CAP antes de extraer.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta_db = dir.path().join(DB_NOMBRE);
+        let zip_ok = {
+            let store = Store::open_en(&ruta_db).unwrap();
+            store
+                .create_card("OCID-CAP", "Tarjeta", None, "interesado", "", "")
+                .unwrap();
+            let zip = dir.path().join("ok.zip");
+            exportar(&store, &ruta_db.parent().unwrap(), &zip).unwrap();
+            zip
+        };
+        let bytes_db = entrada_bytes(&zip_ok, DB_NOMBRE);
+        let mut manifiesto: Manifest =
+            serde_json::from_str(&entrada_texto(&zip_ok, MANIFEST_NOMBRE)).unwrap();
+        manifiesto.db.tamano = 600_000_000;
+        let json = serde_json::to_string(&manifiesto).unwrap();
+        let zip_path = dir.path().join("cap.zip");
+        escribir_zip(
+            &zip_path,
+            &[(DB_NOMBRE, &bytes_db), (MANIFEST_NOMBRE, json.as_bytes())],
+        )
+        .unwrap();
+        let destino = dir.path().join("destino");
+        fs::create_dir_all(&destino).unwrap();
+        let err = validar_e_instalar_staging(&zip_path, &destino).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_BACKUP");
+        assert!(!destino.join("pending-import.json").exists());
+        assert!(!destino.join("imports-staging").exists());
+    }
+
+    #[test]
+    fn import_rechaza_suma_adjuntos_sobre_cap() {
+        // SEC-2: cada adjunto ≤ cap pero la suma acumulada lo excede.
+        let dir = tempfile::tempdir().unwrap();
+        let dummy_db: &[u8] = b"123456789";
+        let (sha_db, tamano_db) = sha_de_contenido(&dir, "db.bin", dummy_db);
+        let contenido: &[u8] = b"datos";
+        let (sha_adj, _) = sha_de_contenido(&dir, "adj.bin", contenido);
+        let manifiesto = Manifest {
+            version: 1,
+            creada_en: "2026-12-15T00:00:00Z".to_string(),
+            app: APP_ID.to_string(),
+            db: DbEntry {
+                archivo: DB_NOMBRE.to_string(),
+                sha256: sha_db,
+                tamano: tamano_db,
+            },
+            adjuntos: vec![
+                AdjuntoEntry {
+                    ruta_relativa: "attachments/1/a.txt".to_string(),
+                    nombre_local: "a.txt".to_string(),
+                    tamano: 300_000_000,
+                    sha256: sha_adj.clone(),
+                },
+                AdjuntoEntry {
+                    ruta_relativa: "attachments/1/b.txt".to_string(),
+                    nombre_local: "b.txt".to_string(),
+                    tamano: 300_000_000,
+                    sha256: sha_adj,
+                },
+            ],
+        };
+        let json = serde_json::to_string(&manifiesto).unwrap();
+        let zip_path = dir.path().join("suma.zip");
+        escribir_zip(
+            &zip_path,
+            &[
+                (DB_NOMBRE, dummy_db),
+                ("attachments/1/a.txt", contenido),
+                ("attachments/1/b.txt", contenido),
+                (MANIFEST_NOMBRE, json.as_bytes()),
+            ],
+        )
+        .unwrap();
+        let destino = dir.path().join("destino");
+        fs::create_dir_all(&destino).unwrap();
+        let err = validar_e_instalar_staging(&zip_path, &destino).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_BACKUP");
+        assert!(!destino.join("pending-import.json").exists());
+        assert!(!destino.join("imports-staging").exists());
+    }
+
+    /// Valida un ZIP cuyo único contenido es la BD de `ruta_db` (sin
+    /// adjuntos) contra un destino vacío; devuelve el error esperado.
+    fn importar_solo_bd(
+        dir: &tempfile::TempDir,
+        nombre_zip: &str,
+        ruta_db: &Path,
+    ) -> (CommandError, PathBuf) {
+        let zip_path = zip_con_bd(dir, nombre_zip, ruta_db, Vec::new(), &[]);
+        let destino = dir.path().join(format!("destino-{nombre_zip}"));
+        fs::create_dir_all(&destino).unwrap();
+        let err = validar_e_instalar_staging(&zip_path, &destino).unwrap_err();
+        (err, destino)
+    }
+
+    #[test]
+    fn import_rechaza_esquema_distinto_con_hashes_correctos() {
+        // SEC-3: BD con los 6 nombres de tabla pero esquema distinto y
+        // hashes correctos → la firma exacta rechaza.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta_db = dir.path().join("falsa.sqlite3");
+        {
+            let conn = rusqlite::Connection::open(&ruta_db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE settings(x TEXT);
+                 CREATE TABLE user_cpcs(cpc TEXT);
+                 CREATE TABLE alerts(id INTEGER);
+                 CREATE TABLE pipeline_cards(id INTEGER, ocid TEXT);
+                 CREATE TABLE attachments(id INTEGER);
+                 CREATE TABLE search_cache(clave TEXT);",
+            )
+            .unwrap();
+        }
+        let (err, destino) = importar_solo_bd(&dir, "esquema.zip", &ruta_db);
+        assert_eq!(err.codigo, "INVALID_BACKUP");
+        assert!(!destino.join("pending-import.json").exists());
+    }
+
+    #[test]
+    fn import_rechaza_titulo_blob() {
+        // SEC-3: BLOB en un TEXT → la extracción tipada a String falla.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta_db = dir.path().join("blob.sqlite3");
+        {
+            let store = Store::open_en(&ruta_db).unwrap();
+            store
+                .create_card("OCID-BLOB", "Titulo sano", None, "interesado", "", "")
+                .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&ruta_db).unwrap();
+            conn.execute("UPDATE pipeline_cards SET titulo = x'00ff'", [])
+                .unwrap();
+        }
+        let (err, destino) = importar_solo_bd(&dir, "blob.zip", &ruta_db);
+        assert_eq!(err.codigo, "INVALID_BACKUP");
+        assert!(!destino.join("pending-import.json").exists());
+    }
+
+    #[test]
+    fn import_rechaza_columna_invalida() {
+        // SEC-3: columna fuera del conjunto válido de la app.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta_db = dir.path().join("columna.sqlite3");
+        {
+            let store = Store::open_en(&ruta_db).unwrap();
+            store
+                .create_card("OCID-COL", "Tarjeta", None, "interesado", "", "")
+                .unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&ruta_db).unwrap();
+            conn.execute("UPDATE pipeline_cards SET columna = 'inventada'", [])
+                .unwrap();
+        }
+        let (err, destino) = importar_solo_bd(&dir, "columna.zip", &ruta_db);
+        assert_eq!(err.codigo, "INVALID_BACKUP");
+        assert!(!destino.join("pending-import.json").exists());
+    }
+
+    #[test]
+    fn import_rechaza_settings_valor_largo() {
+        // SEC-5: settings.value de 5000 caracteres supera el tope de 4096.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta_db = dir.path().join("largo.sqlite3");
+        {
+            let store = Store::open_en(&ruta_db).unwrap();
+            store.set_setting("clave", &"x".repeat(5000)).unwrap();
+        }
+        let (err, destino) = importar_solo_bd(&dir, "largo.zip", &ruta_db);
+        assert_eq!(err.codigo, "INVALID_BACKUP");
+        assert!(!destino.join("pending-import.json").exists());
     }
 
     #[test]
