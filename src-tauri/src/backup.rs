@@ -895,7 +895,10 @@ fn contar_entradas_zip(r: &mut (impl Read + Seek), file_size: u64) -> Option<u64
         // resuelve registros DESPLAZADOS por búsqueda de firma, así que
         // saltar un ZIP64 irresoluble-exacto mientras otro candidato
         // resuelve reabriría el diferencial (Some(chico) aquí vs.
-        // alocación enorme allá).
+        // alocación enorme allá). Lo mismo aplica a un registro exacto
+        // inválido por CAMPOS (versiones/discos/on_disk≤total/offset
+        // mínimo): zip-rs lo descarta y busca el siguiente por firma, así
+        // que validarlo todo aquí evita que se disfrace de resoluble-chico.
         let es_zip64 = total16 == 0xFFFF || cd_offset == 0xFFFF_FFFF;
         if es_zip64 {
             if abs_start < 20 {
@@ -919,7 +922,32 @@ fn contar_entradas_zip(r: &mut (impl Read + Seek), file_size: u64) -> Option<u64
             if cierre != Some(locator_abs) {
                 return None;
             }
-            resolubles.push(std::cmp::max(u64_en(&registro, 32), u64_en(&registro, 24)));
+            // Validación de campos del registro/locator espejando zip-rs
+            // (spec.rs:712-796, read.rs:503-512,690): un registro EXACTO
+            // pero inválido por campos haría que zip-rs lo descarte y
+            // busque por firma un segundo registro desplazado con conteo
+            // enorme — jamás debe valer como resoluble-chico: mismo veneno.
+            let record_size = u64_en(&registro, 4);
+            let version_made = u16_en(&registro, 12);
+            let version_needed = u16_en(&registro, 14);
+            let disk_number = u32_en(&registro, 16);
+            let disk_with_cd = u32_en(&registro, 20);
+            let on_disk64 = u64_en(&registro, 24);
+            let total64 = u64_en(&registro, 32);
+            let cd_offset64 = u64_en(&registro, 48);
+            let minimo = total64.saturating_mul(46).saturating_add(cd_offset64);
+            if record_size < 44
+                || eocd64_offset >= locator_abs
+                || u32_en(&locator, 16) > 1
+                || version_needed > version_made
+                || disk_number != disk_with_cd
+                || u32_en(&locator, 4) != disk_with_cd
+                || on_disk64 > total64
+                || eocd64_offset < minimo
+            {
+                return None;
+            }
+            resolubles.push(std::cmp::max(total64, on_disk64));
         } else {
             resolubles.push(std::cmp::max(total16, on_disk16) as u64);
         }
@@ -1835,6 +1863,21 @@ mod tests {
         envenenado.extend_from_slice(&locator(100 - 16));
         envenenado.extend_from_slice(&eocd(0xFFFF, 0xFFFF, 0, 0, &[]));
         assert_eq!(contar(&envenenado), None);
+
+        // ENVENENADO por campos: registro exacto en el offset declarado
+        // con conteo chico (5) pero version_needed(50) > made_by(45);
+        // dentro de su span (size cierra en el locator) hay un SEGUNDO
+        // registro por firma con total=20000. zip-rs descartaría el
+        // primero por campos y alocaría por el segundo; el código liberal
+        // previo devolvía Some(5). Ahora: veneno → None.
+        let mut campo_invalido = vec![0u8; 1000];
+        let mut registro1 = registro64(5, 100);
+        registro1[14..16].copy_from_slice(&50u16.to_le_bytes());
+        campo_invalido.extend_from_slice(&registro1);
+        campo_invalido.extend_from_slice(&registro64(20_000, 44));
+        campo_invalido.extend_from_slice(&locator(1000));
+        campo_invalido.extend_from_slice(&eocd(0xFFFF, 0xFFFF, 0, 0, &[]));
+        assert_eq!(contar(&campo_invalido), None);
     }
 
     #[test]
