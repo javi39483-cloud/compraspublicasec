@@ -831,133 +831,178 @@ fn u64_en(buf: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Política ESTRICTA de candidato ÚNICO (SEC-6): los únicos ZIP que esta
-/// app debe importar son sus propias exportaciones (exactamente un EOCD,
-/// sin comentario, sin ZIP64, sin basura antepuesta). Espejar la selección
-/// de candidatos de zip-rs (`find_central_directory` + reintentos al fallar
-/// el parseo de cabeceras en `read_central_header`) es frágil: cualquier
-/// divergencia entre nuestro candidato aceptado y el que zip-rs finalmente
-/// usa para `Vec::with_capacity` crea un diferencial de alocación. En su
-/// lugar se resuelve el conteo de CADA firma EOCD presente en la cola de
-/// forma LIBERAL (superconjunto de lo que zip-rs podría seleccionar: sin
-/// cotas de CD, sin CDFH, sin discos, sin versiones — solo el conteo que
-/// ese candidato allocaría) y se exige exactamente UN candidato
-/// resoluble: 0 o ≥2 → `None` (fail-closed, el llamador rechaza antes de
-/// `ZipArchive::new`). Con exactamente uno, la alocación de zip-rs está
-/// acotada por ese conteo aunque luego falle y no haya a dónde caer —
-/// decenas de diferenciales de selección quedan eliminados por construcción.
-/// ZIP64 se dispara EXACTAMENTE como `may_be_zip64` de zip-rs
-/// (total16@+10==0xFFFF || cd_offset32@+16==0xFFFFFFFF; cd_size@+12 NO
-/// dispara) y se resuelve por seek absoluto al offset declarado del
-/// locator, conservando solo la verificación de integridad de cierre
-/// exacto (declarado+12+size_of_record == locator_abs). Conteos:
-/// ZIP64 max(total64@+32, on_disk64@+24); ZIP32 max(total16, on_disk16@+8)
-/// — liberales, ≥ la fuente de alocación de zip-rs en ambos casos.
-/// ENVENENADO (asimetría SEC-6): si un candidato ZIP64 no resuelve por
-/// seek EXACTO (locator ausente/mala firma, error de lectura, registro
-/// desplazado del offset declarado — zip-rs lo encuentra por búsqueda de
-/// firma entre declarado y locator y aloca por su conteo —, o cierre
-/// inexacto), TODO el helper devuelve `None` de inmediato: jamás se salta
-/// en silencio hacia el conteo de otro candidato mientras zip-rs podría
-/// alocar por el registro desplazado. Los candidatos no-ZIP64 truncados o
-/// con comentario que no cabe sí se saltan (el finder de zip-rs también
-/// los rechaza, sin conteo posible).
+/// Política ESTRICTA de candidato ÚNICO sobre TODO el archivo (SEC-6):
+/// los únicos ZIP que esta app debe importar son sus propias exportaciones
+/// (exactamente un EOCD, sin comentario, sin ZIP64, sin basura
+/// antepuesta). zip-rs escanea el archivo COMPLETO buscando firmas EOCD y,
+/// si el candidato aceptado falla luego el parseo de cabeceras, reintenta
+/// con candidatos ANTERIORES (`find_central_directory` +
+/// `read_central_header`): escanear solo la cola dejaba un ZIP64 enorme
+/// temprano invisible tras un señuelo tardío. Por eso aquí se escanea el
+/// archivo entero en streaming (chunks de 256KiB con solape) y se exige
+/// exactamente UN candidato resoluble: 0 o ≥2 → `None` (fail-closed, el
+/// llamador rechaza antes de `ZipArchive::new`), con salida temprana al
+/// segundo resoluble. Con exactamente uno en todo el archivo, la
+/// alocación de zip-rs está acotada por ese conteo aunque luego falle:
+/// no hay a dónde caer. La resolución por candidato es LIBERAL
+/// (superconjunto de lo que zip-rs podría seleccionar: sin cotas de CD,
+/// sin CDFH, sin chequeos ZIP32 de discos/versiones — solo el conteo que
+/// ese candidato allocaría), con dos exigencias de honestidad: el
+/// comentario debe caber hasta el EOF (como el finder de zip-rs) y la
+/// rama ZIP64 se resuelve por seek EXACTO al offset declarado del locator
+/// con la validación completa de campos de zip-rs (spec.rs:712-796,
+/// read.rs:503-512,690); CUALQUIER fallo ZIP64 ENVENENA (`None`
+/// inmediato, sin seguir escaneando) porque zip-rs resuelve registros
+/// desplazados por búsqueda de firma y descartaría registros exactos
+/// inválidos por campos buscando el siguiente — jamás deben valer como
+/// resoluble-chico ni saltarse en silencio. ZIP64 se dispara EXACTAMENTE
+/// como `may_be_zip64` (total16@+10==0xFFFF || cd_offset32@+16 ==
+/// 0xFFFFFFFF; cd_size@+12 NO dispara). Conteos: ZIP64
+/// max(total64@+32, on_disk64@+24); ZIP32 max(total16, on_disk16@+8).
+/// Falso positivo aceptado: una secuencia PK0506 dentro de bytes de
+/// adjunto/contenido en cualquier parte del archivo cuenta como segundo
+/// candidato y vuelve inmportable una exportación legítima (probabilidad
+/// ~tamaño/2^32 por posición — despreciable en respaldos típicos; nuestro
+/// exportador emite un solo EOCD y re-exportar cambia los bytes).
 fn contar_entradas_zip(r: &mut (impl Read + Seek), file_size: u64) -> Option<u64> {
     const EOCD: &[u8] = &[0x50, 0x4B, 0x05, 0x06];
     const LOCATOR: &[u8] = &[0x50, 0x4B, 0x06, 0x07];
     const REGISTRO64: &[u8] = &[0x50, 0x4B, 0x06, 0x06];
+    const CHUNK: usize = 256 * 1024;
+    const MAX_OCURRENCIAS: usize = 100_000;
     if file_size < 22 {
         return None;
     }
-    let tail_len = std::cmp::min(file_size, 65_557 + 22 + 1024) as usize;
-    let tail_start = file_size - tail_len as u64;
-    let mut cola = vec![0u8; tail_len];
-    leer_exact_en(r, tail_start, &mut cola)?;
 
-    let mut resolubles: Vec<u64> = Vec::new();
-    for p in 0..tail_len {
-        if p + 4 > tail_len || cola[p..p + 4] != *EOCD || p + 22 > tail_len {
-            continue;
+    // Escaneo secuencial de todo el archivo. `ventana` guarda los bytes
+    // desde `ventana_abs` aún no descartados; `siguiente` es la próxima
+    // posición absoluta candidata a inicio de firma (sin doble conteo en
+    // bordes de chunk: las posiciones < siguiente jamás se reexaminan).
+    // La resolución ZIP64 hace seeks absolutos: antes de cada lectura de
+    // chunk se regresa el cursor a `leidos` (continuación del escaneo).
+    let mut ventana: Vec<u8> = Vec::with_capacity(CHUNK + 3);
+    let mut ventana_abs: u64 = 0;
+    let mut siguiente: u64 = 0;
+    let mut leidos: u64 = 0;
+    let mut examinadas: usize = 0;
+    let mut tally: usize = 0;
+    let mut unico: u64 = 0;
+    let mut chunk = [0u8; CHUNK];
+    let mut eof = false;
+    while !eof {
+        if r.seek(SeekFrom::Start(leidos)).is_err() {
+            return None;
         }
-        let largo_comentario = u16_en(&cola, p + 20) as usize;
-        if p + 22 + largo_comentario > tail_len {
-            continue;
-        }
-        let abs_start = tail_start + p as u64;
-        let on_disk16 = u16_en(&cola, p + 8);
-        let total16 = u16_en(&cola, p + 10);
-        let cd_offset = u32_en(&cola, p + 16);
-
-        // Resolución liberal por candidato: ningún chequeo de cotas/CD/
-        // discos/versiones — solo el conteo que allocaría. Excepción
-        // ZIP64: cualquier fallo de resolución exacta ENVENENA (None
-        // inmediato de todo el helper, sin seguir escaneando) — zip-rs
-        // resuelve registros DESPLAZADOS por búsqueda de firma, así que
-        // saltar un ZIP64 irresoluble-exacto mientras otro candidato
-        // resuelve reabriría el diferencial (Some(chico) aquí vs.
-        // alocación enorme allá). Lo mismo aplica a un registro exacto
-        // inválido por CAMPOS (versiones/discos/on_disk≤total/offset
-        // mínimo): zip-rs lo descarta y busca el siguiente por firma, así
-        // que validarlo todo aquí evita que se disfrace de resoluble-chico.
-        let es_zip64 = total16 == 0xFFFF || cd_offset == 0xFFFF_FFFF;
-        if es_zip64 {
-            if abs_start < 20 {
-                return None;
-            }
-            let locator_abs = abs_start - 20;
-            let mut locator = [0u8; 20];
-            if leer_exact_en(r, locator_abs, &mut locator).is_none() || locator[0..4] != *LOCATOR {
-                return None;
-            }
-            let eocd64_offset = u64_en(&locator, 8);
-            let mut registro = [0u8; 56];
-            if leer_exact_en(r, eocd64_offset, &mut registro).is_none()
-                || registro[0..4] != *REGISTRO64
-            {
-                return None;
-            }
-            let cierre = eocd64_offset
-                .checked_add(12)
-                .and_then(|c| c.checked_add(u64_en(&registro, 4)));
-            if cierre != Some(locator_abs) {
-                return None;
-            }
-            // Validación de campos del registro/locator espejando zip-rs
-            // (spec.rs:712-796, read.rs:503-512,690): un registro EXACTO
-            // pero inválido por campos haría que zip-rs lo descarte y
-            // busque por firma un segundo registro desplazado con conteo
-            // enorme — jamás debe valer como resoluble-chico: mismo veneno.
-            let record_size = u64_en(&registro, 4);
-            let version_made = u16_en(&registro, 12);
-            let version_needed = u16_en(&registro, 14);
-            let disk_number = u32_en(&registro, 16);
-            let disk_with_cd = u32_en(&registro, 20);
-            let on_disk64 = u64_en(&registro, 24);
-            let total64 = u64_en(&registro, 32);
-            let cd_offset64 = u64_en(&registro, 48);
-            let minimo = total64.saturating_mul(46).saturating_add(cd_offset64);
-            if record_size < 44
-                || eocd64_offset >= locator_abs
-                || u32_en(&locator, 16) > 1
-                || version_needed > version_made
-                || disk_number != disk_with_cd
-                || u32_en(&locator, 4) != disk_with_cd
-                || on_disk64 > total64
-                || eocd64_offset < minimo
-            {
-                return None;
-            }
-            resolubles.push(std::cmp::max(total64, on_disk64));
+        let n = match r.read(&mut chunk) {
+            Ok(n) => n,
+            Err(_) => return None,
+        };
+        if n == 0 {
+            eof = true;
         } else {
-            resolubles.push(std::cmp::max(total16, on_disk16) as u64);
+            leidos += n as u64;
+            ventana.extend_from_slice(&chunk[..n]);
+        }
+
+        loop {
+            let disp_end = ventana_abs + ventana.len() as u64;
+            if siguiente + 4 > disp_end {
+                break;
+            }
+            if !eof && siguiente + 22 > disp_end {
+                break; // Esperar bytes de cabecera del próximo chunk.
+            }
+            let i = (siguiente - ventana_abs) as usize;
+            let pos = siguiente;
+            siguiente += 1;
+            if ventana[i..i + 4] != *EOCD {
+                continue;
+            }
+            examinadas += 1;
+            if examinadas > MAX_OCURRENCIAS {
+                return None;
+            }
+            // Ocurrencia irreconocible como footer completo: se salta
+            // (zip-rs tampoco puede usarla).
+            if pos + 22 > file_size || i + 22 > ventana.len() {
+                continue;
+            }
+            let largo_comentario = u16_en(&ventana, i + 20) as u64;
+            if pos + 22 + largo_comentario > file_size {
+                continue;
+            }
+            let on_disk16 = u16_en(&ventana, i + 8);
+            let total16 = u16_en(&ventana, i + 10);
+            let cd_offset = u32_en(&ventana, i + 16);
+
+            let es_zip64 = total16 == 0xFFFF || cd_offset == 0xFFFF_FFFF;
+            let count: u64 = if es_zip64 {
+                // Resolución exacta con veneno ante CUALQUIER fallo
+                // (locator/registro/seeks/cierre/campos).
+                if pos < 20 {
+                    return None;
+                }
+                let locator_abs = pos - 20;
+                let mut locator = [0u8; 20];
+                if leer_exact_en(r, locator_abs, &mut locator).is_none()
+                    || locator[0..4] != *LOCATOR
+                {
+                    return None;
+                }
+                let eocd64_offset = u64_en(&locator, 8);
+                let mut registro = [0u8; 56];
+                if leer_exact_en(r, eocd64_offset, &mut registro).is_none()
+                    || registro[0..4] != *REGISTRO64
+                {
+                    return None;
+                }
+                let record_size = u64_en(&registro, 4);
+                let cierre = eocd64_offset
+                    .checked_add(12)
+                    .and_then(|c| c.checked_add(record_size));
+                if cierre != Some(locator_abs) {
+                    return None;
+                }
+                let version_made = u16_en(&registro, 12);
+                let version_needed = u16_en(&registro, 14);
+                let disk_number = u32_en(&registro, 16);
+                let disk_with_cd = u32_en(&registro, 20);
+                let on_disk64 = u64_en(&registro, 24);
+                let total64 = u64_en(&registro, 32);
+                let cd_offset64 = u64_en(&registro, 48);
+                let minimo = total64.saturating_mul(46).saturating_add(cd_offset64);
+                if record_size < 44
+                    || eocd64_offset >= locator_abs
+                    || u32_en(&locator, 16) > 1
+                    || version_needed > version_made
+                    || disk_number != disk_with_cd
+                    || u32_en(&locator, 4) != disk_with_cd
+                    || on_disk64 > total64
+                    || eocd64_offset < minimo
+                {
+                    return None;
+                }
+                std::cmp::max(total64, on_disk64)
+            } else {
+                std::cmp::max(total16, on_disk16) as u64
+            };
+            tally += 1;
+            unico = count;
+            if tally >= 2 {
+                return None;
+            }
+        }
+
+        if !eof {
+            // Descartar el prefijo ya examinado (conservar desde
+            // `siguiente` para cabeceras a caballo entre chunks).
+            let drop = ((siguiente - ventana_abs) as usize).min(ventana.len());
+            ventana.drain(..drop);
+            ventana_abs += drop as u64;
         }
     }
 
-    if resolubles.len() == 1 {
-        Some(resolubles[0])
-    } else {
-        None
-    }
+    if tally == 1 { Some(unico) } else { None }
 }
 /// Prechequeo SEC-6 sobre el archivo ZIP en disco, ANTES de ZipArchive::new:
 /// archivo regular ≤600MB y conteo declarado resoluble y ≤ MAX_ENTRADAS.
@@ -1878,6 +1923,30 @@ mod tests {
         campo_invalido.extend_from_slice(&locator(1000));
         campo_invalido.extend_from_slice(&eocd(0xFFFF, 0xFFFF, 0, 0, &[]));
         assert_eq!(contar(&campo_invalido), None);
+
+        // Whole-file: candidato ZIP64 enorme TEMPRANO (≈920_000, muy fuera
+        // de cualquier ventana de cola) SOLO → resoluble único → Some
+        // (el precheck lo rechaza por >MAX_ENTRADAS; la unidad prueba que
+        // el escaneo completo lo alcanza).
+        let mut temprano = vec![0u8; 920_000];
+        temprano[0..4].copy_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        temprano.extend_from_slice(&registro64(20_000, 44));
+        temprano.extend_from_slice(&locator(920_000));
+        temprano.extend_from_slice(&eocd(0xFFFF, 0xFFFF, 0, 0, &[]));
+        assert_eq!(contar(&temprano), Some(20_000));
+
+        // R-final: el mismo ZIP64 temprano + relleno + señuelo ZIP32 en
+        // los últimos 22 bytes (total=on_disk=5, disk_with_cd@6=1, CDFH
+        // plantada en 0): zip-rs aceptaría el señuelo en el finder,
+        // fallaría el parseo multi-disco y caería al ZIP64 enorme. Con
+        // escaneo de cola solo se veía el señuelo (Some(5)); whole-file
+        // ve DOS resolubles → None.
+        let mut con_senuelo = temprano.clone();
+        con_senuelo.resize(1_002_000 - 22, 0);
+        let mut senuelo = eocd(5, 5, 4, 0, &[]);
+        senuelo[6..8].copy_from_slice(&1u16.to_le_bytes());
+        con_senuelo.extend_from_slice(&senuelo);
+        assert_eq!(contar(&con_senuelo), None);
     }
 
     #[test]
