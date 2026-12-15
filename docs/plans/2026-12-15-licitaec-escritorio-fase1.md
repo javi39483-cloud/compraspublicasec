@@ -304,6 +304,15 @@ import_backup(zip):
 `macos-latest` (`dmg`); cada job: checkout → bun install → `cargo test` →
 `bun run tauri build` → subir artefactos. En macOS además bundle `app` universal si el runner lo permite.
 
+- [ ] **Puerta de seguridad CSP (obligatoria antes del Step 1; hallazgo P2 de la revisión de seguridad de Task 1):**
+  fijar `app.security.csp` en `tauri.conf.json` con una política mínima (p. ej. `default-src 'self';
+  script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data:;
+  font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost
+  https://datosabiertos.compraspublicas.gob.ec; object-src 'none'; base-uri 'self'`, más solo los
+  permisos ws/HMR que Vite dev necesite) y verificarla en `bun run tauri dev` y en el bundle de
+  producción. **Ningún instalador se sube ni se comparte hasta que la CSP esté fijada y verificada
+  en el `frontendDist` construido.** CI debe instalar con lockfiles (`bun install --frozen-lockfile`,
+  `cargo ... --locked`) y revisar CSP + `capabilities/default.json` finales en el artefacto.
 - [ ] **Step 1: Workflow** y corrida en verde (o registrar el fallo exacto y corregirlo).
 - [ ] **Step 2: README instalación** — Windows: `.exe` NSIS, aviso SmartScreen (sin firma paga);
   macOS: DMG, clic derecho→Abrir la primera vez; Linux: AppImage/deb según distro.
