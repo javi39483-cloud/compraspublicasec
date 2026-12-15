@@ -1,0 +1,117 @@
+/**
+ * Wrapper tipado sobre los comandos Tauri del backend (`commands.rs`).
+ *
+ * Mapeo de argumentos: Tauri convierte las claves camelCase de JS al
+ * snake_case de Rust automáticamente (p. ej. `montoUsd` en JS llega como
+ * `monto_usd` en Rust). Los wrappers de abajo lo hacen explícito.
+ *
+ * Errores: `invoke` rechaza con un `CommandError` (`{ codigo, mensaje }`)
+ * ya serializado por el backend — no se parsea ningún string de error.
+ */
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  Alert,
+  PipelineCard,
+  RecordOutcome,
+  SearchOutcome,
+  SearchParams,
+} from "./types";
+
+/** Entrada para crear una tarjeta. `montoUsd` (JS) → `monto_usd` (Rust). */
+export interface CreateCardInput {
+  ocid: string;
+  titulo: string;
+  montoUsd?: number | null;
+  columna: string;
+  notas: string;
+  responsable: string;
+}
+
+/** Entrada para actualizar una tarjeta (`montoUsd` JS → `monto_usd` Rust). */
+export interface UpdateCardInput extends CreateCardInput {
+  id: number;
+}
+
+/** Busca procesos en el SERCOP. Arg JS `params` = struct `SearchParams` Rust. */
+export function searchProcesses(params: SearchParams): Promise<SearchOutcome> {
+  return invoke<SearchOutcome>("search_processes", { params });
+}
+
+/** Detalle de un proceso por OCID. Arg `ocid` idéntico en ambos lados. */
+export function getProcess(ocid: string): Promise<RecordOutcome> {
+  return invoke<RecordOutcome>("get_process", { ocid });
+}
+
+/** CPCs que sigue el usuario. Sin argumentos. */
+export function listCpcs(): Promise<string[]> {
+  return invoke<string[]>("list_cpcs");
+}
+
+/** Agrega un CPC (el backend lo valida con trim + 5/9 dígitos). Arg `cpc`. */
+export function addCpc(cpc: string): Promise<void> {
+  return invoke<void>("add_cpc", { cpc });
+}
+
+/** Quita un CPC del usuario. Arg `cpc`. */
+export function removeCpc(cpc: string): Promise<void> {
+  return invoke<void>("remove_cpc", { cpc });
+}
+
+/** Alertas persistidas (más recientes primero). Sin argumentos. */
+export function listAlerts(): Promise<Alert[]> {
+  return invoke<Alert[]>("list_alerts");
+}
+
+/** Marca una alerta como leída. Arg `id`. */
+export function markAlertRead(id: number): Promise<void> {
+  return invoke<void>("mark_alert_read", { id });
+}
+
+/** Marca todas las alertas como leídas. Sin argumentos. */
+export function markAllAlertsRead(): Promise<void> {
+  return invoke<void>("mark_all_alerts_read");
+}
+
+/**
+ * Crea una tarjeta del pipeline.
+ * Conversión: la clave JS `montoUsd` se envía tal cual y Tauri la mapea al
+ * parámetro Rust `monto_usd` (Option<f64>); `?? null` garantiza `null`
+ * explícito cuando no hay monto.
+ */
+export function createCard(input: CreateCardInput): Promise<PipelineCard> {
+  const { ocid, titulo, montoUsd, columna, notas, responsable } = input;
+  return invoke<PipelineCard>("create_card", {
+    ocid,
+    titulo,
+    montoUsd: montoUsd ?? null,
+    columna,
+    notas,
+    responsable,
+  });
+}
+
+/**
+ * Actualiza una tarjeta del pipeline.
+ * Conversión: igual que `createCard`, `montoUsd` (JS) → `monto_usd` (Rust).
+ */
+export function updateCard(input: UpdateCardInput): Promise<PipelineCard> {
+  const { id, titulo, montoUsd, columna, notas, responsable } = input;
+  return invoke<PipelineCard>("update_card", {
+    id,
+    titulo,
+    montoUsd: montoUsd ?? null,
+    columna,
+    notas,
+    responsable,
+  });
+}
+
+/** Mueve una tarjeta de columna. Args `id` y `columna` (sin conversión). */
+export function moveCard(id: number, columna: string): Promise<PipelineCard> {
+  return invoke<PipelineCard>("move_card", { id, columna });
+}
+
+/** Lista las tarjetas del pipeline. Sin argumentos. */
+export function listCards(): Promise<PipelineCard[]> {
+  return invoke<PipelineCard[]>("list_cards");
+}

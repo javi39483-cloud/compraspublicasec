@@ -1,0 +1,113 @@
+/**
+ * Tipos espejo del JSON que serializa el backend Rust (serde).
+ *
+ * Los nombres de campo se copian EXACTAMENTE como los serializa Rust:
+ * snake_case (`monto_usd`, `fecha_fin`, `cpc_codes`, `desde_cache`,
+ * `guardada_en`, `entidad_ruc`, ...). No se camelCasean: son el contrato
+ * wire con Tauri, no estilo JS.
+ */
+
+/** Parámetros de búsqueda `{ year, page?, search?, buyer?, supplier? }`. */
+export interface SearchParams {
+  year: number;
+  page?: number | null;
+  search?: string | null;
+  buyer?: string | null;
+  supplier?: string | null;
+}
+
+/** Resumen de un proceso tal como lo devuelve la búsqueda SERCOP. */
+export interface ProcesoResumen {
+  ocid: string;
+  titulo: string | null;
+  entidad: string | null;
+  metodo: string | null;
+  estado: string | null;
+  monto_usd: number | null;
+  fecha_fin: string | null;
+  cpc_codes: string[];
+}
+
+/** Una página de resultados de búsqueda. */
+export interface ProcesoPagina {
+  procesos: ProcesoResumen[];
+  pagina: number;
+}
+
+/** Resultado de una búsqueda, con procedencia del dato. */
+export interface SearchOutcome {
+  pagina: ProcesoPagina;
+  desde_cache: boolean;
+  obsoleto: boolean;
+  guardada_en: string | null;
+}
+
+/** Ítem (línea) de un proceso en el detalle. */
+export interface ItemProceso {
+  codigo_cpc: string | null;
+  descripcion: string | null;
+  cantidad: number | null;
+  precio_unitario: number | null;
+}
+
+/** Detalle completo de un proceso (`record`). */
+export interface ProcesoDetalle {
+  ocid: string;
+  titulo: string | null;
+  entidad: string | null;
+  entidad_ruc: string | null;
+  metodo: string | null;
+  estado: string | null;
+  monto_usd: number | null;
+  fecha_fin: string | null;
+  items: ItemProceso[];
+}
+
+/** Resultado de un detalle, con procedencia del dato. */
+export interface RecordOutcome {
+  detalle: ProcesoDetalle;
+  desde_cache: boolean;
+  obsoleto: boolean;
+  guardada_en: string | null;
+}
+
+/** Tarjeta del pipeline persistida en SQLite. */
+export interface PipelineCard {
+  id: number;
+  ocid: string;
+  titulo: string;
+  monto_usd: number | null;
+  columna: string;
+  notas: string;
+  responsable: string;
+  creada_en: string;
+  actualizada_en: string;
+}
+
+/** Alerta de proceso que calza con un CPC del usuario. */
+export interface Alert {
+  id: number;
+  ocid: string;
+  cpc: string;
+  leida: boolean;
+  creada_en: string;
+}
+
+/** Fila de adjunto de una tarjeta (solo metadatos; sin comandos en esta fase). */
+export interface Attachment {
+  id: number;
+  card_id: number;
+  nombre_local: string;
+  ruta_relativa: string;
+  tamano: number;
+}
+
+/**
+ * Error del backend ya mapeado a mensaje genérico en español.
+ * `invoke` rechaza con este objeto (el backend lo serializa tal cual);
+ * nunca hay que parsear strings de error.
+ */
+export interface CommandError {
+  codigo: string;
+  mensaje: string;
+}

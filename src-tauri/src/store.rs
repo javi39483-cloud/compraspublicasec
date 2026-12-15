@@ -2,6 +2,7 @@ use std::fmt;
 use std::path::Path;
 
 use rusqlite::{Error as SqliteError, Row, params};
+use serde::Serialize;
 
 /// Columnas validas del pipeline (conjunto exacto).
 const COLUMNAS_VALIDAS: [&str; 5] = ["interesado", "preparando", "enviada", "ganado", "perdido"];
@@ -53,7 +54,7 @@ impl From<SqliteError> for StoreError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PipelineCard {
     pub id: i64,
     pub ocid: String,
@@ -66,7 +67,7 @@ pub struct PipelineCard {
     pub actualizada_en: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Attachment {
     pub id: i64,
     pub card_id: i64,
@@ -75,13 +76,13 @@ pub struct Attachment {
     pub tamano: i64,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CacheEntry {
     pub respuesta_json: String,
     pub guardada_en: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Alert {
     pub id: i64,
     pub ocid: String,

@@ -61,12 +61,16 @@ const USER_AGENT: &str = "LicitaEC-Escritorio/0.1";
 // ---------------------------------------------------------------------------
 
 /// Parámetros de búsqueda contra `search_ocds`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchParams {
     pub year: u32,
+    #[serde(default)]
     pub page: Option<u32>,
+    #[serde(default)]
     pub search: Option<String>,
+    #[serde(default)]
     pub buyer: Option<String>,
+    #[serde(default)]
     pub supplier: Option<String>,
 }
 
@@ -123,14 +127,14 @@ pub struct ProcesoDetalle {
 ///
 /// El payload real trae `total` y `pages`, pero el tipo Fase 1 expone solo
 /// esta página de procesos y su número (ver nota de módulo).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ProcesoPagina {
     pub procesos: Vec<ProcesoResumen>,
     pub pagina: u32,
 }
 
 /// Resultado de una búsqueda, con procedencia del dato.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SearchOutcome {
     pub pagina: ProcesoPagina,
     pub desde_cache: bool,
@@ -143,7 +147,7 @@ pub struct SearchOutcome {
 
 /// Resultado de un detalle, con procedencia del dato (espejo de
 /// [`SearchOutcome`]).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RecordOutcome {
     pub detalle: ProcesoDetalle,
     pub desde_cache: bool,
