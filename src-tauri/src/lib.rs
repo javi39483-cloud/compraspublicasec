@@ -1,4 +1,5 @@
 pub mod cpc;
+pub mod sercop;
 pub mod store;
 
 // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/

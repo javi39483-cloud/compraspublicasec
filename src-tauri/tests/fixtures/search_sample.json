@@ -1,0 +1,41 @@
+{
+  "total": 138210,
+  "page": 1,
+  "pages": 13821,
+  "data": [
+    {
+      "id": 3131783,
+      "ocid": "ocds-5wno2w-CE-20260002969199-2455",
+      "year": 2026,
+      "month": 2,
+      "method": "direct",
+      "internal_type": "Catálogo electrónico - Compra directa",
+      "locality": "QUITO",
+      "region": "PICHINCHA",
+      "suppliers": "PFIZER PFE CIA.LTDA.",
+      "buyer": "MINISTERIO DE SALUD PUBLICA MATRIZ",
+      "amount": "103723.200000",
+      "date": "2026-02-04T00:00:00-05:00",
+      "title": "Orden de compra CE-20260002969199",
+      "description": "Orden de compra para adquirir los siguientes productos:  Sunitinib",
+      "budget": "103723.2"
+    },
+    {
+      "id": 3131784,
+      "ocid": "ocds-5wno2w-CE-20260002969200-2455",
+      "year": 2026,
+      "month": 2,
+      "method": "direct",
+      "internal_type": "Catálogo electrónico - Compra directa",
+      "locality": "QUITO",
+      "region": "PICHINCHA",
+      "suppliers": "PHARMABRAND S.A.",
+      "buyer": "MINISTERIO DE SALUD PUBLICA MATRIZ",
+      "amount": "14038.000000",
+      "date": "2026-02-04T00:00:00-05:00",
+      "title": "Orden de compra CE-20260002969200",
+      "description": "Orden de compra para adquirir los siguientes productos:  Prednisona Sólido oral 20 mg Caja x blíster/ristra/frasco dosis personal, no envase hospitalario",
+      "budget": "14038"
+    }
+  ]
+}

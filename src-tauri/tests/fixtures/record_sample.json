@@ -1,0 +1,187 @@
+{
+  "uri": "https://portal.compraspublicas.gob.ec/sercop/datos_abiertos/",
+  "license": "https://creativecommons.org/licenses/by/3.0/ec/",
+  "version": "1.1",
+  "releases": [
+    {
+      "id": "CE-20260002969199-2455-2026-02-05T04:03:41.187Z",
+      "tag": [
+        "tender",
+        "award",
+        "contract"
+      ],
+      "date": "2026-02-04T00:00:00-05:00",
+      "ocid": "ocds-5wno2w-CE-20260002969199-2455",
+      "buyer": {
+        "id": "EC-RUC-1760001120001",
+        "name": "MINISTERIO DE SALUD PUBLICA MATRIZ"
+      },
+      "awards": [
+        {
+          "id": "CE-20260002969199",
+          "items": [
+            {
+              "id": "7190-PE-C",
+              "unit": {
+                "value": {
+                  "amount": 92.61,
+                  "currency": "USD"
+                }
+              },
+              "quantity": 1120,
+              "description": "Sunitinib",
+              "classification": {
+                "id": "3525011366",
+                "scheme": "CPC",
+                "description": "Sunitinib"
+              },
+              "valueBreakdown": [
+                {
+                  "id": "net-7190-PE-C",
+                  "value": {
+                    "amount": 92.61,
+                    "currency": "USD"
+                  },
+                  "description": "Precio unitario"
+                },
+                {
+                  "id": "discount-7190-PE-C",
+                  "value": {
+                    "amount": 0,
+                    "currency": "USD"
+                  },
+                  "description": "Descuento por producto"
+                },
+                {
+                  "id": "tax-iva-0%-7190-PE-C",
+                  "value": {
+                    "amount": 0,
+                    "currency": "USD"
+                  },
+                  "description": "Iva por producto 0%"
+                },
+                {
+                  "id": "total-iva-0%-7190-PE-C",
+                  "value": {
+                    "amount": 92.61,
+                    "currency": "USD"
+                  },
+                  "description": "Total por producto"
+                }
+              ],
+              "additionalClassifications": [
+                {
+                  "id": "35250.1.1366",
+                  "uri": "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/exe/verComProductos_exe.php?tipo=buscar&idProducto=35250.1.1366",
+                  "scheme": "CPC",
+                  "description": "Sunitinib"
+                }
+              ]
+            }
+          ],
+          "value": {
+            "amount": 103723.2,
+            "currency": "USD"
+          },
+          "status": "active",
+          "suppliers": [
+            {
+              "id": "EC-RUC-1792569397001-598626",
+              "name": "PFIZER PFE CIA.LTDA."
+            }
+          ]
+        }
+      ],
+      "tender": {
+        "id": "CE-20260002969199-2455",
+        "title": "Orden de compra CE-20260002969199",
+        "value": {
+          "amount": 103723.2,
+          "currency": "USD"
+        },
+        "status": "complete",
+        "description": "Orden de compra para adquirir los siguientes productos:  Sunitinib",
+        "procuringEntity": {
+          "id": "EC-RUC-1760001120001-2455",
+          "name": "MINISTERIO DE SALUD PUBLICA MATRIZ"
+        },
+        "procurementMethod": "direct",
+        "procurementMethodDetails": "Catálogo electrónico - Compra directa en el convenio SICM-389-2016, ADQUISICION DE CATALOGO DE MEDICAMENTOS, SELECCIÓN DE PROVEEDORES PARA LA PROVISIÓN DE MEDICAMENTOSDE USO Y CONSUMO HUMANO A PUBLICARSE EN EL REPERTORIO DE MEDICAMENTOS"
+      },
+      "parties": [
+        {
+          "id": "EC-RUC-1760001120001-2455",
+          "name": "MINISTERIO DE SALUD PUBLICA MATRIZ",
+          "roles": [
+            "buyer",
+            "procuringEntity"
+          ],
+          "address": {
+            "region": "PICHINCHA",
+            "locality": "QUITO",
+            "countryName": "ECUADOR",
+            "streetAddress": "AV QUITUMBE ÑAN Y AV AMARU ÑAN S/N CHIMBACALLE"
+          },
+          "identifier": {
+            "id": "EC-RUC-1760001120001-2455",
+            "scheme": "EC-RUC",
+            "legalName": "MINISTERIO DE SALUD PUBLICA MATRIZ"
+          },
+          "contactPoint": {
+            "url": "http://www.msp.gov.ec",
+            "name": "MINISTERIO DE SALUD PUBLICA MATRIZ"
+          }
+        },
+        {
+          "id": "EC-RUC-1792569397001-598626",
+          "name": "PFIZER PFE CIA.LTDA.",
+          "roles": [
+            "supplier"
+          ],
+          "address": {
+            "region": "PICHINCHA",
+            "locality": "QUITO",
+            "postalCode": "170103",
+            "countryName": "ECUADOR",
+            "streetAddress": "AV. MANUEL CORDOVA GALARZA N75 OE4-176 EL SALVADOR"
+          },
+          "identifier": {
+            "id": "EC-RUC-1792569397001-598626",
+            "scheme": "EC-RUC",
+            "legalName": "PFIZER PFE CIA.LTDA."
+          },
+          "contactPoint": {
+            "name": "PFIZER PFE CIA.LTDA."
+          }
+        }
+      ],
+      "language": "es",
+      "contracts": [
+        {
+          "id": "CE-20260002969199-contract",
+          "status": "active",
+          "awardID": "CE-20260002969199"
+        }
+      ],
+      "initiationType": "tender",
+      "relatedProcesses": [
+        {
+          "id": "SICM-389-2016-CE-20260002969199-related",
+          "title": "ADQUISICION DE CATALOGO DE MEDICAMENTOS",
+          "scheme": "ocid",
+          "identifier": "ocds-5wno2w-SICM-389-2016-2016-06-30-17:33:47",
+          "relationship": [
+            "framework"
+          ]
+        }
+      ]
+    }
+  ],
+  "publisher": {
+    "uid": "ocds-5wno2w",
+    "uri": "https://www.compraspublicas.gob.ec",
+    "name": "Servicio Nacional de Contratación Pública (SERCOP)",
+    "scheme": "OCDS"
+  },
+  "publishedDate": "2026-02-04T23:03:58-05:00"
+}
