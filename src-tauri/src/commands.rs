@@ -283,6 +283,88 @@ fn error_archivo_invalido() -> CommandError {
     CommandError::nuevo("INVALID_FILE", "No se pudo leer el archivo seleccionado.")
 }
 
+/// Error genérico de tipo de archivo no permitido (sin eco de ruta ni
+/// extensión recibidas). La allowlist es la segunda barrera tras el
+/// filtro del selector: un invoke directo no puede adjuntar ejecutables.
+fn error_tipo_no_permitido() -> CommandError {
+    CommandError::nuevo(
+        "INVALID_FILE_TYPE",
+        "Tipo de archivo no permitido. Usa PDF, Word, Excel, imágenes o texto.",
+    )
+}
+
+/// Error genérico de tamaño excedido (25 MiB).
+fn error_muy_grande() -> CommandError {
+    CommandError::nuevo("TOO_LARGE_FILE", "El archivo supera el máximo de 25 MB.")
+}
+
+/// Extensiones adjuntables permitidas (minúsculas, sin punto).
+const EXTENSIONES_PERMITIDAS: [&str; 9] = [
+    "pdf", "doc", "docx", "xls", "xlsx", "png", "jpg", "jpeg", "txt",
+];
+
+/// ¿La extensión de `ruta` está en la allowlist? Sin extensión u otra
+/// → false. Comparación sin distinción de mayúsculas.
+pub fn extension_permitida(ruta: &Path) -> bool {
+    let Some(ext) = ruta.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    EXTENSIONES_PERMITIDAS
+        .iter()
+        .any(|permitida| permitida.eq_ignore_ascii_case(ext))
+}
+
+/// ¿La ruta de origen es remota (red) o de dispositivo? Sí si la forma
+/// en texto empieza con `\\` — cubre UNC (`\\server\share`), verbatim
+/// (`\\?\...`, `\\?\UNC\...`) y dispositivos (`\\.\...`) en cualquier
+/// plataforma — o si el primer componente es un prefijo UNC/verbatim.
+/// Las rutas de disco locales (`C:\...`) y las relativas → false.
+pub fn origen_es_remoto_o_dispositivo(ruta: &Path) -> bool {
+    if ruta.to_string_lossy().starts_with("\\\\") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // Belt-and-suspenders por componentes (p. ej. "//server/share"):
+        // el enum de kind no es nombrable en este toolchain y sus
+        // variantes llevan payload (UNC(..), VerbatimUNC(..)), así que se
+        // compara el Debug del kind. En rustc 1.100: \\server → UNC(..),
+        // \\?\UNC\… → VerbatimUNC(..), \\.\C: → DeviceNS(..),
+        // \\?\C: → VerbatimDisk(..), C: → Disk(..) (permitido).
+        if let Some(Component::Prefix(prefijo)) = ruta.components().next() {
+            let kind = format!("{:?}", prefijo.kind());
+            return kind.starts_with("UNC(")
+                || kind.starts_with("VerbatimUNC(")
+                || kind.starts_with("DeviceNS(")
+                || kind.starts_with("VerbatimDisk(")
+                || kind == "Verbatim";
+        }
+    }
+    false
+}
+
+/// Elige un destino libre bajo `app_data` para el adjunto: hasta 5
+/// intentos con timestamp nuevo (la colisión entre nombre y timestamp es
+/// improbable, pero jamás se sobrescribe un adjunto previo). Devuelve
+/// (ruta_relativa, ruta absoluta) elegidas o `None` si las 5 colisionan.
+fn destino_libre(
+    app_data: &Path,
+    card_id: i64,
+    nombre_saneado: &str,
+    existe: impl Fn(&Path) -> bool,
+) -> Option<(String, PathBuf)> {
+    for _ in 0..5 {
+        let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u128;
+        let rel = ruta_relativa_adjunto(card_id, nombre_saneado, nanos);
+        let rel_path = validar_ruta_relativa(&rel).ok()?;
+        let abs = app_data.join(&rel_path);
+        if !existe(&abs) {
+            return Some((rel, abs));
+        }
+    }
+    None
+}
+
 /// Adjunta `ruta_origen` a una tarjeta: valida tarjeta, tamaño y origen;
 /// copia el archivo a `app_data/attachments/<card_id>/...` y registra la
 /// fila. Si el registro falla, borra la copia (sin huérfanos) y devuelve
@@ -301,20 +383,27 @@ pub fn adjuntar_archivo(
             "No se encontró la tarjeta.",
         ));
     }
-    // (2) Origen: debe existir, ser archivo y no superar el máximo.
+    // (2) Origen remoto/de dispositivo (UNC, \\?\, \\.\): rechazado antes
+    // de tocar el disco (el selector solo entrega rutas locales).
+    if origen_es_remoto_o_dispositivo(ruta_origen) {
+        return Err(error_tipo_no_permitido());
+    }
+    // (3) Origen: debe existir, ser archivo y no superar el máximo.
     let meta = fs::metadata(ruta_origen).map_err(|_| error_archivo_invalido())?;
     if !meta.is_file() {
         return Err(error_archivo_invalido());
     }
     if meta.len() > MAX_ADJUNTO_BYTES {
-        return Err(CommandError::nuevo(
-            "TOO_LARGE_FILE",
-            "El archivo supera el máximo de 25 MB.",
-        ));
+        return Err(error_muy_grande());
     }
-    // (3) Canónico del origen (error genérico: sin rutas en el mensaje).
+    // (4) Canónico del origen (error genérico: sin rutas en el mensaje).
     let canonical = fs::canonicalize(ruta_origen).map_err(|_| error_archivo_invalido())?;
-    // (4) Nombre saneado + ruta relativa de destino.
+    // (5) Allowlist por la extensión del CANÓNICO (un enlace x.pdf→y.exe
+    // se juzga por su destino), antes de crear directorio o copia alguna.
+    if !extension_permitida(&canonical) {
+        return Err(error_tipo_no_permitido());
+    }
+    // (6) Nombre saneado y nombre visible (el destino se elige en el paso 8).
     let nombre_original = canonical
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -326,19 +415,24 @@ pub fn adjuntar_archivo(
     } else {
         nombre_display
     };
-    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u128;
-    let dest_rel = ruta_relativa_adjunto(card_id, &saneado, nanos);
-    let dest_rel_path = validar_ruta_relativa(&dest_rel)?;
-    let dest_abs = app_data.join(&dest_rel_path);
-    // (5) Directorio destino.
+    // (8) Destino libre (hasta 5 timestamps; jamás sobrescribir).
+    let (dest_rel, dest_abs) = destino_libre(app_data, card_id, &saneado, |p| p.exists())
+        .ok_or_else(error_archivo_invalido)?;
+    // (9) Directorio destino.
     if let Some(padre) = dest_abs.parent() {
         fs::create_dir_all(padre).map_err(|_| {
             CommandError::nuevo("LOCAL_ERROR", "Error al guardar o leer los datos locales.")
         })?;
     }
-    // (6) Copia (canónico → destino).
+    // (10) Copia (canónico → destino).
     let copiado = fs::copy(&canonical, &dest_abs).map_err(|_| error_archivo_invalido())?;
-    // (7) Fila; si falla, se borra la copia para no dejar huérfanos.
+    // (11) Cota posterior a la copia: si el origen creció entre el chequeo
+    // de metadata y la copia, se borra lo copiado y se rechaza.
+    if copiado > MAX_ADJUNTO_BYTES {
+        let _ = fs::remove_file(&dest_abs);
+        return Err(error_muy_grande());
+    }
+    // (12) Fila; si falla, se borra la copia para no dejar huérfanos.
     match store.add_attachment(card_id, &nombre_display, &dest_rel, copiado as i64) {
         Ok(att) => Ok(att),
         Err(e) => {
@@ -350,24 +444,33 @@ pub fn adjuntar_archivo(
 
 /// Resuelve la ruta en disco de un adjunto YA guardado, verificando que
 /// quede dentro de `app_data/attachments/` (la ruta relativa guardada no
-/// se confía: una fila manipulada con `..` o un enlace simbólico que
-/// apunte fuera se rechaza). Devuelve la ruta canónica.
+/// se confía: una fila manipulada con `..`, de otra tarjeta, con forma
+/// distinta a `attachments/<card_id>/<archivo>` o un enlace simbólico que
+/// apunte fuera se rechaza). Devuelve la ruta canónica de un ARCHIVO.
 pub fn resolver_adjunto(app_data: &Path, attachment: &Attachment) -> Result<PathBuf, CommandError> {
     let no_encontrado =
         || CommandError::nuevo("INVALID_ATTACHMENT", "No se encontró el archivo guardado.");
     let rel = validar_ruta_relativa(&attachment.ruta_relativa)?;
-    // El primer componente debe ser exactamente "attachments".
-    let primero_ok = matches!(
-        rel.components().next(),
-        Some(Component::Normal(os)) if os == "attachments"
-    );
-    if !primero_ok {
+    // Forma estricta: EXACTAMENTE 3 componentes normales
+    // "attachments" / <card_id de ESTE adjunto> / <nombre de archivo>.
+    let mut partes: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => partes.push(os.to_string_lossy().into_owned()),
+            _ => return Err(error_ruta_adjunto()),
+        }
+    }
+    let forma_ok = partes.len() == 3
+        && partes[0] == "attachments"
+        && partes[1].parse::<i64>().ok() == Some(attachment.card_id)
+        && !partes[2].is_empty();
+    if !forma_ok {
         return Err(error_ruta_adjunto());
     }
     let base = app_data.join("attachments");
     let canon_base = fs::canonicalize(&base).map_err(|_| no_encontrado())?;
     let canon_target = fs::canonicalize(app_data.join(&rel)).map_err(|_| no_encontrado())?;
-    if !canon_target.starts_with(&canon_base) {
+    if !canon_target.starts_with(&canon_base) || !canon_target.is_file() {
         return Err(no_encontrado());
     }
     Ok(canon_target)
@@ -993,5 +1096,140 @@ mod tests {
             ..manipulado
         };
         assert!(resolver_adjunto(&app_data, &sin_prefijo).is_err());
+    }
+
+    #[test]
+    fn extensiones_permitidas_casos() {
+        for ok in [
+            "a.pdf", "a.PDF", "a.PdF", "a.jpg", "a.JPEG", "a.docx", "a.xlsx", "a.txt",
+        ] {
+            assert!(extension_permitida(Path::new(ok)), "debe permitir: {ok}");
+        }
+        for malo in [
+            "a.exe",
+            "a.bat",
+            "a.lnk",
+            "a",
+            "pdf.exe",
+            "a.pdf.exe",
+            "a.bin",
+            ".pdf",
+        ] {
+            assert!(
+                !extension_permitida(Path::new(malo)),
+                "debe rechazar: {malo}"
+            );
+        }
+        assert!(!extension_permitida(Path::new("")));
+    }
+
+    #[test]
+    fn origen_remoto_o_dispositivo_casos() {
+        // UNC y verbatim/dispositivo: true (forma texto "\\" y/o prefijo).
+        assert!(origen_es_remoto_o_dispositivo(Path::new(
+            r"\\server\share\f.pdf"
+        )));
+        assert!(origen_es_remoto_o_dispositivo(Path::new(
+            r"\\?\UNC\server\share\f.pdf"
+        )));
+        assert!(origen_es_remoto_o_dispositivo(Path::new(r"\\.\C:\f.pdf")));
+        assert!(origen_es_remoto_o_dispositivo(Path::new(r"\\?\C:\f.pdf")));
+        // Disco local y relativas: false.
+        assert!(!origen_es_remoto_o_dispositivo(Path::new(
+            r"C:\Users\x\f.pdf"
+        )));
+        assert!(!origen_es_remoto_o_dispositivo(Path::new("f.pdf")));
+        assert!(!origen_es_remoto_o_dispositivo(Path::new("carpeta/f.pdf")));
+    }
+
+    #[test]
+    fn destino_libre_reintenta_y_agota() {
+        let app_data = Path::new("app-fake");
+        // Nada existe → elige a la primera, con la forma esperada.
+        let (rel, abs) = destino_libre(app_data, 7, "doc.pdf", |_| false).unwrap();
+        assert!(rel.starts_with("attachments/7/"), "{rel}");
+        assert!(rel.ends_with("-doc.pdf"), "{rel}");
+        assert_eq!(abs, app_data.join(&rel));
+
+        // Todo colisiona → None tras los reintentos.
+        assert!(destino_libre(app_data, 7, "doc.pdf", |_| true).is_none());
+    }
+
+    #[test]
+    fn adjuntar_rechaza_exe_y_acepta_pdf_mayusculas() {
+        let (store, app_data, card_id, dir) = fixture_adjunto();
+
+        // .exe: rechazado por allowlist ANTES de crear nada en disco.
+        let exe = dir.path().join("programa.exe");
+        fs::write(&exe, b"MZ-falso").unwrap();
+        let err = adjuntar_archivo(&store, &app_data, card_id, &exe).unwrap_err();
+        assert_eq!(err.codigo, "INVALID_FILE_TYPE");
+        assert!(store.list_attachments(card_id).unwrap().is_empty());
+        assert!(
+            !app_data.exists(),
+            "sin directorios creados para tipos rechazados"
+        );
+
+        // Extensión en mayúsculas: permitida (case-insensitive).
+        let pdf = dir.path().join("CONTRATO.PDF");
+        fs::write(&pdf, b"%PDF-x").unwrap();
+        let att = adjuntar_archivo(&store, &app_data, card_id, &pdf).unwrap();
+        assert_eq!(att.nombre_local, "CONTRATO.PDF");
+        assert_eq!(store.list_attachments(card_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolver_adjunto_forma_estricta() {
+        let (store, app_data, card_id, dir) = fixture_adjunto();
+        let otra = store
+            .create_card("OCID-OTRA", "Otra", None, "interesado", "", "")
+            .unwrap();
+        let origen = dir.path().join("doc.pdf");
+        fs::write(&origen, b"contenido").unwrap();
+        let att = adjuntar_archivo(&store, &app_data, card_id, &origen).unwrap();
+        assert!(resolver_adjunto(&app_data, &att).is_ok());
+
+        let base = Attachment {
+            id: att.id,
+            card_id,
+            nombre_local: "x.pdf".to_string(),
+            ruta_relativa: String::new(),
+            tamano: 1,
+        };
+        let con_ruta = |ruta: &str| Attachment {
+            ruta_relativa: ruta.to_string(),
+            ..base.clone()
+        };
+        let es_invalido = |a: &Attachment| {
+            let err = resolver_adjunto(&app_data, a).unwrap_err();
+            assert_eq!(err.codigo, "INVALID_ATTACHMENT");
+        };
+
+        // Archivo real bajo OTRA tarjeta: la forma no calza con card_id.
+        let dir_otra = app_data.join("attachments").join(otra.id.to_string());
+        fs::create_dir_all(&dir_otra).unwrap();
+        fs::write(dir_otra.join("x.pdf"), b"ajeno").unwrap();
+        es_invalido(&con_ruta(&format!("attachments/{}/x.pdf", otra.id)));
+
+        // Solo "attachments" o "attachments/<card>" (directorios): forma inválida.
+        es_invalido(&con_ruta("attachments"));
+        es_invalido(&con_ruta(&format!("attachments/{card_id}")));
+
+        // 4 componentes (subcarpeta): inválido aunque el archivo exista.
+        let sub = app_data
+            .join("attachments")
+            .join(card_id.to_string())
+            .join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("x.pdf"), b"anidado").unwrap();
+        es_invalido(&con_ruta(&format!("attachments/{card_id}/sub/x.pdf")));
+
+        // 3 componentes pero el tercero es un DIRECTORIO: no es archivo.
+        let carpeta = app_data
+            .join("attachments")
+            .join(card_id.to_string())
+            .join("carpeta");
+        fs::create_dir_all(&carpeta).unwrap();
+        es_invalido(&con_ruta(&format!("attachments/{card_id}/carpeta")));
     }
 }
