@@ -75,9 +75,12 @@ fn marcar_revision(store: &Arc<Mutex<Store>>, ahora: DateTime<Utc>) -> Result<()
 /// operación de store (listar CPC, insertar alerta, marcar revisión) toma
 /// el lock solo el tiempo síncrono necesario y lo suelta antes del await.
 ///
-/// Errores de store en `insert_alert` se propagan como `Err(StoreError)`
-/// sin marcar la revisión (elección deliberada: un fallo local no debe
-/// fingir una revisión completa).
+/// Errores de store en `insert_alert` se propagan como `Err(StoreError)`,
+/// pero antes la revisión se marca de forma best-effort (ignorando el
+/// resultado de esa escritura): así, incluso con un fallo local persistente
+/// y el SERCOP sano, la frecuencia de reintento queda acotada por el
+/// intervalo configurado en vez de re-barer en cada apertura. El error
+/// original se sigue propagando a la UI.
 pub async fn revisar_novedades(
     client: &SercopClient,
     store: &Arc<Mutex<Store>>,
@@ -166,9 +169,22 @@ pub async fn revisar_novedades(
                     if let Some(cpc_item) = &item.codigo_cpc {
                         if crate::cpc::genera_alerta(&pcpc, cpc_item, &mis_cpcs) {
                             // Lock breve por inserción; jamás sobre un await.
-                            let insertada = {
-                                let store = store.lock().unwrap_or_else(|e| e.into_inner());
-                                store.insert_alert(&resumen.ocid, cpc_item)?
+                            // El guard se suelta al cerrar el bloque ANTES de
+                            // marcar la revisión (marcar_revision toma su
+                            // propio lock: anidarlo sería autodeadlock).
+                            let resultado_insert = {
+                                let guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.insert_alert(&resumen.ocid, cpc_item)
+                            };
+                            let insertada = match resultado_insert {
+                                Ok(insertada) => insertada,
+                                Err(e) => {
+                                    // SEC-2: marca best-effort (se ignora su
+                                    // resultado) para acotar la frecuencia de
+                                    // reintento, y propaga el error original.
+                                    let _ = marcar_revision(store, ahora);
+                                    return Err(e);
+                                }
                             };
                             if insertada {
                                 nuevas += 1;
@@ -445,6 +461,39 @@ mod tests {
             .unwrap();
         assert_eq!(segunda.nuevas, 0);
         assert_eq!(alertas(&arc).len(), 1);
+    }
+
+    // --- SEC-2: fallo de inserción marca la revisión (best-effort) ----------------
+
+    #[tokio::test]
+    async fn insert_falla_marca_revision_best_effort_y_propaga_error() {
+        let server = MockServer::start().await;
+        montar_search(&server, "2026", "1", SEARCH_SIE_DIRECT).await;
+        montar_record_ok(&server, "OCID-SIE-1", RECORD_SIE_1).await;
+        // Store propio (con la ruta a mano) para poder romper SOLO la tabla
+        // alerts desde una segunda conexión rusqlite sobre el mismo archivo:
+        // insert_alert debe fallar, pero set_setting sigue funcionando.
+        let dir = tempfile::tempdir().unwrap();
+        let ruta: PathBuf = dir.path().join("test.db");
+        let store = Store::open_en(&ruta).unwrap();
+        let arc = Arc::new(Mutex::new(store));
+        arc.lock().unwrap().add_cpc("35250").unwrap();
+        {
+            let cruda = rusqlite::Connection::open(&ruta).unwrap();
+            cruda.execute_batch("DROP TABLE alerts;").unwrap();
+        }
+        let cliente = cliente(&server, arc.clone());
+        let ahora = momento(2026, 6, 15);
+
+        let resultado = revisar_novedades(&cliente, &arc, &cfg(1), ahora).await;
+
+        assert!(
+            matches!(resultado, Err(StoreError::Sqlite(_))),
+            "debía propagar el error de inserción, fue: {resultado:?}"
+        );
+        // Pese al fallo local, la revisión quedó marcada (best-effort): la
+        // próxima apertura no re-barre antes del intervalo configurado.
+        assert_eq!(setting(&arc, SETTING_ULTIMA), Some(ahora.to_rfc3339()));
     }
 
     // --- (d) parcial por rate limit ---------------------------------------------
