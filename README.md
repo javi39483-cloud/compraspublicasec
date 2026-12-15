@@ -29,8 +29,8 @@ archivos. El código nuevo de este proyecto se publica bajo la licencia MIT
 
 ## Estado del proyecto
 
-- **Fase 1:** en progreso. Es el alcance actual de este repositorio
-  (la base de la aplicación de escritorio).
+- **Fase 1:** completada (pendiente smoke manual con instalador real). Es el
+  alcance actual de este repositorio (la base de la aplicación de escritorio).
 - **Fase 2:** pendiente. Se abordará en una etapa posterior.
 
 ## Instalación (versiones sin firmar)
@@ -50,9 +50,14 @@ desde las acciones (Actions) del repositorio:
   universal (Intel y Apple Silicon), sin firma ni notarización de Apple:
   la primera vez abrila con clic derecho → **«Abrir»** (o permitila desde
   **Ajustes del Sistema → Privacidad y Seguridad**).
-- **Linux:** descargá el artefacto `licitaec-escritorio-ubuntu`: el
-  AppImage se ejecuta con `chmod +x archivo.AppImage` (y lo corrés con
-  doble clic o desde la terminal); el paquete `.deb` se instala con
+- **Linux:** descargá el artefacto `licitaec-escritorio-ubuntu` y **extraé
+  primero el ZIP**: adentro están los archivos del bundle con nombres
+  generados automáticamente según la versión y la arquitectura (por ejemplo
+  `LicitaEC Escritorio_<versión>_amd64.AppImage` o `..._amd64.deb`;
+  sustituí `archivo.AppImage`/`archivo.deb` de estos ejemplos por el nombre
+  real del archivo extraído). El AppImage se ejecuta con
+  `chmod +x archivo.AppImage` (y lo corrés con doble clic o desde la
+  terminal); el paquete `.deb` se instala con
   `sudo apt install ./archivo.deb`. Las dependencias WebKitGTK las resuelve
   el paquete `.deb`.
 
@@ -78,6 +83,8 @@ Comprobaciones rápidas:
 
 ```bash
 bun run build
+bun run test
+bun run verificar:csp
 cargo check --manifest-path src-tauri/Cargo.toml
 ```
 
