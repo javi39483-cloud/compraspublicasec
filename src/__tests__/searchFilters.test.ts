@@ -1,63 +1,12 @@
 import { describe, expect, it } from "vitest";
-import {
-  construirParams,
-  filtrarPorMetodo,
-  parsePaginaDestino,
-} from "../lib/searchFilters";
-import type { ProcesoResumen } from "../lib/types";
-
-function proceso(metodo: string | null, ocid: string): ProcesoResumen {
-  return {
-    ocid,
-    titulo: null,
-    entidad: null,
-    metodo,
-    estado: null,
-    monto_usd: null,
-    fecha_fin: null,
-    cpc_codes: [],
-  };
-}
-
-const procesos: ProcesoResumen[] = [
-  proceso("direct", "ocid-1"),
-  proceso("subasta-inversa", "ocid-2"),
-  proceso(null, "ocid-3"),
-  proceso("DIRECT", "ocid-4"),
-];
-
-describe("filtrarPorMetodo", () => {
-  it("sin filtro (vacío) devuelve todos", () => {
-    expect(filtrarPorMetodo(procesos, "")).toHaveLength(4);
-    expect(filtrarPorMetodo(procesos, "   ")).toHaveLength(4);
-  });
-
-  it("coincidencia exacta tras trim", () => {
-    const r = filtrarPorMetodo(procesos, " subasta-inversa ");
-    expect(r.map((p) => p.ocid)).toEqual(["ocid-2"]);
-  });
-
-  it("insensible a mayúsculas en ambos lados", () => {
-    const r = filtrarPorMetodo(procesos, "Direct");
-    expect(r.map((p) => p.ocid)).toEqual(["ocid-1", "ocid-4"]);
-  });
-
-  it("con filtro activo excluye metodo nulo", () => {
-    const r = filtrarPorMetodo(procesos, "direct");
-    expect(r.some((p) => p.metodo === null)).toBe(false);
-  });
-
-  it("sin coincidencias devuelve vacío", () => {
-    expect(filtrarPorMetodo(procesos, "menor-cuantia")).toEqual([]);
-  });
-});
+import { construirParams, parsePaginaDestino } from "../lib/searchFilters";
 
 describe("construirParams", () => {
-  const base = { ano: "2026", texto: "", entidad: "", proveedor: "" };
+  const base = { ano: "2026", texto: "", entidad: "", proveedor: "", tipo: "" };
 
   it("válido: recorta textos y omite vacíos (undefined)", () => {
     const p = construirParams(
-      { ano: "2026", texto: "  resonancia ", entidad: "", proveedor: " acme  " },
+      { ano: "2026", texto: "  resonancia ", entidad: "", proveedor: " acme  ", tipo: "" },
       2,
     );
     expect(p).not.toBeNull();
@@ -66,13 +15,23 @@ describe("construirParams", () => {
     expect(p?.search).toBe("resonancia");
     expect(p?.buyer).toBeUndefined();
     expect(p?.supplier).toBe("acme");
+    expect(p?.tipo).toBeUndefined();
   });
 
-  it("todos los textos vacíos → undefined en los tres", () => {
+  it("todos los textos vacíos → undefined en los cuatro", () => {
     const p = construirParams(base, 1);
     expect(p?.search).toBeUndefined();
     expect(p?.buyer).toBeUndefined();
     expect(p?.supplier).toBeUndefined();
+    expect(p?.tipo).toBeUndefined();
+  });
+
+  it("tipo no vacío se incluye recortado", () => {
+    const p = construirParams(
+      { ...base, tipo: "  Subasta Inversa Electrónica  " },
+      1,
+    );
+    expect(p?.tipo).toBe("Subasta Inversa Electrónica");
   });
 
   it("año inválido (fuera de rango, no entero, no numérico, vacío) → null", () => {

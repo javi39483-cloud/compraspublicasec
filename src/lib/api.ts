@@ -317,19 +317,39 @@ export async function seleccionarArchivoRespaldo(): Promise<string | null> {
 }
 
 /**
- * Portal oficial (datos abiertos) del SERCOP. Es una CONSTANTE: el payload
- * del SERCOP no trae URL por proceso (la raíz `uri` es este portal
- * genérico), así que jamás se abre una URL proveniente del backend.
+ * Base de la plataforma de datos abiertos del SERCOP. La ficha de un proceso
+ * es `{PORTAL_BASE}/ocds/{ocid}` (ruta verificada de la propia plataforma).
  */
-export const PORTAL_OFICIAL =
-  "https://portal.compraspublicas.gob.ec/sercop/datos_abiertos/";
+export const PORTAL_BASE =
+  "https://datosabiertos.compraspublicas.gob.ec/PLATAFORMA";
+
+/** URL de la ficha de un proceso en la plataforma de datos abiertos. */
+export function urlProcesoEnPortal(ocid: string): string {
+  return `${PORTAL_BASE}/ocds/${encodeURIComponent(ocid)}`;
+}
+
+function esUrlPermitida(url: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase();
+  return host === "compraspublicas.gob.ec" || host.endsWith(".compraspublicas.gob.ec");
+}
 
 /**
- * Abre `url` en el navegador del sistema vía plugin-opener.
- * El llamador debe pasar SOLO constantes propias (p. ej. `PORTAL_OFICIAL`);
- * la capability limita los hosts permitidos a `*.compraspublicas.gob.ec`.
+ * Abre `url` en el navegador del sistema vía plugin-opener, SOLO si es
+ * https y su host es `compraspublicas.gob.ec` o un subdominio. En caso
+ * contrario rechaza con `Error("URL no permitida")` SIN llamar a openUrl
+ * (defensa además de la capability, p. ej. para URLs de documentos).
  */
 export function abrirEnlace(url: string): Promise<void> {
+  if (!esUrlPermitida(url)) {
+    return Promise.reject(new Error("URL no permitida"));
+  }
   return openUrl(url);
 }
 

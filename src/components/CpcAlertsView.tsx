@@ -12,7 +12,7 @@ import {
   removeCpc,
   setCpcSettings,
 } from "../lib/api";
-import { formatearFechaHora } from "../lib/format";
+import { codigoProcesoVisible, formatearFechaHora } from "../lib/format";
 import type { Alert, CommandError, CpcSettings } from "../lib/types";
 import {
   CLASE_BOTON_PRIMARIO,
@@ -546,7 +546,7 @@ export function CpcAlertsView() {
                       : "font-semibold text-slate-900"
                   }`}
                 >
-                  {alert.ocid}
+                  {codigoProcesoVisible(alert.ocid)}
                 </span>
                 <span className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-800">
                   {alert.cpc}

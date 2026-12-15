@@ -7,13 +7,14 @@
  * wire con Tauri, no estilo JS.
  */
 
-/** Parámetros de búsqueda `{ year, page?, search?, buyer?, supplier? }`. */
+/** Parámetros de búsqueda `{ year, page?, search?, buyer?, supplier?, tipo? }`. */
 export interface SearchParams {
   year: number;
   page?: number | null;
   search?: string | null;
   buyer?: string | null;
   supplier?: string | null;
+  tipo?: string | null;
 }
 
 /** Resumen de un proceso tal como lo devuelve la búsqueda SERCOP. */
@@ -22,6 +23,7 @@ export interface ProcesoResumen {
   titulo: string | null;
   entidad: string | null;
   metodo: string | null;
+  tipo_proceso: string | null;
   estado: string | null;
   monto_usd: number | null;
   fecha_fin: string | null;
@@ -50,6 +52,14 @@ export interface ItemProceso {
   precio_unitario: number | null;
 }
 
+/** Documento de un proceso (`documents[]` OCDS, si el record lo trae). */
+export interface DocumentoProceso {
+  titulo: string;
+  url: string;
+  formato: string | null;
+  fecha: string | null;
+}
+
 /** Detalle completo de un proceso (`record`). */
 export interface ProcesoDetalle {
   ocid: string;
@@ -59,10 +69,12 @@ export interface ProcesoDetalle {
   entidad: string | null;
   entidad_ruc: string | null;
   metodo: string | null;
+  tipo_proceso: string | null;
   estado: string | null;
   monto_usd: number | null;
   fecha_fin: string | null;
   items: ItemProceso[];
+  documentos: DocumentoProceso[];
 }
 
 /** Resultado de un detalle, con procedencia del dato. */

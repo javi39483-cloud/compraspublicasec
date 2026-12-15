@@ -46,7 +46,11 @@ export const PERMISOS_ESPERADOS: readonly unknown[] = [
   "dialog:allow-save",
   {
     identifier: "opener:allow-open-url",
-    allow: [{ url: "https://portal.compraspublicas.gob.ec/*" }],
+    allow: [
+      { url: "https://portal.compraspublicas.gob.ec/*" },
+      { url: "https://www.compraspublicas.gob.ec/*" },
+      { url: "https://datosabiertos.compraspublicas.gob.ec/*" },
+    ],
   },
   {
     identifier: "opener:allow-open-path",

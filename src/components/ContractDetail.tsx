@@ -1,13 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  PORTAL_OFICIAL,
   aCommandError,
   abrirEnlace,
   createCard,
   getProcess,
+  urlProcesoEnPortal,
 } from "../lib/api";
 import {
+  codigoProcesoVisible,
   cuentaRegresiva,
+  etiquetaMetodo,
+  etiquetaTipoProceso,
   formatearFecha,
   formatearFechaHora,
   formatearUSD,
@@ -40,6 +43,7 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
   const [errorGuardar, setErrorGuardar] = useState<CommandError | null>(null);
   const [errorEnlace, setErrorEnlace] = useState<string | null>(null);
   const [abriendoPortal, setAbriendoPortal] = useState(false);
+  const [abriendoDocUrl, setAbriendoDocUrl] = useState<string | null>(null);
   // Espejo del ocid visible, sincronizado en efecto: una continuación
   // asíncrona de un guardado solo muestra feedback si sigue en ese ocid.
   const ocidActualRef = useRef(proceso.ocid);
@@ -57,6 +61,7 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
     setFeedback(null);
     setErrorGuardar(null);
     setErrorEnlace(null);
+    setAbriendoDocUrl(null);
     getProcess(proceso.ocid)
       .then((out) => {
         if (cancelado) return;
@@ -122,7 +127,7 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
     if (abriendoPortal) return;
     setAbriendoPortal(true);
     try {
-      await abrirEnlace(PORTAL_OFICIAL);
+      await abrirEnlace(urlProcesoEnPortal(detalle?.ocid ?? proceso.ocid));
       setErrorEnlace(null);
     } catch {
       setErrorEnlace(
@@ -130,6 +135,21 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
       );
     } finally {
       setAbriendoPortal(false);
+    }
+  }
+
+  async function abrirDocumento(url: string): Promise<void> {
+    if (abriendoDocUrl !== null) return;
+    setAbriendoDocUrl(url);
+    try {
+      await abrirEnlace(url);
+      setErrorEnlace(null);
+    } catch {
+      setErrorEnlace(
+        "No se pudo abrir el enlace. Abre el documento desde tu navegador.",
+      );
+    } finally {
+      setAbriendoDocUrl(null);
     }
   }
 
@@ -141,7 +161,7 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
   const campos: ReadonlyArray<{ etiqueta: string; valor: string }> = [
     {
       etiqueta: "Código del proceso",
-      valor: codigoProceso ?? proceso.ocid,
+      valor: codigoProceso ?? codigoProcesoVisible(proceso.ocid),
     },
     {
       etiqueta: "Entidad",
@@ -150,7 +170,17 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
     ...(detalle?.entidad_ruc != null && detalle.entidad_ruc !== ""
       ? [{ etiqueta: "RUC de la entidad", valor: detalle.entidad_ruc }]
       : []),
-    { etiqueta: "Método", valor: detalle?.metodo ?? proceso.metodo ?? "—" },
+    {
+      etiqueta: "Tipo de proceso",
+      valor: etiquetaTipoProceso({
+        tipo_proceso: detalle?.tipo_proceso ?? proceso.tipo_proceso,
+        metodo: detalle?.metodo ?? proceso.metodo,
+      }),
+    },
+    {
+      etiqueta: "Método",
+      valor: etiquetaMetodo(detalle?.metodo ?? proceso.metodo),
+    },
     ...(detalle?.estado != null && detalle.estado !== ""
       ? [{ etiqueta: "Estado", valor: detalle.estado }]
       : proceso.estado != null && proceso.estado !== ""
@@ -176,7 +206,9 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
     >
       <div className="flex items-start gap-3 border-b border-slate-200 px-5 py-4">
         <h2 className="min-w-0 flex-1 text-base font-semibold text-slate-900">
-          {detalle?.titulo ?? proceso.titulo ?? proceso.ocid}
+          {detalle?.titulo ??
+            proceso.titulo ??
+            codigoProcesoVisible(proceso.ocid)}
         </h2>
         <button
           type="button"
@@ -209,7 +241,7 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
             <div className="flex flex-wrap gap-2">
               {(detalle.metodo ?? proceso.metodo) != null ? (
                 <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
-                  {detalle.metodo ?? proceso.metodo}
+                  {etiquetaMetodo(detalle.metodo ?? proceso.metodo)}
                 </span>
               ) : null}
               {detalle.estado != null && detalle.estado !== "" ? (
@@ -247,18 +279,12 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
                 onClick={() => void abrirPortal()}
                 className="self-start rounded-md bg-emerald-800 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                Abrir portal oficial del SERCOP
+                Abrir proceso en el portal
               </button>
-              {codigoProceso !== null && codigoProceso !== "" ? (
-                <p className="text-xs text-slate-600">
-                  En el portal, busca el código {codigoProceso}.
-                </p>
-              ) : (
-                <p className="text-xs text-slate-600">
-                  El portal no trae enlace por proceso: busca ahí el código
-                  del proceso.
-                </p>
-              )}
+              <p className="text-xs text-slate-600">
+                Se abre la ficha del proceso en la plataforma de datos abiertos
+                del SERCOP.
+              </p>
               {errorEnlace !== null ? (
                 <StateBanner tipo="error" mensaje={errorEnlace} />
               ) : null}
@@ -312,6 +338,62 @@ export function ContractDetail({ proceso, onCerrar }: ContractDetailProps) {
                 </table>
               </div>
             ) : null}
+
+            <div className="border-t border-slate-200 pt-4">
+              <h3 className="text-xs font-medium tracking-wide text-slate-500 uppercase">
+                Documentos del proceso
+              </h3>
+              {(detalle.documentos ?? []).length > 0 ? (
+                <>
+                  {errorEnlace !== null ? (
+                    <div className="mt-2">
+                      <StateBanner tipo="error" mensaje={errorEnlace} />
+                    </div>
+                  ) : null}
+                  <ul className="mt-2 flex flex-col divide-y divide-slate-100">
+                    {(detalle.documentos ?? []).map((doc) => (
+                      <li
+                        key={doc.url}
+                        className="flex flex-wrap items-center gap-2 py-2"
+                      >
+                        <span
+                          title={doc.url}
+                          className="min-w-0 flex-1 truncate text-sm text-slate-800"
+                        >
+                          {doc.titulo}
+                        </span>
+                        {doc.formato !== null && doc.formato !== "" ? (
+                          <span className="text-xs text-slate-500">
+                            {doc.formato}
+                          </span>
+                        ) : null}
+                        {doc.fecha !== null && doc.fecha !== "" ? (
+                          <span className="text-xs text-slate-500">
+                            {formatearFecha(doc.fecha)}
+                          </span>
+                        ) : null}
+                        <button
+                          type="button"
+                          disabled={abriendoDocUrl === doc.url}
+                          onClick={() => void abrirDocumento(doc.url)}
+                          className="text-xs font-semibold text-emerald-800 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {abriendoDocUrl === doc.url
+                            ? "Abriendo…"
+                            : "Descargar"}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              ) : (
+                <p className="mt-2 text-sm text-slate-600">
+                  Este proceso no incluye documentos en los datos abiertos. En
+                  la ficha del portal encontrarás los documentos anexados del
+                  proceso en el SOCE.
+                </p>
+              )}
+            </div>
 
             <div className="flex flex-col gap-2 border-t border-slate-200 pt-4">
               <button

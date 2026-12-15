@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  TIPOS_PROCESO,
+  codigoProcesoVisible,
   cuentaRegresiva,
+  etiquetaMetodo,
+  etiquetaTipoProceso,
   formatearFecha,
   formatearFechaHora,
   formatearTamano,
@@ -75,6 +79,67 @@ describe("formatearTamano", () => {
     expect(formatearTamano(-1)).toBe("—");
     expect(formatearTamano(Number.NaN)).toBe("—");
     expect(formatearTamano(Number.POSITIVE_INFINITY)).toBe("—");
+  });
+});
+
+describe("codigoProcesoVisible", () => {
+  it("quita solo el prefijo SERCOP conocido", () => {
+    expect(codigoProcesoVisible("ocds-5wno2w-SIE-UPEC-2-001")).toBe("SIE-UPEC-2-001");
+    expect(codigoProcesoVisible("OCDS-5WNO2W-SIE-1")).toBe("SIE-1");
+  });
+
+  it("otros prefijos quedan intactos y recorta espacios", () => {
+    expect(codigoProcesoVisible("ocds-OTRO-x")).toBe("ocds-OTRO-x");
+    expect(codigoProcesoVisible("  CE-1  ")).toBe("CE-1");
+  });
+
+  it("vacío → —", () => {
+    expect(codigoProcesoVisible("")).toBe("—");
+    expect(codigoProcesoVisible("   ")).toBe("—");
+  });
+});
+
+describe("etiquetaMetodo", () => {
+  it("códigos OCP → español", () => {
+    expect(etiquetaMetodo("direct")).toBe("Contratación directa");
+    expect(etiquetaMetodo("open")).toBe("Abierto");
+    expect(etiquetaMetodo("selective")).toBe("Selectivo");
+    expect(etiquetaMetodo("limited")).toBe("Limitado");
+  });
+
+  it("SIE y nombres con/sin tildes y mayúsculas", () => {
+    expect(etiquetaMetodo("SIE")).toBe("Subasta inversa electrónica");
+    expect(etiquetaMetodo("Subasta Inversa Electrónica")).toBe("Subasta inversa electrónica");
+    expect(etiquetaMetodo("subasta inversa electronica")).toBe("Subasta inversa electrónica");
+    expect(etiquetaMetodo("Licitación")).toBe("Licitación");
+    expect(etiquetaMetodo("MENOR CUANTÍA")).toBe("Menor cuantía");
+  });
+
+  it("desconocido pasa tal cual recortado; nulo/vacío → —", () => {
+    expect(etiquetaMetodo("xyz")).toBe("xyz");
+    expect(etiquetaMetodo("  xyz  ")).toBe("xyz");
+    expect(etiquetaMetodo(null)).toBe("—");
+    expect(etiquetaMetodo(undefined)).toBe("—");
+    expect(etiquetaMetodo("")).toBe("—");
+  });
+});
+
+describe("etiquetaTipoProceso", () => {
+  it("prefiere tipo_proceso y cae al método si falta", () => {
+    expect(
+      etiquetaTipoProceso({ tipo_proceso: "Licitación", metodo: "direct" }),
+    ).toBe("Licitación");
+    expect(etiquetaTipoProceso({ tipo_proceso: "  ", metodo: "direct" })).toBe(
+      "Contratación directa",
+    );
+    expect(etiquetaTipoProceso({ tipo_proceso: null, metodo: null })).toBe("—");
+  });
+
+  it("TIPOS_PROCESO trae los 27 oficiales exactos", () => {
+    expect(TIPOS_PROCESO).toHaveLength(27);
+    expect(TIPOS_PROCESO).toContain("Subasta Inversa Electrónica");
+    expect(TIPOS_PROCESO).toContain("Catálogo electrónico - Compra directa");
+    expect(TIPOS_PROCESO).not.toContain("all");
   });
 });
 

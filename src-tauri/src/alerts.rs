@@ -117,6 +117,7 @@ pub async fn revisar_novedades(
                     search: None,
                     buyer: None,
                     supplier: None,
+                    tipo: None,
                 })
                 .await
             {

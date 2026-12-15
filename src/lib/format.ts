@@ -7,6 +7,114 @@ function dosDigitos(n: number): string {
   return String(n).padStart(2, "0");
 }
 
+const PREFIJO_OCID_SERCOP = "ocds-5wno2w-";
+
+/**
+ * Código visible de un OCID: quita SOLO el prefijo conocido del publicador
+ * SERCOP (`ocds-5wno2w-`); otros prefijos genéricos quedan intactos.
+ * Vacío/espacios → `"—"`.
+ */
+export function codigoProcesoVisible(ocid: string): string {
+  const recortado = ocid.trim();
+  if (recortado === "") return "—";
+  if (recortado.toLowerCase().startsWith(PREFIJO_OCID_SERCOP)) {
+    return recortado.slice(PREFIJO_OCID_SERCOP.length);
+  }
+  return recortado;
+}
+
+/** Clave normalizada para mapear métodos: minúsculas, sin diacríticos, guiones. */
+function claveMetodo(metodo: string): string {
+  return metodo
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[\s_]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+const ETIQUETAS_METODO: Readonly<Record<string, string>> = {
+  direct: "Contratación directa",
+  "contratacion-directa": "Contratación directa",
+  open: "Abierto",
+  selective: "Selectivo",
+  limited: "Limitado",
+  sie: "Subasta inversa electrónica",
+  "subasta-inversa": "Subasta inversa electrónica",
+  "subasta-inversa-electronica": "Subasta inversa electrónica",
+  licitacion: "Licitación",
+  lic: "Licitación",
+  cotizacion: "Cotización",
+  cot: "Cotización",
+  "menor-cuantia": "Menor cuantía",
+  "infima-cuantia": "Ínfima cuantía",
+  "lista-corta": "Lista corta",
+  consultoria: "Consultoría",
+  "consultoria-lista-corta": "Consultoría lista corta",
+  "lista-corta-por-contratacion-directa-desierta":
+    "Lista corta por contratación directa desierta",
+  catalogo: "Catálogo electrónico",
+  "catalogo-electronico": "Catálogo electrónico",
+  concurso: "Concurso público",
+  "concurso-publico": "Concurso público",
+  "regimen-especial": "Régimen especial",
+  "cuadro-comparativo": "Cuadro comparativo",
+};
+
+/**
+ * Etiqueta en español de un método/código. Nulo/vacío → `"—"`.
+ * Normaliza (minúsculas, sin tildes, espacios/guiones bajos → guión) y mapea
+ * códigos OCP y nombres en español conocidos; desconocido → texto original recortado.
+ */
+export function etiquetaMetodo(metodo: string | null | undefined): string {
+  if (metodo == null || metodo.trim() === "") return "—";
+  const etiqueta = ETIQUETAS_METODO[claveMetodo(metodo)];
+  return etiqueta ?? metodo.trim();
+}
+
+/** Tipo visible: prefiere `tipo_proceso`; si falta, etiqueta del método. */
+export function etiquetaTipoProceso(p: {
+  tipo_proceso?: string | null;
+  metodo?: string | null;
+}): string {
+  const tipo = p.tipo_proceso?.trim() ?? "";
+  if (tipo !== "") return tipo;
+  return etiquetaMetodo(p.metodo);
+}
+
+/** Tipos oficiales de proceso (nombres exactos de la plataforma, en orden). */
+export const TIPOS_PROCESO: readonly string[] = [
+  "Asesoría y Patrocinio Jurídico",
+  "Asesoría y Patrocinio Jurídico – Cons. puntuales y específicas",
+  "Bienes y Servicios únicos",
+  "Catálogo electrónico - Compra directa",
+  "Comunicación Social – Contratación Directa",
+  "Contratación de Seguros",
+  "Contratacion directa",
+  "Contratación Directa por Terminación Unilateral",
+  "Contrataciones con empresas públicas internacionales",
+  "Contratos entre Entidades Públicas o sus subsidiarias",
+  "Obra artística, científica o literaria",
+  "Repuestos o Accesorios",
+  "Transporte de correo interno o internacional",
+  "Comunicación Social – Proceso de Selección",
+  "Lista corta",
+  "Lista Corta por Contratación Directa Desierta",
+  "Concurso publico",
+  "Concurso Público por Contratación Directa Desierta",
+  "Concurso Público por Lista Corta Desierta",
+  "Cotización",
+  "Licitación",
+  "Licitación de Seguros",
+  "Subasta Inversa Electrónica",
+  "Catálogo electrónico - Gran compra mejor oferta",
+  "Catálogo electrónico - Gran compra puja",
+  "Catálogo electrónico - Mejor oferta",
+  "Menor Cuantía",
+];
+
 function fechaValida(iso: string | null | undefined): Date | null {
   if (iso == null || iso.trim() === "") return null;
   const d = new Date(iso);

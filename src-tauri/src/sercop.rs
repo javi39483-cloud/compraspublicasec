@@ -72,6 +72,8 @@ pub struct SearchParams {
     pub buyer: Option<String>,
     #[serde(default)]
     pub supplier: Option<String>,
+    #[serde(default)]
+    pub tipo: Option<String>,
 }
 
 /// Resumen de un proceso tal como lo devuelve la búsqueda.
@@ -81,6 +83,9 @@ pub struct ProcesoResumen {
     pub titulo: Option<String>,
     pub entidad: Option<String>,
     pub metodo: Option<String>,
+    /// Tipo oficial en español (`internal_type`, p. ej.
+    /// "Subasta Inversa Electrónica"). `metodo` conserva el código OCP crudo.
+    pub tipo_proceso: Option<String>,
     pub estado: Option<String>,
     pub monto_usd: Option<f64>,
     pub fecha_fin: Option<String>,
@@ -121,10 +126,22 @@ pub struct ProcesoDetalle {
     pub entidad: Option<String>,
     pub entidad_ruc: Option<String>,
     pub metodo: Option<String>,
+    /// `tender.procurementMethodDetails` (texto libre oficial si existe).
+    pub tipo_proceso: Option<String>,
     pub estado: Option<String>,
     pub monto_usd: Option<f64>,
     pub fecha_fin: Option<String>,
     pub items: Vec<ItemProceso>,
+    pub documentos: Vec<DocumentoProceso>,
+}
+
+/// Documento de un proceso (`documents[]` OCDS, si el record lo trae).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocumentoProceso {
+    pub titulo: String,
+    pub url: String,
+    pub formato: Option<String>,
+    pub fecha: Option<String>,
 }
 
 /// Una página de resultados de búsqueda.
@@ -245,12 +262,13 @@ pub(crate) fn clave_busqueda(p: &SearchParams) -> String {
         format!("{}:{}", valor.len(), valor)
     }
     format!(
-        "search:{}:{}:{}:{}:{}",
+        "search:{}:{}:{}:{}:{}:{}",
         p.year,
         p.page.unwrap_or(1),
         segmento(&texto_o_vacio(&p.search)),
         segmento(&texto_o_vacio(&p.buyer)),
         segmento(&texto_o_vacio(&p.supplier)),
+        segmento(&texto_o_vacio(&p.tipo)),
     )
 }
 
@@ -407,6 +425,7 @@ impl SercopClient {
             ("search", &p.search),
             ("buyer", &p.buyer),
             ("supplier", &p.supplier),
+            ("type", &p.tipo),
         ] {
             if let Some(v) = valor {
                 let v = v.trim();
@@ -678,6 +697,9 @@ fn resumen_desde(item: &Value) -> Option<ProcesoResumen> {
         metodo: texto(item.get("method"))
             .or_else(|| texto(item.get("metodo")))
             .or_else(|| texto(item.get("procurementMethod"))),
+        tipo_proceso: texto(item.get("internal_type"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         estado: texto(item.get("status")).or_else(|| texto(item.get("estado"))),
         monto_usd: numero_no_negativo(item.get("amount"))
             .or_else(|| numero_no_negativo(item.get("monto_usd")))
@@ -805,6 +827,72 @@ fn items_desde(release: &Value) -> Vec<ItemProceso> {
     items
 }
 
+fn texto_recortado(valor: Option<&Value>) -> Option<String> {
+    texto(valor)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Último segmento de ruta de `url` (sin query/fragmento); `None` si vacío.
+fn ultimo_segmento_url(url: &str) -> Option<String> {
+    let limpia = url.split(['?', '#']).next().unwrap_or(url);
+    let seg = limpia.rsplit('/').next().unwrap_or("").trim();
+    if seg.is_empty() {
+        None
+    } else {
+        Some(seg.to_string())
+    }
+}
+
+fn documento_desde(entrada: &Value) -> Option<DocumentoProceso> {
+    let url = texto_recortado(entrada.get("url"))?;
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return None;
+    }
+    let titulo = texto_recortado(entrada.get("title"))
+        .or_else(|| texto_recortado(entrada.get("id")))
+        .or_else(|| ultimo_segmento_url(&url))
+        .unwrap_or_else(|| "Documento".to_string());
+    Some(DocumentoProceso {
+        titulo,
+        url,
+        formato: texto_recortado(entrada.get("format")),
+        fecha: texto_recortado(entrada.get("datePublished"))
+            .or_else(|| texto_recortado(entrada.get("date"))),
+    })
+}
+
+fn documentos_desde(release: &Value) -> Vec<DocumentoProceso> {
+    let mut fuentes: Vec<&Value> = Vec::new();
+    fuentes.push(release);
+    if let Some(tender) = release.get("tender") {
+        fuentes.push(tender);
+    }
+    if let Some(awards) = release.get("awards").and_then(|v| v.as_array()) {
+        fuentes.extend(awards.iter());
+    }
+    if let Some(contracts) = release.get("contracts").and_then(|v| v.as_array()) {
+        fuentes.extend(contracts.iter());
+    }
+    let mut documentos: Vec<DocumentoProceso> = Vec::new();
+    let mut vistos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for fuente in fuentes {
+        if let Some(arr) = fuente.get("documents").and_then(|v| v.as_array()) {
+            for entrada in arr {
+                if documentos.len() >= 50 {
+                    return documentos;
+                }
+                if let Some(doc) = documento_desde(entrada) {
+                    if vistos.insert(doc.url.clone()) {
+                        documentos.push(doc);
+                    }
+                }
+            }
+        }
+    }
+    documentos
+}
+
 fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, ErrorSercop> {
     let raiz: Value =
         serde_json::from_str(cuerpo).map_err(|e| ErrorSercop::Parse(e.to_string()))?;
@@ -864,6 +952,7 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
             .or_else(|| texto_en(release, &["buyer", "name"])),
         entidad_ruc,
         metodo: tender.and_then(|t| texto_en(t, &["procurementMethod"])),
+        tipo_proceso: tender.and_then(|t| texto_recortado(t.get("procurementMethodDetails"))),
         estado: tender
             .and_then(|t| texto_en(t, &["status"]))
             .or_else(|| texto(release.get("status"))),
@@ -872,6 +961,7 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
             .and_then(|t| texto_en(t, &["tenderPeriod", "endDate"]))
             .or_else(|| tender.and_then(|t| texto_en(t, &["enquiryPeriod", "endDate"]))),
         items: items_desde(release),
+        documentos: documentos_desde(release),
     })
 }
 
@@ -883,7 +973,7 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const SEARCH_FIXTURE: &str = include_str!("../tests/fixtures/search_sample.json");
@@ -897,6 +987,7 @@ mod tests {
             search: None,
             buyer: None,
             supplier: None,
+            tipo: None,
         }
     }
 
@@ -949,9 +1040,10 @@ mod tests {
             search: Some("  sunitinib ".to_string()),
             buyer: None,
             supplier: Some("   ".to_string()),
+            tipo: None,
         };
-        assert_eq!(clave_busqueda(&p), "search:2026:1:9:sunitinib:0::0:");
-        assert_eq!(clave_busqueda(&params_base()), "search:2026:1:0::0::0:");
+        assert_eq!(clave_busqueda(&p), "search:2026:1:9:sunitinib:0::0::0:");
+        assert_eq!(clave_busqueda(&params_base()), "search:2026:1:0::0::0::0:");
         assert_eq!(clave_record(OCID), format!("record:{OCID}"));
     }
 
@@ -1057,6 +1149,9 @@ mod tests {
             Some("MINISTERIO DE SALUD PUBLICA MATRIZ")
         );
         assert_eq!(p.metodo.as_deref(), Some("direct"));
+        // internal_type oficial en español (robusto ante encoding de la fixture).
+        assert!(p.tipo_proceso.is_some());
+        assert!(p.tipo_proceso.as_deref().unwrap().contains("Cat"));
         assert_eq!(p.estado, None);
         assert_eq!(p.fecha_fin, None);
         assert_eq!(p.monto_usd, Some(103723.2));
@@ -1071,6 +1166,7 @@ mod tests {
             titulo: None,
             entidad: None,
             metodo: None,
+            tipo_proceso: None,
             estado: None,
             monto_usd: None,
             fecha_fin: None,
@@ -1080,6 +1176,75 @@ mod tests {
         assert_eq!(cpc2.metodo, "");
         assert!(!cpc2.metodo_es_directo_infima());
         assert_eq!(hits(&server).await, 1);
+    }
+
+    #[tokio::test]
+    async fn search_con_tipo_envia_param_type() {
+        let server = MockServer::start().await;
+        // Solo casa si llega ?type=Subasta Inversa Electrónica exacto.
+        Mock::given(method("GET"))
+            .and(path("/search_ocds"))
+            .and(query_param("type", "Subasta Inversa Electrónica"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(SEARCH_FIXTURE.to_string(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, cache) = tienda_temp();
+        let cliente = cliente(
+            &server,
+            cache,
+            Duration::from_secs(300),
+            delays_cortos(),
+            MAX_BYTES_PROD,
+        );
+        let mut p = params_base();
+        p.tipo = Some("Subasta Inversa Electrónica".to_string());
+        let out = cliente.search(&p).await.unwrap();
+        assert_eq!(out.pagina.procesos.len(), 2);
+        assert_eq!(hits(&server).await, 1);
+    }
+
+    #[test]
+    fn parsear_detalle_documentos_dedupe_y_fallbacks() {
+        let valor = serde_json::json!({
+            "releases": [{
+                "ocid": "ocds-5wno2w-X-1",
+                "tender": {
+                    "id": "X-1",
+                    "procurementMethod": "open",
+                    "procurementMethodDetails": " Licitación ",
+                    "documents": [
+                        {"id": "d1", "title": "Pliego", "url": "https://www.compraspublicas.gob.ec/pliego.pdf", "format": "application/pdf", "datePublished": "2026-01-02"},
+                        {"id": "d1b", "title": "Duplicado", "url": "https://www.compraspublicas.gob.ec/pliego.pdf"},
+                        {"id": "d2", "url": "ftp://ejemplo.com/malo.pdf"},
+                        {"id": "doc-b", "url": "https://www.compraspublicas.gob.ec/segundo.pdf", "format": "PDF", "date": "2026-02-03"}
+                    ]
+                },
+                "awards": [{
+                    "id": "a1",
+                    "documents": [
+                        {"title": "  ", "url": "https://www.compraspublicas.gob.ec/archivos/tercero.pdf?x=1"}
+                    ]
+                }]
+            }]
+        });
+        let d = parsear_detalle(&valor.to_string(), "ocds-5wno2w-X-1").unwrap();
+        assert_eq!(d.tipo_proceso.as_deref(), Some("Licitación"));
+        assert_eq!(d.documentos.len(), 3);
+        assert_eq!(d.documentos[0].titulo, "Pliego");
+        assert_eq!(
+            d.documentos[0].url,
+            "https://www.compraspublicas.gob.ec/pliego.pdf"
+        );
+        assert_eq!(d.documentos[0].formato.as_deref(), Some("application/pdf"));
+        assert_eq!(d.documentos[0].fecha.as_deref(), Some("2026-01-02"));
+        // Sin title → id.
+        assert_eq!(d.documentos[1].titulo, "doc-b");
+        assert_eq!(d.documentos[1].fecha.as_deref(), Some("2026-02-03"));
+        // Title vacío → último segmento de la URL (sin query).
+        assert_eq!(d.documentos[2].titulo, "tercero.pdf");
     }
 
     // --- (b) reintentos ante 429 -------------------------------------------
@@ -1243,6 +1408,8 @@ mod tests {
         assert_eq!(d.entidad_ruc.as_deref(), Some("1760001120001"));
         assert_eq!(d.codigo_proceso.as_deref(), Some("CE-20260002969199-2455"));
         assert_eq!(d.metodo.as_deref(), Some("direct"));
+        assert!(d.tipo_proceso.as_deref().unwrap().contains("Cat"));
+        assert!(d.documentos.is_empty());
         assert_eq!(d.estado.as_deref(), Some("complete"));
         assert_eq!(d.monto_usd, Some(103723.2));
         assert_eq!(d.fecha_fin, None);
@@ -1430,6 +1597,7 @@ mod tests {
             search: Some("termino-distintivo-xyz".to_string()),
             buyer: None,
             supplier: None,
+            tipo: None,
         };
 
         let err = cliente.search(&p).await.unwrap_err();

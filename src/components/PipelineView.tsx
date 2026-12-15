@@ -15,7 +15,11 @@ import {
   seleccionarArchivoAdjunto,
   updateCard,
 } from "../lib/api";
-import { formatearTamano, formatearUSD } from "../lib/format";
+import {
+  codigoProcesoVisible,
+  formatearTamano,
+  formatearUSD,
+} from "../lib/format";
 import type {
   Attachment,
   CommandError,
@@ -291,7 +295,7 @@ function TarjetaKanban({
         title={card.ocid}
         className="mt-1 truncate font-mono text-xs text-slate-500"
       >
-        {card.ocid}
+        {codigoProcesoVisible(card.ocid)}
       </p>
       {card.monto_usd !== null ? (
         <p className="mt-1 text-sm font-semibold text-slate-800">
@@ -540,7 +544,8 @@ function PipelineCardModal({ tarjeta, onClose, onSaved }: ModalProps) {
               <input
                 id="pipeline-ocid"
                 type="text"
-                value={tarjeta.ocid}
+                value={codigoProcesoVisible(tarjeta.ocid)}
+                title={tarjeta.ocid}
                 readOnly
                 className={`${claseInput} font-mono`}
               />

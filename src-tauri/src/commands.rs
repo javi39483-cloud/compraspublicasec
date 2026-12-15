@@ -1049,7 +1049,10 @@ mod tests {
     fn ruta_bd_usa_nombre_constante() {
         let p = ruta_bd(Path::new("datos-app"));
         assert_eq!(p, Path::new("datos-app").join("compraspublicasec.sqlite3"));
-        assert_eq!(p.file_name().unwrap().to_str().unwrap(), "compraspublicasec.sqlite3");
+        assert_eq!(
+            p.file_name().unwrap().to_str().unwrap(),
+            "compraspublicasec.sqlite3"
+        );
     }
 
     #[test]

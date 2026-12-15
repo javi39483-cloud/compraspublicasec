@@ -18,7 +18,7 @@ import {
   sendNotification,
 } from "@tauri-apps/plugin-notification";
 import {
-  PORTAL_OFICIAL,
+  PORTAL_BASE,
   aCommandError,
   abrirEnlace,
   addCpc,
@@ -40,6 +40,7 @@ import {
   seleccionarArchivoRespaldo,
   seleccionarDestinoRespaldo,
   setCpcSettings,
+  urlProcesoEnPortal,
 } from "../lib/api";
 
 const mockInvoke = invoke as unknown as Mock;
@@ -125,26 +126,49 @@ describe("moveCard", () => {
   });
 });
 
-describe("abrirEnlace", () => {
-  it("llama a openUrl con la URL dada (constante del portal)", async () => {
-    mockOpenUrl.mockResolvedValue(undefined);
-
-    await abrirEnlace(PORTAL_OFICIAL);
-
-    expect(PORTAL_OFICIAL).toBe(
-      "https://portal.compraspublicas.gob.ec/sercop/datos_abiertos/",
+describe("urlProcesoEnPortal + PORTAL_BASE", () => {
+  it("construye la ficha exacta con encodeURIComponent", () => {
+    expect(PORTAL_BASE).toBe(
+      "https://datosabiertos.compraspublicas.gob.ec/PLATAFORMA",
     );
+    expect(urlProcesoEnPortal("ocds-5wno2w-CE-20260002969199-2455")).toBe(
+      "https://datosabiertos.compraspublicas.gob.ec/PLATAFORMA/ocds/ocds-5wno2w-CE-20260002969199-2455",
+    );
+    expect(urlProcesoEnPortal("a b/c?d")).toBe(
+      "https://datosabiertos.compraspublicas.gob.ec/PLATAFORMA/ocds/a%20b%2Fc%3Fd",
+    );
+  });
+});
+
+describe("abrirEnlace", () => {
+  it("llama a openUrl con una URL válida del portal", async () => {
+    mockOpenUrl.mockResolvedValue(undefined);
+    const url = urlProcesoEnPortal("ocds-5wno2w-CE-1");
+
+    await abrirEnlace(url);
+
     expect(mockOpenUrl).toHaveBeenCalledTimes(1);
-    expect(mockOpenUrl).toHaveBeenCalledWith(PORTAL_OFICIAL);
+    expect(mockOpenUrl).toHaveBeenCalledWith(url);
     expect(mockInvoke).not.toHaveBeenCalled();
+  });
+
+  it("rechaza hosts ajenos y http sin llamar a openUrl", async () => {
+    await expect(abrirEnlace("https://evil.example.com/x")).rejects.toThrow(
+      "URL no permitida",
+    );
+    await expect(
+      abrirEnlace("http://datosabiertos.compraspublicas.gob.ec/x"),
+    ).rejects.toThrow("URL no permitida");
+    await expect(abrirEnlace("no-es-url")).rejects.toThrow("URL no permitida");
+    expect(mockOpenUrl).not.toHaveBeenCalled();
   });
 
   it("propaga el rechazo del opener sin parsear strings", async () => {
     mockOpenUrl.mockRejectedValue(new Error("permission denied"));
 
-    await expect(abrirEnlace(PORTAL_OFICIAL)).rejects.toThrow(
-      "permission denied",
-    );
+    await expect(
+      abrirEnlace(urlProcesoEnPortal("ocds-5wno2w-CE-1")),
+    ).rejects.toThrow("permission denied");
   });
 });
 

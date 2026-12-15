@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { aCommandError, searchProcesses } from "../lib/api";
-import { formatearFechaHora, formatearUSD } from "../lib/format";
 import {
-  construirParams,
-  filtrarPorMetodo,
-  parsePaginaDestino,
-} from "../lib/searchFilters";
+  TIPOS_PROCESO,
+  codigoProcesoVisible,
+  etiquetaTipoProceso,
+  formatearFechaHora,
+  formatearUSD,
+} from "../lib/format";
+import { construirParams, parsePaginaDestino } from "../lib/searchFilters";
 import type {
   CommandError,
   ProcesoResumen,
@@ -23,16 +25,15 @@ const ANO_ACTUAL = new Date().getFullYear();
 
 /**
  * Vista de búsqueda: filtros → tabla de procesos → paginación.
- * Año/texto/entidad/proveedor se consultan al SERCOP; el método se
- * filtra en cliente sobre la página descargada (el payload de búsqueda
- * no trae provincia, estado ni CPC: no se ofrecen esos filtros).
+ * Año/texto/entidad/proveedor/tipo se consultan al SERCOP (el payload de
+ * búsqueda no trae provincia, estado ni CPC: no se ofrecen esos filtros).
  */
 export function SearchView() {
   const [ano, setAno] = useState(String(ANO_ACTUAL));
   const [texto, setTexto] = useState("");
   const [entidad, setEntidad] = useState("");
   const [proveedor, setProveedor] = useState("");
-  const [metodoFiltro, setMetodoFiltro] = useState("");
+  const [tipoFiltro, setTipoFiltro] = useState("");
   const [pagina, setPagina] = useState(1);
   const [paginaInput, setPaginaInput] = useState("");
   const [resultado, setResultado] = useState<SearchOutcome | null>(null);
@@ -60,7 +61,7 @@ export function SearchView() {
       params = paramsExplicitos;
     } else {
       const construidos = construirParams(
-        { ano, texto, entidad, proveedor },
+        { ano, texto, entidad, proveedor, tipo: tipoFiltro },
         paginaDestino,
       );
       if (construidos === null) {
@@ -116,7 +117,7 @@ export function SearchView() {
     setTexto("");
     setEntidad("");
     setProveedor("");
-    setMetodoFiltro("");
+    setTipoFiltro("");
     setPaginaInput("");
     setSeleccionado(null);
     void buscar(1, { year: ANO_ACTUAL, page: 1 });
@@ -140,30 +141,10 @@ export function SearchView() {
     buscarConParamsBase(destino);
   }
 
-  const metodosDisponibles = useMemo<readonly string[]>(() => {
-    if (resultado === null) return [];
-    const unicos = new Set<string>();
-    for (const p of resultado.pagina.procesos) {
-      if (p.metodo !== null && p.metodo.trim() !== "") {
-        unicos.add(p.metodo);
-      }
-    }
-    // El filtro activo debe seguir visible en el select aunque la página
-    // actual ya no lo contenga (si no, el select controlado se ve vacío).
-    if (metodoFiltro !== "" && !unicos.has(metodoFiltro)) {
-      unicos.add(metodoFiltro);
-    }
-    return [...unicos].sort((a, b) => a.localeCompare(b));
-  }, [resultado, metodoFiltro]);
-
   const procesosPagina = resultado?.pagina.procesos ?? [];
-  const visibles = filtrarPorMetodo(procesosPagina, metodoFiltro);
+  const visibles = procesosPagina;
   const sinResultadosServidor =
     resultado !== null && procesosPagina.length === 0;
-  const sinResultadosFiltro =
-    resultado !== null &&
-    procesosPagina.length > 0 &&
-    visibles.length === 0;
 
   const claseInput =
     "mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100";
@@ -242,20 +223,20 @@ export function SearchView() {
               />
             </div>
             <div>
-              <label htmlFor="filtro-metodo" className={claseEtiqueta}>
-                Método
+              <label htmlFor="filtro-tipo" className={claseEtiqueta}>
+                Tipo de proceso
               </label>
               <select
-                id="filtro-metodo"
-                value={metodoFiltro}
+                id="filtro-tipo"
+                value={tipoFiltro}
                 disabled={cargando}
-                onChange={(e) => setMetodoFiltro(e.currentTarget.value)}
+                onChange={(e) => setTipoFiltro(e.currentTarget.value)}
                 className={claseInput}
               >
-                <option value="">Todos</option>
-                {metodosDisponibles.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
+                <option value="">Todos los tipos</option>
+                {TIPOS_PROCESO.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
                   </option>
                 ))}
               </select>
@@ -280,8 +261,8 @@ export function SearchView() {
               Limpiar
             </button>
             <p className="text-xs text-slate-500">
-              El método se filtra sobre esta página descargada; año/texto/
-              entidad/proveedor se consultan al SERCOP.
+              Año, texto, entidad, proveedor y tipo de proceso se consultan al
+              SERCOP.
             </p>
           </div>
         </div>
@@ -318,16 +299,6 @@ export function SearchView() {
             />
           ) : null}
 
-          {sinResultadosFiltro && !cargando ? (
-            <StateBanner
-              tipo="info"
-              mensaje={`Ningún proceso de esta página coincide con el método ${metodoFiltro}. Quita el filtro de método o cambia de página.`}
-              accionLabel="Quitar filtro de método"
-              onAccion={() => setMetodoFiltro("")}
-              accionDeshabilitada={cargando}
-            />
-          ) : null}
-
           {cargando ? (
             <p role="status" className="text-sm text-slate-600">
               Cargando…
@@ -349,7 +320,7 @@ export function SearchView() {
                       Entidad
                     </th>
                     <th scope="col" className="px-4 py-2.5 font-medium">
-                      Método
+                      Tipo de proceso
                     </th>
                     <th
                       scope="col"
@@ -396,7 +367,7 @@ export function SearchView() {
                               }}
                               className="block max-w-44 truncate text-left text-slate-700 hover:underline focus-visible:outline-2 focus-visible:outline-emerald-700"
                             >
-                              {p.ocid}
+                              {codigoProcesoVisible(p.ocid)}
                             </button>
                           </td>
                           <td className="px-4 py-2.5 text-slate-900">
@@ -406,7 +377,7 @@ export function SearchView() {
                             {p.entidad ?? "—"}
                           </td>
                           <td className="px-4 py-2.5 whitespace-nowrap text-slate-700">
-                            {p.metodo ?? "—"}
+                            {etiquetaTipoProceso(p)}
                           </td>
                           <td className="px-4 py-2.5 text-right whitespace-nowrap text-slate-700">
                             {formatearUSD(p.monto_usd)}
