@@ -4,8 +4,8 @@ Aplicación de escritorio gratuita para Windows, Linux y macOS que ayuda a
 consultar y preparar trabajo sobre contrataciones públicas del Ecuador desde
 tu propia computadora.
 
-Está construida con Tauri 2 + React/TypeScript, y guarda sus datos en una
-base SQLite local.
+Está construida con Tauri 2 + React/TypeScript, y guardará sus datos con
+SQLite local.
 
 > **Aviso:** este proyecto **no está afiliado al SERCOP ni a la web licitaEC**.
 > Es un proyecto independiente y gratuito, sin relación oficial con esas
@@ -17,7 +17,7 @@ Todos los datos de la aplicación permanecen en tu computadora:
 
 - No hay cuentas ni servidores propios.
 - No se suben tus archivos ni tu información a ningún servidor de este proyecto.
-- La base de datos SQLite vive localmente en tu equipo.
+- La base de datos SQLite vivirá localmente en tu equipo.
 
 ## Nota clean-room (desarrollo limpio)
 
@@ -49,9 +49,9 @@ abrir la aplicación. Esto es esperado en esta etapa:
 
 ## Desarrollo
 
-Requisitos: [Bun](https://bun.sh), y Rust estable (con las herramientas de
-compilación de tu plataforma: en Windows, Visual Studio Build Tools con la
-opción de C++).
+Requisitos: [Bun](https://bun.sh), y Rust estable >= 1.85 (edition 2024) (con
+las herramientas de compilación de tu plataforma: en Windows, Visual Studio
+Build Tools con la opción de C++).
 
 ```bash
 bun install
