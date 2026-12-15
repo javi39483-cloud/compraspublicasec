@@ -28,8 +28,16 @@
 //!   `tender.status`, `tender.procurementMethod`,
 //!   `tender.procuringEntity.name`, `tender.tenderPeriod.endDate` y
 //!   `tender.enquiryPeriod.endDate` (estos dos últimos ausentes en la
-//!   muestra ⇒ `fecha_fin = None`). Los ítems salen de
-//!   `awards[].items[]`: `description`, `quantity`, CPC desde
+//!   muestra ⇒ `fecha_fin = None`; hoy `fecha_ofertas_hasta`/
+//!   `fecha_preguntas_hasta` guardan cada fecha por separado y
+//!   `fecha_fin` conserva el respaldo histórico). El detalle extendido
+//!   (publicación, categoría, oferentes, adjudicación, dirección de la
+//!   entidad, participantes y contratos) sale de `date`,
+//!   `tender.{mainProcurementCategory,numberOfTenderers}`, `awards[]`,
+//!   `parties[]` y `contracts[]`; `planning.budget` de la captura viva
+//!   no trae monto ⇒ `presupuesto_referencial = None`. Los ítems salen
+//!   de `tender.items[]` si el tender los trae (precios referenciales) y,
+//!   si no, de `awards[].items[]`: `description`, `quantity`, CPC desde
 //!   `classification.id` (con respaldo en `additionalClassifications[0].id`)
 //!   y precio unitario desde `unit.value.amount` (con respaldo en
 //! `valueBreakdown` "Precio unitario"). `entidad_ruc` se deriva de
@@ -125,6 +133,32 @@ pub struct ItemProceso {
     pub precio_unitario: Option<f64>,
 }
 
+/// Participante de un proceso (`parties[]` con rol tenderer/supplier).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParticipanteProceso {
+    pub nombre: String,
+    /// RUC derivado del id (`identifier.id` o `id`) con la heurística de
+    /// [`ruc_desde_id`]; `None` si no se puede derivar.
+    pub ruc: Option<String>,
+    /// Roles OCDS crudos de la parte (p. ej. `["tenderer", "supplier"]`).
+    pub roles: Vec<String>,
+    pub provincia: Option<String>,
+    pub canton: Option<String>,
+}
+
+/// Contrato de un proceso (`contracts[]` OCDS).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContratoProceso {
+    pub id: Option<String>,
+    pub monto: Option<f64>,
+    /// Estado OCDS crudo (`status`: active/terminated/...); la UI traduce.
+    pub estado: Option<String>,
+    pub fecha_firma: Option<String>,
+    pub inicio: Option<String>,
+    pub fin: Option<String>,
+    pub duracion_dias: Option<i64>,
+}
+
 /// Detalle completo de un proceso (`record`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProcesoDetalle {
@@ -141,7 +175,63 @@ pub struct ProcesoDetalle {
     pub tipo_proceso: Option<String>,
     pub estado: Option<String>,
     pub monto_usd: Option<f64>,
+    /// Cierre para la cuenta regresiva: `tenderPeriod.endDate` con respaldo
+    /// en `enquiryPeriod.endDate` (compat histórica; ver también
+    /// `fecha_ofertas_hasta`/`fecha_preguntas_hasta`).
     pub fecha_fin: Option<String>,
+    /// Fecha de publicación de la release (`date`).
+    #[serde(default)]
+    pub fecha_publicacion: Option<String>,
+    /// Hasta cuándo se reciben preguntas (`tender.enquiryPeriod.endDate`).
+    #[serde(default)]
+    pub fecha_preguntas_hasta: Option<String>,
+    /// Hasta cuándo se reciben ofertas (`tender.tenderPeriod.endDate`).
+    #[serde(default)]
+    pub fecha_ofertas_hasta: Option<String>,
+    /// Categoría principal OCDS cruda (`tender.mainProcurementCategory`:
+    /// goods/works/services); la UI traduce.
+    #[serde(default)]
+    pub categoria_principal: Option<String>,
+    /// Número de oferentes (`tender.numberOfTenderers`).
+    #[serde(default)]
+    pub numero_oferentes: Option<u64>,
+    /// Proveedor(es) adjudicado(s): `awards[].suppliers[].name` sin
+    /// duplicados (orden de primera aparición), unidos con `", "`.
+    #[serde(default)]
+    pub proveedor_adjudicado: Option<String>,
+    /// RUC del primer proveedor adjudicado (heurística [`ruc_desde_id`]
+    /// sobre el `id` del supplier).
+    #[serde(default)]
+    pub proveedor_ruc: Option<String>,
+    /// Suma de los montos de adjudicaciones que traen monto
+    /// (`awards[].value.amount`); `None` si ninguna adjudicación lo trae.
+    #[serde(default)]
+    pub monto_adjudicado: Option<f64>,
+    /// Primera fecha de adjudicación presente (`awards[].date`).
+    #[serde(default)]
+    pub fecha_adjudicacion: Option<String>,
+    /// Presupuesto referencial desde `planning` (rutas `*.amount.amount`
+    /// habituales de OCDS); en la captura viva SIE `planning.budget` solo
+    /// trae `id`, así que suele quedar `None`.
+    #[serde(default)]
+    pub presupuesto_referencial: Option<f64>,
+    /// Dirección de la entidad contratante (`parties[]` buyer/
+    /// procuringEntity → `address.streetAddress`, con respaldo en
+    /// `tender.procuringEntity.address` si viniera).
+    #[serde(default)]
+    pub direccion_entidad: Option<String>,
+    /// Provincia de la entidad (`address.region` de la misma parte).
+    #[serde(default)]
+    pub provincia_entidad: Option<String>,
+    /// Cantón de la entidad (`address.locality` de la misma parte).
+    #[serde(default)]
+    pub canton_entidad: Option<String>,
+    /// Oferentes y proveedores (`parties[]` con rol tenderer/supplier).
+    #[serde(default)]
+    pub participantes: Vec<ParticipanteProceso>,
+    /// Contratos del proceso (`contracts[]`).
+    #[serde(default)]
+    pub contratos: Vec<ContratoProceso>,
     pub items: Vec<ItemProceso>,
     pub documentos: Vec<DocumentoProceso>,
 }
@@ -834,6 +924,18 @@ fn item_desde(item: &Value) -> ItemProceso {
 }
 
 fn items_desde(release: &Value) -> Vec<ItemProceso> {
+    // Preferencia: los ítems del tender (precios referenciales de la
+    // licitación; en la captura viva SIE el tender trae `unit.value`
+    // 44944 frente al total adjudicado 42000). Solo si el tender no trae
+    // ítems se cae a los ítems de las adjudicaciones (forma del catálogo
+    // electrónico en la fixture).
+    if let Some(tender) = release.get("tender") {
+        if let Some(its) = tender.get("items").and_then(|v| v.as_array()) {
+            if !its.is_empty() {
+                return its.iter().map(item_desde).collect();
+            }
+        }
+    }
     let mut items = Vec::new();
     if let Some(awards) = release.get("awards").and_then(|v| v.as_array()) {
         for award in awards {
@@ -842,14 +944,158 @@ fn items_desde(release: &Value) -> Vec<ItemProceso> {
             }
         }
     }
-    if items.is_empty() {
-        if let Some(tender) = release.get("tender") {
-            if let Some(its) = tender.get("items").and_then(|v| v.as_array()) {
-                items.extend(its.iter().map(item_desde));
+    items
+}
+
+/// Roles OCDS de una entrada de `parties[]` (strings no vacíos).
+fn roles_de(parte: &Value) -> Vec<String> {
+    match parte.get("roles").and_then(|v| v.as_array()) {
+        Some(arr) => arr
+            .iter()
+            .filter_map(|r| texto_recortado(Some(r)))
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
+/// Parte de la entidad contratante en `parties[]`: la que tenga rol
+/// `buyer` o `procuringEntity`. Respaldo: `tender.procuringEntity`
+/// (suele traer solo id/name, pero así se rescata su `address` si viniera).
+fn parte_entidad<'a>(release: &'a Value) -> Option<&'a Value> {
+    if let Some(parties) = release.get("parties").and_then(|v| v.as_array()) {
+        if let Some(p) = parties.iter().find(|p| {
+            roles_de(p)
+                .iter()
+                .any(|r| r == "buyer" || r == "procuringEntity")
+        }) {
+            return Some(p);
+        }
+    }
+    release.get("tender").and_then(|t| t.get("procuringEntity"))
+}
+
+fn direccion_de(parte: &Value) -> (Option<String>, Option<String>, Option<String>) {
+    (
+        texto_en(parte, &["address", "streetAddress"]),
+        texto_en(parte, &["address", "region"]),
+        texto_en(parte, &["address", "locality"]),
+    )
+}
+
+/// Presupuesto referencial desde `planning`: se prueban las rutas OCDS
+/// habituales de monto anidado. La captura viva SIE trae solo
+/// `planning.budget.id` (sin monto) ⇒ `None`.
+fn presupuesto_desde(release: &Value) -> Option<f64> {
+    const RUTAS: &[&[&str]] = &[
+        &["planning", "budget", "amount", "amount"],
+        &["planning", "estimatedValue", "amount"],
+        &["planning", "budget", "amount"],
+        &["planning", "budget", "value", "amount"],
+        &["planning", "amount", "amount"],
+    ];
+    RUTAS
+        .iter()
+        .find_map(|ruta| numero_en_no_negativo(release, ruta))
+}
+
+/// Proveedor adjudicado, su RUC, el monto adjudicado total (suma de los
+/// montos presentes) y la primera fecha de adjudicación, desde `awards[]`.
+fn adjudicacion_desde(
+    release: &Value,
+) -> (Option<String>, Option<String>, Option<f64>, Option<String>) {
+    let mut nombres: Vec<String> = Vec::new();
+    let mut proveedor_ruc: Option<String> = None;
+    let mut monto_total: Option<f64> = None;
+    let mut fecha: Option<String> = None;
+    if let Some(awards) = release.get("awards").and_then(|v| v.as_array()) {
+        for award in awards {
+            if let Some(suppliers) = award.get("suppliers").and_then(|v| v.as_array()) {
+                for s in suppliers {
+                    if let Some(nombre) = texto_recortado(s.get("name")) {
+                        if !nombres.contains(&nombre) {
+                            nombres.push(nombre);
+                        }
+                    }
+                    if proveedor_ruc.is_none() {
+                        proveedor_ruc =
+                            texto_recortado(s.get("id")).and_then(|id| ruc_desde_id(&id));
+                    }
+                }
+            }
+            if let Some(monto) = numero_en_no_negativo(award, &["value", "amount"]) {
+                monto_total = Some(monto_total.unwrap_or(0.0) + monto);
+            }
+            if fecha.is_none() {
+                fecha = texto_recortado(award.get("date"));
             }
         }
     }
-    items
+    let proveedor = if nombres.is_empty() {
+        None
+    } else {
+        Some(nombres.join(", "))
+    };
+    (proveedor, proveedor_ruc, monto_total, fecha)
+}
+
+/// Participantes: partes con rol `tenderer` o `supplier` (la entidad
+/// compradora sola queda fuera), deduplicadas por `id` (respaldo:
+/// `identifier.id`, luego nombre), con tope de 50.
+fn participantes_desde(release: &Value) -> Vec<ParticipanteProceso> {
+    let mut salida: Vec<ParticipanteProceso> = Vec::new();
+    let mut vistos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(parties) = release.get("parties").and_then(|v| v.as_array()) {
+        for parte in parties {
+            if salida.len() >= 50 {
+                break;
+            }
+            let roles = roles_de(parte);
+            if !roles.iter().any(|r| r == "tenderer" || r == "supplier") {
+                continue;
+            }
+            let nombre = texto_recortado(parte.get("name"))
+                .or_else(|| texto_en(parte, &["identifier", "legalName"]));
+            let Some(nombre) = nombre else { continue };
+            let clave = texto_recortado(parte.get("id"))
+                .or_else(|| texto_en(parte, &["identifier", "id"]))
+                .unwrap_or_else(|| nombre.clone());
+            if !vistos.insert(clave) {
+                continue;
+            }
+            let ruc = texto_en(parte, &["identifier", "id"])
+                .or_else(|| texto_recortado(parte.get("id")))
+                .and_then(|id| ruc_desde_id(&id));
+            let (_dir, provincia, canton) = direccion_de(parte);
+            salida.push(ParticipanteProceso {
+                nombre,
+                ruc,
+                roles,
+                provincia,
+                canton,
+            });
+        }
+    }
+    salida
+}
+
+/// Contratos desde `contracts[]` (montos/periodos tolerantes).
+fn contratos_desde(release: &Value) -> Vec<ContratoProceso> {
+    let mut salida = Vec::new();
+    if let Some(contracts) = release.get("contracts").and_then(|v| v.as_array()) {
+        for c in contracts {
+            salida.push(ContratoProceso {
+                id: texto_recortado(c.get("id")),
+                monto: numero_en_no_negativo(c, &["value", "amount"]),
+                estado: texto_recortado(c.get("status")),
+                fecha_firma: texto_recortado(c.get("dateSigned")),
+                inicio: texto_en(c, &["period", "startDate"]),
+                fin: texto_en(c, &["period", "endDate"]),
+                duracion_dias: numero_en_no_negativo(c, &["period", "durationInDays"])
+                    .map(|n| n as i64),
+            });
+        }
+    }
+    salida
 }
 
 fn texto_recortado(valor: Option<&Value>) -> Option<String> {
@@ -966,6 +1212,18 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
         })
         .or_else(|| numero_en_no_negativo(release, &["value", "amount"]));
 
+    let fecha_ofertas_hasta = tender.and_then(|t| texto_en(t, &["tenderPeriod", "endDate"]));
+    let fecha_preguntas_hasta = tender.and_then(|t| texto_en(t, &["enquiryPeriod", "endDate"]));
+    let numero_oferentes = tender
+        .and_then(|t| numero_no_negativo(t.get("numberOfTenderers")))
+        .filter(|n| *n <= u64::MAX as f64)
+        .map(|n| n as u64);
+    let (proveedor_adjudicado, proveedor_ruc, monto_adjudicado, fecha_adjudicacion) =
+        adjudicacion_desde(release);
+    let (direccion_entidad, provincia_entidad, canton_entidad) = parte_entidad(release)
+        .map(direccion_de)
+        .unwrap_or((None, None, None));
+
     Ok(ProcesoDetalle {
         ocid: texto(release.get("ocid")).unwrap_or_else(|| ocid_pedido.to_string()),
         codigo_proceso: tender.and_then(|t| texto_en(t, &["id"])),
@@ -982,9 +1240,27 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
             .and_then(|t| texto_en(t, &["status"]))
             .or_else(|| texto(release.get("status"))),
         monto_usd,
-        fecha_fin: tender
-            .and_then(|t| texto_en(t, &["tenderPeriod", "endDate"]))
-            .or_else(|| tender.and_then(|t| texto_en(t, &["enquiryPeriod", "endDate"]))),
+        // Compat: fecha_fin sigue siendo el cierre de ofertas con respaldo
+        // en preguntas (cuenta regresiva); las fechas separadas van en
+        // fecha_ofertas_hasta / fecha_preguntas_hasta.
+        fecha_fin: fecha_ofertas_hasta
+            .clone()
+            .or_else(|| fecha_preguntas_hasta.clone()),
+        fecha_publicacion: texto(release.get("date")),
+        fecha_preguntas_hasta,
+        fecha_ofertas_hasta,
+        categoria_principal: tender.and_then(|t| texto_recortado(t.get("mainProcurementCategory"))),
+        numero_oferentes,
+        proveedor_adjudicado,
+        proveedor_ruc,
+        monto_adjudicado,
+        fecha_adjudicacion,
+        presupuesto_referencial: presupuesto_desde(release),
+        direccion_entidad,
+        provincia_entidad,
+        canton_entidad,
+        participantes: participantes_desde(release),
+        contratos: contratos_desde(release),
         items: items_desde(release),
         documentos: documentos_desde(release),
     })
@@ -1491,6 +1767,51 @@ mod tests {
         assert_eq!(d.estado.as_deref(), Some("complete"));
         assert_eq!(d.monto_usd, Some(103723.2));
         assert_eq!(d.fecha_fin, None);
+        // Campos extendidos presentes en la fixture capturada: la release
+        // trae `date`, la adjudicación trae proveedor/monto y `parties`
+        // trae dirección de la entidad y al proveedor supplier. Sin
+        // periodos/categoría/oferentes/planning en esta captura.
+        assert!(
+            d.fecha_publicacion
+                .as_deref()
+                .unwrap_or("")
+                .starts_with("2026-02-04"),
+            "fecha_publicacion: {:?}",
+            d.fecha_publicacion
+        );
+        assert_eq!(d.fecha_preguntas_hasta, None);
+        assert_eq!(d.fecha_ofertas_hasta, None);
+        assert_eq!(d.categoria_principal, None);
+        assert_eq!(d.numero_oferentes, None);
+        assert_eq!(d.presupuesto_referencial, None);
+        assert_eq!(
+            d.proveedor_adjudicado.as_deref(),
+            Some("PFIZER PFE CIA.LTDA.")
+        );
+        assert_eq!(d.proveedor_ruc.as_deref(), Some("1792569397001"));
+        assert_eq!(d.monto_adjudicado, Some(103723.2));
+        assert_eq!(d.fecha_adjudicacion, None);
+        assert!(
+            d.direccion_entidad
+                .as_deref()
+                .unwrap_or("")
+                .contains("QUITUMBE"),
+            "direccion_entidad: {:?}",
+            d.direccion_entidad
+        );
+        assert_eq!(d.provincia_entidad.as_deref(), Some("PICHINCHA"));
+        assert_eq!(d.canton_entidad.as_deref(), Some("QUITO"));
+        assert_eq!(d.participantes.len(), 1);
+        let part = &d.participantes[0];
+        assert_eq!(part.nombre, "PFIZER PFE CIA.LTDA.");
+        assert_eq!(part.roles, vec!["supplier".to_string()]);
+        assert_eq!(part.ruc.as_deref(), Some("1792569397001"));
+        assert_eq!(part.provincia.as_deref(), Some("PICHINCHA"));
+        assert_eq!(part.canton.as_deref(), Some("QUITO"));
+        assert_eq!(d.contratos.len(), 1);
+        assert_eq!(d.contratos[0].estado.as_deref(), Some("active"));
+        assert_eq!(d.contratos[0].monto, None);
+        assert_eq!(d.contratos[0].fecha_firma, None);
         assert_eq!(d.items.len(), 1);
         let it = &d.items[0];
         assert_eq!(it.codigo_cpc.as_deref(), Some("3525011366"));
@@ -1506,6 +1827,151 @@ mod tests {
         assert!(out2.guardada_en.is_some());
         assert_eq!(out2.detalle.ocid, OCID);
         assert_eq!(hits(&server).await, 1);
+    }
+
+    #[test]
+    fn parsear_detalle_completo_tender_preferente_y_adjudicacion() {
+        // Record sintético estilo SIE en vivo: tender con ítems propios
+        // (deben ganar a los de awards), dos adjudicaciones con proveedor
+        // repetido (sin duplicar nombre; montos se suman), parties con la
+        // entidad (excluida), un oferente y un tenderer+supplier duplicado.
+        let valor = serde_json::json!({
+            "releases": [{
+                "ocid": "ocds-5wno2w-SIE-X-1",
+                "date": "2026-01-05T10:00:00-05:00",
+                "buyer": {"id": "EC-RUC-1260002190001-21126", "name": "GOBIERNO X"},
+                "planning": {"budget": {"amount": {"amount": 50000}}},
+                "tender": {
+                    "id": "SIE-GADCM-2025-005-21126",
+                    "status": "active",
+                    "procurementMethod": "open",
+                    "procurementMethodDetails": "Subasta Inversa Electrónica",
+                    "mainProcurementCategory": "services",
+                    "numberOfTenderers": 3,
+                    "procuringEntity": {"id": "EC-RUC-1260002190001-21126", "name": "GOBIERNO X"},
+                    "tenderPeriod": {"startDate": "2026-01-05T10:00:00-05:00", "endDate": "2026-01-20T10:00:00-05:00"},
+                    "enquiryPeriod": {"startDate": "2026-01-05T10:00:00-05:00", "endDate": "2026-01-07T10:00:00-05:00"},
+                    "items": [{
+                        "description": "Ítem del tender",
+                        "quantity": 2,
+                        "classification": {"id": "853400421", "scheme": "CPC"},
+                        "unit": {"value": {"amount": 44944}}
+                    }]
+                },
+                "awards": [
+                    {
+                        "date": "2026-01-29T10:28:11-05:00",
+                        "value": {"amount": 42000},
+                        "suppliers": [{"id": "EC-RUC-1204111304001-373450", "name": "PROVEEDOR UNO"}],
+                        "items": [{"description": "Ítem de adjudicación", "quantity": 9, "classification": {"id": "999"}, "unit": {"value": {"amount": 1}}}]
+                    },
+                    {
+                        "value": {"amount": 8000},
+                        "suppliers": [
+                            {"id": "EC-RUC-1204111304001-373450", "name": "PROVEEDOR UNO"},
+                            {"id": "EC-RUC-1312074485001-332792", "name": "PROVEEDOR DOS"}
+                        ]
+                    }
+                ],
+                "parties": [
+                    {
+                        "id": "EC-RUC-1260002190001-21126", "name": "GOBIERNO X",
+                        "roles": ["buyer", "procuringEntity"],
+                        "address": {"region": "LOS RIOS", "locality": "MOCACHE", "streetAddress": "CALLE 28 MAYO"},
+                        "identifier": {"id": "EC-RUC-1260002190001-21126"}
+                    },
+                    {
+                        "id": "EC-RUC-1204111304001-373450", "name": "PROVEEDOR UNO",
+                        "roles": ["tenderer", "supplier"],
+                        "address": {"region": "GUAYAS", "locality": "GUAYAQUIL"},
+                        "identifier": {"id": "EC-RUC-1204111304001-373450"}
+                    },
+                    {
+                        "id": "EC-RUC-1204111304001-373450", "name": "PROVEEDOR UNO DUPLICADO",
+                        "roles": ["tenderer"],
+                        "identifier": {"id": "EC-RUC-1204111304001-373450"}
+                    },
+                    {
+                        "id": "EC-RUC-1312074485001-332792", "name": "OFERENTE DOS",
+                        "roles": ["tenderer"],
+                        "identifier": {"id": "EC-RUC-1312074485001-332792"}
+                    }
+                ],
+                "contracts": [{
+                    "id": "2297830-SIE-X", "status": "terminated",
+                    "value": {"amount": 42000},
+                    "dateSigned": "2026-02-23T00:00:00-05:00",
+                    "period": {"startDate": "2026-02-23T00:00:00-05:00", "endDate": "2027-02-18T00:00:00-05:00", "durationInDays": 360}
+                }]
+            }]
+        });
+        let d = parsear_detalle(&valor.to_string(), "ocds-5wno2w-SIE-X-1").unwrap();
+
+        // Ítems del tender (referenciales), no los de awards.
+        assert_eq!(d.items.len(), 1);
+        assert_eq!(d.items[0].descripcion.as_deref(), Some("Ítem del tender"));
+        assert_eq!(d.items[0].codigo_cpc.as_deref(), Some("853400421"));
+        assert_eq!(d.items[0].cantidad, Some(2.0));
+        assert_eq!(d.items[0].precio_unitario, Some(44944.0));
+
+        // Fechas separadas y compat de fecha_fin (= cierre de ofertas).
+        assert_eq!(
+            d.fecha_publicacion.as_deref(),
+            Some("2026-01-05T10:00:00-05:00")
+        );
+        assert_eq!(
+            d.fecha_preguntas_hasta.as_deref(),
+            Some("2026-01-07T10:00:00-05:00")
+        );
+        assert_eq!(
+            d.fecha_ofertas_hasta.as_deref(),
+            Some("2026-01-20T10:00:00-05:00")
+        );
+        assert_eq!(d.fecha_fin, d.fecha_ofertas_hasta);
+
+        assert_eq!(d.categoria_principal.as_deref(), Some("services"));
+        assert_eq!(d.numero_oferentes, Some(3));
+        assert_eq!(d.presupuesto_referencial, Some(50000.0));
+
+        // Adjudicación: nombres sin duplicar, RUC del primero, suma de montos.
+        assert_eq!(
+            d.proveedor_adjudicado.as_deref(),
+            Some("PROVEEDOR UNO, PROVEEDOR DOS")
+        );
+        assert_eq!(d.proveedor_ruc.as_deref(), Some("1204111304001"));
+        assert_eq!(d.monto_adjudicado, Some(50000.0));
+        assert_eq!(
+            d.fecha_adjudicacion.as_deref(),
+            Some("2026-01-29T10:28:11-05:00")
+        );
+
+        // Dirección de la entidad desde la party buyer.
+        assert_eq!(d.direccion_entidad.as_deref(), Some("CALLE 28 MAYO"));
+        assert_eq!(d.provincia_entidad.as_deref(), Some("LOS RIOS"));
+        assert_eq!(d.canton_entidad.as_deref(), Some("MOCACHE"));
+
+        // Participantes: sin la entidad, sin el duplicado por id.
+        assert_eq!(d.participantes.len(), 2);
+        assert_eq!(d.participantes[0].nombre, "PROVEEDOR UNO");
+        assert_eq!(
+            d.participantes[0].roles,
+            vec!["tenderer".to_string(), "supplier".to_string()]
+        );
+        assert_eq!(d.participantes[0].ruc.as_deref(), Some("1204111304001"));
+        assert_eq!(d.participantes[0].provincia.as_deref(), Some("GUAYAS"));
+        assert_eq!(d.participantes[1].nombre, "OFERENTE DOS");
+        assert_eq!(d.participantes[1].roles, vec!["tenderer".to_string()]);
+
+        // Contrato mapeado completo.
+        assert_eq!(d.contratos.len(), 1);
+        let c = &d.contratos[0];
+        assert_eq!(c.id.as_deref(), Some("2297830-SIE-X"));
+        assert_eq!(c.monto, Some(42000.0));
+        assert_eq!(c.estado.as_deref(), Some("terminated"));
+        assert_eq!(c.fecha_firma.as_deref(), Some("2026-02-23T00:00:00-05:00"));
+        assert_eq!(c.inicio.as_deref(), Some("2026-02-23T00:00:00-05:00"));
+        assert_eq!(c.fin.as_deref(), Some("2027-02-18T00:00:00-05:00"));
+        assert_eq!(c.duracion_dias, Some(360));
     }
 
     #[tokio::test]

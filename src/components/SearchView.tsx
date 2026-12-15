@@ -23,12 +23,19 @@ import { StateBanner } from "./StateBanner";
 
 const ANO_ACTUAL = new Date().getFullYear();
 
+interface SearchViewProps {
+  /** Navega a Revisar con el proceso (ficha completa → Analizar con IA). */
+  onAnalizarProceso?: (ocid: string) => void;
+}
+
 /**
  * Vista de búsqueda: filtros → tabla de procesos → paginación.
  * Año/texto/entidad/proveedor/tipo se consultan al SERCOP (el payload de
  * búsqueda no trae provincia, estado ni CPC: no se ofrecen esos filtros).
+ * Al seleccionar un proceso, la ficha completa reemplaza a la lista
+ * (el estado de filtros/paginación vive aquí y sobrevive al volver).
  */
-export function SearchView() {
+export function SearchView({ onAnalizarProceso }: SearchViewProps) {
   const [ano, setAno] = useState(String(ANO_ACTUAL));
   const [texto, setTexto] = useState("");
   const [entidad, setEntidad] = useState("");
@@ -150,6 +157,16 @@ export function SearchView() {
     "mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100";
   const claseEtiqueta = "block text-xs font-medium text-slate-600";
   const claseBotonSecundario = CLASE_BOTON_SECUNDARIO;
+
+  if (seleccionado !== null) {
+    return (
+      <ContractDetail
+        proceso={seleccionado}
+        onCerrar={() => setSeleccionado(null)}
+        onAnalizarProceso={onAnalizarProceso}
+      />
+    );
+  }
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -346,16 +363,11 @@ export function SearchView() {
                 ) : (
                   <tbody>
                     {visibles.map((p) => {
-                      const esSel = seleccionado?.ocid === p.ocid;
                       return (
                         <tr
                           key={p.ocid}
                           onClick={() => setSeleccionado(p)}
-                          className={`cursor-pointer border-b border-slate-100 ${
-                            esSel
-                              ? "bg-emerald-50"
-                              : "hover:bg-slate-50"
-                          }`}
+                          className="cursor-pointer border-b border-slate-100 hover:bg-slate-50"
                         >
                           <td className="px-4 py-2.5 text-slate-700">
                             <button
@@ -439,13 +451,6 @@ export function SearchView() {
           ) : null}
         </div>
       </section>
-
-      {seleccionado !== null ? (
-        <ContractDetail
-          proceso={seleccionado}
-          onCerrar={() => setSeleccionado(null)}
-        />
-      ) : null}
     </div>
   );
 }

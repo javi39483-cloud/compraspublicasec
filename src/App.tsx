@@ -10,24 +10,39 @@ import { Sidebar, type Vista } from "./components/Sidebar";
 /**
  * Carcasa: sidebar fija + área principal. «Buscar», «Ínfimas», «Mis CPC y
  * alertas», «Pipeline», «Revisar pliegos» y «Ajustes» son funcionales.
+ * La ficha completa de un proceso vive dentro de Buscar/Ínfimas/Pipeline;
+ * su botón «Analizar con IA» baja el OCID hasta aquí y salta a Revisar
+ * con el código ya puesto (el nonce fuerza remontaje de RevisarView para
+ * que el código inicial siempre se aplique, incluso si es el mismo).
  */
 function App() {
   const [vista, setVista] = useState<Vista>("buscar");
+  const [codigoAnalisis, setCodigoAnalisis] = useState<string>("");
+  const [analisisNonce, setAnalisisNonce] = useState(0);
+
+  function analizarProceso(ocid: string): void {
+    setCodigoAnalisis(ocid);
+    setAnalisisNonce((n) => n + 1);
+    setVista("revisar");
+  }
 
   return (
     <div className="flex h-full bg-white text-slate-900">
       <Sidebar vista={vista} onSelect={setVista} />
       <main className="flex min-w-0 flex-1 flex-col">
         {vista === "buscar" ? (
-          <SearchView />
+          <SearchView onAnalizarProceso={analizarProceso} />
         ) : vista === "infimas" ? (
-          <InfimasView />
+          <InfimasView onAnalizarProceso={analizarProceso} />
         ) : vista === "alertas" ? (
           <CpcAlertsView />
         ) : vista === "pipeline" ? (
-          <PipelineView />
+          <PipelineView onAnalizarProceso={analizarProceso} />
         ) : vista === "revisar" ? (
-          <RevisarView />
+          <RevisarView
+            key={analisisNonce}
+            initialCodigoProceso={codigoAnalisis}
+          />
         ) : (
           <SettingsView />
         )}

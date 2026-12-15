@@ -85,6 +85,28 @@ export interface DocumentoProceso {
   fecha: string | null;
 }
 
+/** Participante de un proceso (oferente o proveedor adjudicado). */
+export interface ParticipanteProceso {
+  nombre: string;
+  ruc: string | null;
+  /** Roles OCDS crudos (p. ej. `["tenderer", "supplier"]`). */
+  roles: string[];
+  provincia: string | null;
+  canton: string | null;
+}
+
+/** Contrato de un proceso (`contracts[]` OCDS). */
+export interface ContratoProceso {
+  id: string | null;
+  monto: number | null;
+  /** Estado OCDS crudo (`active`, `terminated`, ...). */
+  estado: string | null;
+  fecha_firma: string | null;
+  inicio: string | null;
+  fin: string | null;
+  duracion_dias: number | null;
+}
+
 /** Detalle completo de un proceso (`record`). */
 export interface ProcesoDetalle {
   ocid: string;
@@ -98,6 +120,26 @@ export interface ProcesoDetalle {
   estado: string | null;
   monto_usd: number | null;
   fecha_fin: string | null;
+  /** Fecha de publicación de la release (`date`). */
+  fecha_publicacion: string | null;
+  /** Hasta cuándo se reciben preguntas (`enquiryPeriod.endDate`). */
+  fecha_preguntas_hasta: string | null;
+  /** Hasta cuándo se reciben ofertas (`tenderPeriod.endDate`). */
+  fecha_ofertas_hasta: string | null;
+  /** Categoría principal OCDS cruda (`goods`/`works`/`services`). */
+  categoria_principal: string | null;
+  numero_oferentes: number | null;
+  proveedor_adjudicado: string | null;
+  proveedor_ruc: string | null;
+  /** Suma de montos de adjudicaciones con monto. */
+  monto_adjudicado: number | null;
+  fecha_adjudicacion: string | null;
+  presupuesto_referencial: number | null;
+  direccion_entidad: string | null;
+  provincia_entidad: string | null;
+  canton_entidad: string | null;
+  participantes: ParticipanteProceso[];
+  contratos: ContratoProceso[];
   items: ItemProceso[];
   documentos: DocumentoProceso[];
 }

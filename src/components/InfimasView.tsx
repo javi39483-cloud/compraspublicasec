@@ -62,14 +62,21 @@ function resumenDesdeFavorito(f: Favorite): ProcesoResumen {
   };
 }
 
+interface InfimasViewProps {
+  /** Navega a Revisar con el proceso (ficha completa → Analizar con IA). */
+  onAnalizarProceso?: (ocid: string) => void;
+}
+
 /**
  * Vista Ínfimas: réplica de la búsqueda de ínfimas de contratación directa
  * con la API oficial de datos abiertos del SERCOP (método `direct` siempre).
  * Tipo/texto/entidad/método/año se consultan al SERCOP; provincia, cantón,
  * fechas, montos y orden se aplican en cliente sobre la página recibida
  * (el payload no ofrece parroquia ni esos filtros del lado servidor).
+ * Al seleccionar un proceso, la ficha completa reemplaza a la lista
+ * (el estado de filtros vive aquí y sobrevive al volver).
  */
-export function InfimasView() {
+export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
   const [modo, setModo] = useState<Modo>("todos");
 
   // Filtros del SERVIDOR (se consultan al SERCOP al buscar/paginar).
@@ -507,6 +514,16 @@ export function InfimasView() {
   const claseInput =
     "mt-1 w-full rounded-md border border-slate-300 px-3 py-2 text-sm text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100";
   const claseEtiqueta = "block text-xs font-medium text-slate-600";
+
+  if (seleccionado !== null) {
+    return (
+      <ContractDetail
+        proceso={seleccionado}
+        onCerrar={() => setSeleccionado(null)}
+        onAnalizarProceso={onAnalizarProceso}
+      />
+    );
+  }
 
   return (
     <div className="flex min-h-0 flex-1">
@@ -947,13 +964,6 @@ export function InfimasView() {
           </div>
         )}
       </section>
-
-      {seleccionado !== null ? (
-        <ContractDetail
-          proceso={seleccionado}
-          onCerrar={() => setSeleccionado(null)}
-        />
-      ) : null}
     </div>
   );
 }

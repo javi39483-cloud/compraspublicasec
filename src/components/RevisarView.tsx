@@ -49,7 +49,12 @@ function modeloPorDefecto(modelos: string[]): string {
  * Todos los textos del usuario/modelo se renderizan como texto React,
  * nunca HTML.
  */
-export function RevisarView() {
+interface RevisarViewProps {
+  /** Código de proceso precargado (desde «Analizar con IA» de la ficha). */
+  initialCodigoProceso?: string;
+}
+
+export function RevisarView({ initialCodigoProceso }: RevisarViewProps) {
   const [documentos, setDocumentos] = useState<DocEntrada[]>([]);
   const [legales, setLegales] = useState<DocEntrada[]>([]);
   const [cargando, setCargando] = useState(true);
@@ -59,7 +64,9 @@ export function RevisarView() {
   const [infoIA, setInfoIA] = useState<InfoIA | null>(null);
   const [cargandoIA, setCargandoIA] = useState(false);
   const [modeloSel, setModeloSel] = useState("");
-  const [codigoProceso, setCodigoProceso] = useState("");
+  const [codigoProceso, setCodigoProceso] = useState(
+    initialCodigoProceso ?? "",
+  );
 
   const [agregandoDoc, setAgregandoDoc] = useState(false);
   const [agregandoLegal, setAgregandoLegal] = useState(false);

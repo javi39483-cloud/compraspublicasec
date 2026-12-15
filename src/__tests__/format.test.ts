@@ -3,7 +3,10 @@ import {
   TIPOS_PROCESO,
   codigoProcesoVisible,
   cuentaRegresiva,
+  etiquetaCategoria,
+  etiquetaEstadoContrato,
   etiquetaMetodo,
+  etiquetaRol,
   etiquetaTipoProceso,
   formatearFecha,
   formatearFechaHora,
@@ -140,6 +143,70 @@ describe("etiquetaTipoProceso", () => {
     expect(TIPOS_PROCESO).toContain("Subasta Inversa Electrónica");
     expect(TIPOS_PROCESO).toContain("Catálogo electrónico - Compra directa");
     expect(TIPOS_PROCESO).not.toContain("all");
+  });
+});
+
+describe("etiquetaCategoria", () => {
+  it("códigos OCDS → español", () => {
+    expect(etiquetaCategoria("goods")).toBe("Bienes");
+    expect(etiquetaCategoria("works")).toBe("Obras");
+    expect(etiquetaCategoria("services")).toBe("Servicios");
+  });
+
+  it("normaliza caso y espacios", () => {
+    expect(etiquetaCategoria("  GOODS ")).toBe("Bienes");
+    expect(etiquetaCategoria("Services")).toBe("Servicios");
+  });
+
+  it("desconocida pasa tal cual recortada; nula/vacía → —", () => {
+    expect(etiquetaCategoria("  mixto ")).toBe("mixto");
+    expect(etiquetaCategoria(null)).toBe("—");
+    expect(etiquetaCategoria(undefined)).toBe("—");
+    expect(etiquetaCategoria("")).toBe("—");
+    expect(etiquetaCategoria("   ")).toBe("—");
+  });
+});
+
+describe("etiquetaEstadoContrato", () => {
+  it("estados OCDS → español", () => {
+    expect(etiquetaEstadoContrato("terminated")).toBe("Terminado");
+    expect(etiquetaEstadoContrato("active")).toBe("Activo");
+    expect(etiquetaEstadoContrato("cancelled")).toBe("Cancelado");
+    expect(etiquetaEstadoContrato("pending")).toBe("Pendiente");
+  });
+
+  it("normaliza caso, espacios y tildes", () => {
+    expect(etiquetaEstadoContrato("  TERMINATED ")).toBe("Terminado");
+    expect(etiquetaEstadoContrato("Active")).toBe("Activo");
+  });
+
+  it("desconocido pasa tal cual recortado; nulo/vacío → —", () => {
+    expect(etiquetaEstadoContrato("  archivado ")).toBe("archivado");
+    expect(etiquetaEstadoContrato(null)).toBe("—");
+    expect(etiquetaEstadoContrato(undefined)).toBe("—");
+    expect(etiquetaEstadoContrato("")).toBe("—");
+  });
+});
+
+describe("etiquetaRol", () => {
+  it("roles OCDS → español", () => {
+    expect(etiquetaRol("tenderer")).toBe("Oferente");
+    expect(etiquetaRol("supplier")).toBe("Proveedor adjudicado");
+    expect(etiquetaRol("buyer")).toBe("Entidad contratante");
+    expect(etiquetaRol("procuringEntity")).toBe("Entidad contratante");
+    expect(etiquetaRol("funder")).toBe("Financiador");
+  });
+
+  it("normaliza caso y espacios", () => {
+    expect(etiquetaRol("  TENDERER ")).toBe("Oferente");
+    expect(etiquetaRol("Supplier")).toBe("Proveedor adjudicado");
+  });
+
+  it("desconocido pasa tal cual recortado; nulo/vacío → —", () => {
+    expect(etiquetaRol("  testigo ")).toBe("testigo");
+    expect(etiquetaRol(null)).toBe("—");
+    expect(etiquetaRol(undefined)).toBe("—");
+    expect(etiquetaRol("")).toBe("—");
   });
 });
 

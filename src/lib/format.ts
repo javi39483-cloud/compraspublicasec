@@ -74,6 +74,63 @@ export function etiquetaMetodo(metodo: string | null | undefined): string {
   return etiqueta ?? metodo.trim();
 }
 
+const ETIQUETAS_CATEGORIA: Readonly<Record<string, string>> = {
+  goods: "Bienes",
+  works: "Obras",
+  services: "Servicios",
+};
+
+/**
+ * Etiqueta en español de la categoría principal OCDS
+ * (`goods`/`works`/`services`). Normaliza caso/espacios/tildes;
+ * desconocida → texto original recortado; null/vacío → `"—"`.
+ */
+export function etiquetaCategoria(codigo: string | null | undefined): string {
+  if (codigo == null || codigo.trim() === "") return "—";
+  const etiqueta = ETIQUETAS_CATEGORIA[claveMetodo(codigo)];
+  return etiqueta ?? codigo.trim();
+}
+
+const ETIQUETAS_ESTADO_CONTRATO: Readonly<Record<string, string>> = {
+  terminated: "Terminado",
+  active: "Activo",
+  cancelled: "Cancelado",
+  pending: "Pendiente",
+};
+
+/**
+ * Etiqueta en español del estado de un contrato OCDS
+ * (`terminated`/`active`/`cancelled`/`pending`). Normaliza
+ * caso/espacios/tildes; desconocido → texto original recortado;
+ * null/vacío → `"—"`.
+ */
+export function etiquetaEstadoContrato(
+  estado: string | null | undefined,
+): string {
+  if (estado == null || estado.trim() === "") return "—";
+  const etiqueta = ETIQUETAS_ESTADO_CONTRATO[claveMetodo(estado)];
+  return etiqueta ?? estado.trim();
+}
+
+const ETIQUETAS_ROL: Readonly<Record<string, string>> = {
+  tenderer: "Oferente",
+  supplier: "Proveedor adjudicado",
+  buyer: "Entidad contratante",
+  procuringentity: "Entidad contratante",
+  funder: "Financiador",
+};
+
+/**
+ * Etiqueta en español de un rol de parte OCDS. Normaliza
+ * caso/espacios/tildes; desconocido → texto original recortado;
+ * null/vacío → `"—"`.
+ */
+export function etiquetaRol(rol: string | null | undefined): string {
+  if (rol == null || rol.trim() === "") return "—";
+  const etiqueta = ETIQUETAS_ROL[claveMetodo(rol)];
+  return etiqueta ?? rol.trim();
+}
+
 /** Tipo visible: prefiere `tipo_proceso`; si falta, etiqueta del método. */
 export function etiquetaTipoProceso(p: {
   tipo_proceso?: string | null;

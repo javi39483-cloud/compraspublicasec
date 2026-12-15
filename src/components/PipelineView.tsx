@@ -24,8 +24,10 @@ import type {
   Attachment,
   CommandError,
   PipelineCard,
+  ProcesoResumen,
 } from "../lib/types";
 import { CLASE_BOTON_PRIMARIO, CLASE_BOTON_SECUNDARIO } from "./clases";
+import { ContractDetail } from "./ContractDetail";
 import { StateBanner, type TipoBanner } from "./StateBanner";
 
 const COLUMNAS: readonly { id: string; titulo: string }[] = [
@@ -46,14 +48,39 @@ interface AvisoModal {
   mensaje: string;
 }
 
+interface PipelineViewProps {
+  /** Navega a Revisar con el proceso (ficha completa → Analizar con IA). */
+  onAnalizarProceso?: (ocid: string) => void;
+}
+
+/** Resumen sintético desde una tarjeta (el detalle real se pide por OCID). */
+function resumenDesdeTarjeta(card: PipelineCard): ProcesoResumen {
+  return {
+    ocid: card.ocid,
+    titulo: card.titulo,
+    entidad: null,
+    metodo: null,
+    tipo_proceso: null,
+    estado: null,
+    monto_usd: card.monto_usd,
+    fecha_fin: null,
+    cpc_codes: [],
+    proveedor: null,
+    fecha: null,
+    provincia: null,
+    canton: null,
+  };
+}
+
 /**
  * Vista «Pipeline»: Kanban de 5 columnas con HTML5 drag & drop y modal de
  * edición/adjuntos por tarjeta. Todos los textos (remotos o del usuario)
  * se renderizan como texto React, nunca HTML. El modal se cierra solo con
  * Cancelar/Guardar (sin cierre al clic en el fondo: evita perder la
- * edición en curso por accidente).
+ * edición en curso por accidente). Desde el modal, «Ver ficha completa»
+ * abre la ficha del proceso a ancho completo en lugar del tablero.
  */
-export function PipelineView() {
+export function PipelineView({ onAnalizarProceso }: PipelineViewProps) {
   const [cards, setCards] = useState<PipelineCard[]>([]);
   const [cargando, setCargando] = useState(true);
   const [error, setError] = useState<CommandError | null>(null);
@@ -62,6 +89,8 @@ export function PipelineView() {
   const [moviendoId, setMoviendoId] = useState<number | null>(null);
   const [tarjetaSeleccionada, setTarjetaSeleccionada] =
     useState<PipelineCard | null>(null);
+  const [procesoSeleccionado, setProcesoSeleccionado] =
+    useState<ProcesoResumen | null>(null);
 
   async function cargar(): Promise<void> {
     setCargando(true);
@@ -135,6 +164,16 @@ export function PipelineView() {
     if (origen !== undefined) {
       void desplazarTarjeta(origen, columna);
     }
+  }
+
+  if (procesoSeleccionado !== null) {
+    return (
+      <ContractDetail
+        proceso={procesoSeleccionado}
+        onCerrar={() => setProcesoSeleccionado(null)}
+        onAnalizarProceso={onAnalizarProceso}
+      />
+    );
   }
 
   return (
@@ -240,6 +279,10 @@ export function PipelineView() {
           key={tarjetaSeleccionada.id}
           tarjeta={tarjetaSeleccionada}
           onClose={() => setTarjetaSeleccionada(null)}
+          onVerFicha={() => {
+            setProcesoSeleccionado(resumenDesdeTarjeta(tarjetaSeleccionada));
+            setTarjetaSeleccionada(null);
+          }}
           onSaved={(actualizada) => {
             setCards((prev) =>
               prev.map((c) =>
@@ -325,6 +368,8 @@ interface ModalProps {
   tarjeta: PipelineCard;
   onClose: () => void;
   onSaved: (actualizada: PipelineCard) => void;
+  /** Cierra el modal y abre la ficha completa del proceso. */
+  onVerFicha: () => void;
 }
 
 /**
@@ -333,7 +378,12 @@ interface ModalProps {
  * confirmación). Se cierra con Cancelar/Guardar, nunca con clic en el
  * fondo.
  */
-function PipelineCardModal({ tarjeta, onClose, onSaved }: ModalProps) {
+function PipelineCardModal({
+  tarjeta,
+  onClose,
+  onSaved,
+  onVerFicha,
+}: ModalProps) {
   const [titulo, setTitulo] = useState(tarjeta.titulo);
   const [montoTexto, setMontoTexto] = useState(
     tarjeta.monto_usd === null ? "" : String(tarjeta.monto_usd),
@@ -726,6 +776,14 @@ function PipelineCardModal({ tarjeta, onClose, onSaved }: ModalProps) {
           </div>
 
           <div className="mt-5 flex justify-end gap-2">
+            <button
+              type="button"
+              disabled={guardando}
+              onClick={onVerFicha}
+              className={`${CLASE_BOTON_SECUNDARIO} mr-auto ${FOCO}`}
+            >
+              Ver ficha completa
+            </button>
             <button
               type="button"
               disabled={guardando}
