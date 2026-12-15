@@ -9,7 +9,7 @@
  * ya serializado por el backend — no se parsea ningún string de error.
  */
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   isPermissionGranted,
   requestPermission,
@@ -21,6 +21,9 @@ import type {
   Attachment,
   CommandError,
   CpcSettings,
+  ExportOutcome,
+  ImportOutcome,
+  InfoLocal,
   OutcomeRevision,
   PipelineCard,
   RecordOutcome,
@@ -238,6 +241,72 @@ export async function seleccionarArchivoAdjunto(): Promise<string | null> {
         ],
       },
     ],
+  });
+  if (typeof seleccionado === "string") return seleccionado;
+  if (Array.isArray(seleccionado)) {
+    const primero: unknown = seleccionado[0];
+    return typeof primero === "string" ? primero : null;
+  }
+  return null;
+}
+
+/** Exporta el respaldo ZIP completo (BD + adjuntos) a `destino`. Arg `destino`. */
+export function exportBackup(destino: string): Promise<ExportOutcome> {
+  return invoke<ExportOutcome>("export_backup", { destino });
+}
+
+/**
+ * Importa un respaldo ZIP eligiendo `rutaZip` (JS camelCase → `ruta_zip`
+ * Rust). El backend valida y deja el respaldo EN STAGING: se aplica al
+ * reiniciar la app, nunca reemplaza la BD en uso.
+ */
+export function importBackup(rutaZip: string): Promise<ImportOutcome> {
+  return invoke<ImportOutcome>("import_backup", { rutaZip });
+}
+
+/** Datos locales actuales (carpeta, BD, conteos, tamaños). Sin argumentos. */
+export function getInfoLocal(): Promise<InfoLocal> {
+  return invoke<InfoLocal>("get_info_local");
+}
+
+/**
+ * Reinicia la app (el backend nunca retorna: al arrancar se aplica la
+ * importación pendiente, si la hay). El `await` jamás resuelve en la
+ * práctica; si el invoke rechaza, el llamador muestra el error.
+ */
+export function reiniciarApp(): Promise<never> {
+  return invoke<never>("reiniciar_app");
+}
+
+/**
+ * Selector de destino para guardar el respaldo ZIP (plugin-dialog `save()`:
+ * `save({ defaultPath, filters })` → `Promise<string | null>`, null =
+ * cancelado). Retorno defensivo como `unknown`: string → la ruta; cualquier
+ * otra cosa → null.
+ */
+export async function seleccionarDestinoRespaldo(
+  defaultPath?: string,
+): Promise<string | null> {
+  const opciones: {
+    defaultPath?: string;
+    filters: { name: string; extensions: string[] }[];
+  } = {
+    filters: [{ name: "Respaldo ZIP", extensions: ["zip"] }],
+  };
+  if (defaultPath !== undefined) opciones.defaultPath = defaultPath;
+  const seleccionado: unknown = await save(opciones);
+  return typeof seleccionado === "string" ? seleccionado : null;
+}
+
+/**
+ * Selector para elegir el ZIP de respaldo a importar (`open()` con
+ * `multiple: false` + filtro zip): string → la ruta; null u otro retorno
+ * → null (defensivo, mismo patrón que `seleccionarArchivoAdjunto`).
+ */
+export async function seleccionarArchivoRespaldo(): Promise<string | null> {
+  const seleccionado: unknown = await open({
+    multiple: false,
+    filters: [{ name: "Respaldo ZIP", extensions: ["zip"] }],
   });
   if (typeof seleccionado === "string") return seleccionado;
   if (Array.isArray(seleccionado)) {

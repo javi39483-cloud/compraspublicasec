@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
-vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), save: vi.fn() }));
 vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
 vi.mock("@tauri-apps/plugin-notification", () => ({
   isPermissionGranted: vi.fn(),
@@ -10,7 +10,7 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 }));
 
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   isPermissionGranted,
@@ -25,19 +25,26 @@ import {
   attachFile,
   checkAlerts,
   deleteAttachment,
+  exportBackup,
   getCpcSettings,
+  getInfoLocal,
   getProcess,
+  importBackup,
   listAttachments,
   moveCard,
   notificarNovedades,
   openAttachment,
+  reiniciarApp,
   searchProcesses,
   seleccionarArchivoAdjunto,
+  seleccionarArchivoRespaldo,
+  seleccionarDestinoRespaldo,
   setCpcSettings,
 } from "../lib/api";
 
 const mockInvoke = invoke as unknown as Mock;
 const mockDialogOpen = open as unknown as Mock;
+const mockDialogSave = save as unknown as Mock;
 const mockOpenUrl = openUrl as unknown as Mock;
 const mockIsPermissionGranted = isPermissionGranted as unknown as Mock;
 const mockRequestPermission = requestPermission as unknown as Mock;
@@ -46,6 +53,7 @@ const mockSendNotification = sendNotification as unknown as Mock;
 beforeEach(() => {
   mockInvoke.mockReset();
   mockDialogOpen.mockReset();
+  mockDialogSave.mockReset();
   mockOpenUrl.mockReset();
   mockIsPermissionGranted.mockReset();
   mockRequestPermission.mockReset();
@@ -342,6 +350,98 @@ describe("seleccionarArchivoAdjunto", () => {
     mockDialogOpen.mockResolvedValue({ paths: ["C:\\x.pdf"] });
 
     await expect(seleccionarArchivoAdjunto()).resolves.toBeNull();
+  });
+});
+
+describe("respaldo (export/import/info/reiniciar)", () => {
+  it("exportBackup llama a export_backup con { destino }", async () => {
+    const outcome = { adjuntos_incluidos: 2, adjuntos_omitidos: 1, tamano_zip: 1234 };
+    mockInvoke.mockResolvedValue(outcome);
+
+    const result = await exportBackup("C:\\respaldo.zip");
+
+    expect(result).toEqual(outcome);
+    expect(mockInvoke).toHaveBeenCalledWith("export_backup", {
+      destino: "C:\\respaldo.zip",
+    });
+  });
+
+  it("importBackup llama a import_backup con { rutaZip }", async () => {
+    const outcome = { creado_en: "2026-12-15T00:00:00Z", adjuntos: 2, tarjetas: 3 };
+    mockInvoke.mockResolvedValue(outcome);
+
+    const result = await importBackup("C:\\respaldo.zip");
+
+    expect(result).toEqual(outcome);
+    expect(mockInvoke).toHaveBeenCalledWith("import_backup", {
+      rutaZip: "C:\\respaldo.zip",
+    });
+  });
+
+  it("getInfoLocal llama a get_info_local sin argumentos", async () => {
+    const info = {
+      app_data: "C:\\datos",
+      ruta_bd: "C:\\datos\\licitaec.sqlite3",
+      tamano_bd_bytes: 4096,
+      tarjetas: 3,
+      adjuntos: 2,
+      tamano_adjuntos_bytes: 1024,
+    };
+    mockInvoke.mockResolvedValue(info);
+
+    const result = await getInfoLocal();
+
+    expect(result).toEqual(info);
+    expect(mockInvoke).toHaveBeenCalledWith("get_info_local");
+  });
+
+  it("reiniciarApp llama a reiniciar_app sin argumentos", async () => {
+    mockInvoke.mockResolvedValue(undefined);
+
+    await reiniciarApp();
+
+    expect(mockInvoke).toHaveBeenCalledWith("reiniciar_app");
+  });
+});
+
+describe("selectores de respaldo", () => {
+  it("seleccionarDestinoRespaldo devuelve la ruta string de save con filtros zip", async () => {
+    mockDialogSave.mockResolvedValue("C:\\respaldo.zip");
+
+    const result = await seleccionarDestinoRespaldo("licitaec-respaldo.zip");
+
+    expect(result).toBe("C:\\respaldo.zip");
+    expect(mockDialogSave).toHaveBeenCalledTimes(1);
+    expect(mockDialogSave).toHaveBeenCalledWith({
+      defaultPath: "licitaec-respaldo.zip",
+      filters: [{ name: "Respaldo ZIP", extensions: ["zip"] }],
+    });
+  });
+
+  it("seleccionarDestinoRespaldo: cancelación (null) → null sin lanzar", async () => {
+    mockDialogSave.mockResolvedValue(null);
+
+    await expect(
+      seleccionarDestinoRespaldo("licitaec-respaldo.zip"),
+    ).resolves.toBeNull();
+  });
+
+  it("seleccionarArchivoRespaldo devuelve la ruta string vía open con filtro zip", async () => {
+    mockDialogOpen.mockResolvedValue("C:\\respaldo.zip");
+
+    const result = await seleccionarArchivoRespaldo();
+
+    expect(result).toBe("C:\\respaldo.zip");
+    expect(mockDialogOpen).toHaveBeenCalledWith({
+      multiple: false,
+      filters: [{ name: "Respaldo ZIP", extensions: ["zip"] }],
+    });
+  });
+
+  it("seleccionarArchivoRespaldo: cancelación (null) → null sin lanzar", async () => {
+    mockDialogOpen.mockResolvedValue(null);
+
+    await expect(seleccionarArchivoRespaldo()).resolves.toBeNull();
   });
 });
 

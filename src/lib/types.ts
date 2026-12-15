@@ -119,6 +119,30 @@ export interface Attachment {
   tamano: number;
 }
 
+/** Respaldo exportado: adjuntos incluidos/omitidos y tamaño del ZIP. */
+export interface ExportOutcome {
+  adjuntos_incluidos: number;
+  adjuntos_omitidos: number;
+  tamano_zip: number;
+}
+
+/** Respaldo importado (validado, staged): fecha del respaldo, adjuntos y tarjetas. */
+export interface ImportOutcome {
+  creado_en: string;
+  adjuntos: number;
+  tarjetas: number;
+}
+
+/** Datos locales actuales para la vista de ajustes. */
+export interface InfoLocal {
+  app_data: string;
+  ruta_bd: string;
+  tamano_bd_bytes: number;
+  tarjetas: number;
+  adjuntos: number;
+  tamano_adjuntos_bytes: number;
+}
+
 /**
  * Error del backend ya mapeado a mensaje genérico en español.
  * `invoke` rechaza con este objeto (el backend lo serializa tal cual);

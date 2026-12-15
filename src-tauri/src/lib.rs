@@ -1,4 +1,5 @@
 pub mod alerts;
+pub mod backup;
 pub mod commands;
 pub mod cpc;
 pub mod sercop;
@@ -18,6 +19,29 @@ pub fn run() {
             // + nombre constante (ver commands::ruta_bd). Jamás proviene del
             // frontend ni de entrada remota.
             let dir = app.path().app_data_dir()?;
+            // Importación pendiente (Task 9): se aplica ANTES de abrir la
+            // BD — jamás bajo un AppState vivo (locks de archivo en
+            // Windows). Un marcador corrupto se pone en cuarentena y el
+            // arranque continúa con la información actual: una mala
+            // importación nunca impide abrir la app.
+            match backup::aplicar_pendiente(&dir) {
+                backup::ApplyResult::Aplicado => {
+                    eprintln!("[licitaec] Importación pendiente aplicada al arrancar.");
+                }
+                backup::ApplyResult::Error(mensaje) => {
+                    eprintln!(
+                        "[licitaec] Importación pendiente omitida: {mensaje} Se conserva la información actual."
+                    );
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    let cuarentena =
+                        dir.join(format!("pending-import.json.failed-{nanos}"));
+                    let _ = std::fs::rename(dir.join("pending-import.json"), &cuarentena);
+                }
+                backup::ApplyResult::Ninguno => {}
+            }
             let state = match AppState::desde_ruta_bd(&commands::ruta_bd(&dir)) {
                 Ok(s) => s,
                 Err(e) => {
@@ -46,7 +70,11 @@ pub fn run() {
             commands::attach_file,
             commands::list_attachments,
             commands::open_attachment,
-            commands::delete_attachment
+            commands::delete_attachment,
+            commands::export_backup,
+            commands::import_backup,
+            commands::get_info_local,
+            commands::reiniciar_app
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

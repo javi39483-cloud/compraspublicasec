@@ -442,6 +442,27 @@ pub fn adjuntar_archivo(
     }
 }
 
+/// Forma estricta de ruta de adjunto: EXACTAMENTE
+/// `attachments/<card_id numérico>/<nombre de archivo>` (3 componentes
+/// normales, sin `..`, raíz ni prefijo). Devuelve `(card_id, nombre)`.
+/// La comparten [`resolver_adjunto`] y la validación de respaldos
+/// (`backup`), para que ambas juzguen las rutas con la misma regla.
+pub(crate) fn forma_ruta_adjunto(ruta: &str) -> Result<(i64, String), CommandError> {
+    let rel = validar_ruta_relativa(ruta)?;
+    let mut partes: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => partes.push(os.to_string_lossy().into_owned()),
+            _ => return Err(error_ruta_adjunto()),
+        }
+    }
+    if partes.len() != 3 || partes[0] != "attachments" || partes[2].is_empty() {
+        return Err(error_ruta_adjunto());
+    }
+    let card_id: i64 = partes[1].parse().map_err(|_| error_ruta_adjunto())?;
+    Ok((card_id, partes[2].clone()))
+}
+
 /// Resuelve la ruta en disco de un adjunto YA guardado, verificando que
 /// quede dentro de `app_data/attachments/` (la ruta relativa guardada no
 /// se confía: una fila manipulada con `..`, de otra tarjeta, con forma
@@ -451,20 +472,10 @@ pub fn resolver_adjunto(app_data: &Path, attachment: &Attachment) -> Result<Path
     let no_encontrado =
         || CommandError::nuevo("INVALID_ATTACHMENT", "No se encontró el archivo guardado.");
     let rel = validar_ruta_relativa(&attachment.ruta_relativa)?;
-    // Forma estricta: EXACTAMENTE 3 componentes normales
-    // "attachments" / <card_id de ESTE adjunto> / <nombre de archivo>.
-    let mut partes: Vec<String> = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(os) => partes.push(os.to_string_lossy().into_owned()),
-            _ => return Err(error_ruta_adjunto()),
-        }
-    }
-    let forma_ok = partes.len() == 3
-        && partes[0] == "attachments"
-        && partes[1].parse::<i64>().ok() == Some(attachment.card_id)
-        && !partes[2].is_empty();
-    if !forma_ok {
+    // Forma estricta (misma regla que el respaldo): el card_id de la ruta
+    // debe ser el de ESTE adjunto.
+    let (card_de_la_ruta, _nombre) = forma_ruta_adjunto(&attachment.ruta_relativa)?;
+    if card_de_la_ruta != attachment.card_id {
         return Err(error_ruta_adjunto());
     }
     let base = app_data.join("attachments");
@@ -779,6 +790,111 @@ pub fn delete_attachment(
     }
     con_store(&state, |s| s.delete_attachment(attachment_id))?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Respaldos locales (Task 9): exportar / importar (staging) / info / reiniciar
+// ---------------------------------------------------------------------------
+
+/// Información local para la vista de ajustes (rutas y tamaños del disco del
+/// usuario; nunca sale de la app: solo se muestra en la propia UI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InfoLocal {
+    pub app_data: String,
+    pub ruta_bd: String,
+    pub tamano_bd_bytes: u64,
+    pub tarjetas: usize,
+    pub adjuntos: usize,
+    pub tamano_adjuntos_bytes: u64,
+}
+
+/// Suma los tamaños de archivos regulares bajo `app_data/attachments/`
+/// (recorrido iterativo; los enlaces simbólicos NO se siguen y no cuentan;
+/// tope de 100k entradas visitadas por sanidad).
+fn tamano_adjuntos(app_data: &Path) -> u64 {
+    let raiz = app_data.join("attachments");
+    let mut total: u64 = 0;
+    let mut visitadas: usize = 0;
+    let mut pila: Vec<PathBuf> = vec![raiz];
+    while let Some(dir) = pila.pop() {
+        let Ok(entradas) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entrada in entradas.flatten() {
+            visitadas += 1;
+            if visitadas > 100_000 {
+                return total;
+            }
+            let ruta = entrada.path();
+            let Ok(meta) = fs::symlink_metadata(&ruta) else {
+                continue;
+            };
+            let tipo = meta.file_type();
+            if tipo.is_dir() {
+                pila.push(ruta);
+            } else if tipo.is_file() {
+                total += meta.len();
+            }
+            // Symlinks y otros tipos: se ignoran (no se siguen).
+        }
+    }
+    total
+}
+
+/// Exporta un respaldo ZIP completo. El lock del store se mantiene durante
+/// TODO el export (incluida la escritura del ZIP): el snapshot se toma con
+/// `VACUUM INTO` dentro del lock, así ningún cambio concurrente se cuela.
+#[tauri::command]
+pub fn export_backup(
+    state: State<'_, AppState>,
+    destino: String,
+) -> Result<crate::backup::ExportOutcome, CommandError> {
+    let destino_zip = PathBuf::from(&destino);
+    let app_data = state.app_data.clone();
+    let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+    crate::backup::exportar(&store, &app_data, &destino_zip)
+}
+
+/// Importa un respaldo ZIP: valida hashes/contenido y lo deja EN STAGING;
+/// se aplica al próximo arranque (nunca se reemplaza la BD viva). Por eso
+/// NO necesita el lock del store.
+#[tauri::command]
+pub fn import_backup(
+    state: State<'_, AppState>,
+    ruta_zip: String,
+) -> Result<crate::backup::ImportOutcome, CommandError> {
+    crate::backup::validar_e_instalar_staging(Path::new(&ruta_zip), &state.app_data)
+}
+
+/// Datos locales actuales (carpeta, BD, conteos y tamaños) para ajustes.
+#[tauri::command]
+pub fn get_info_local(state: State<'_, AppState>) -> Result<InfoLocal, CommandError> {
+    let (tarjetas, adjuntos) = {
+        let store = state.store.lock().unwrap_or_else(|e| e.into_inner());
+        let tarjetas = store.list_cards().map_err(error_store_para_frontend)?.len();
+        let adjuntos = store
+            .list_all_attachments()
+            .map_err(error_store_para_frontend)?
+            .len();
+        (tarjetas, adjuntos)
+    };
+    let ruta = ruta_bd(&state.app_data);
+    let tamano_bd_bytes = fs::metadata(&ruta).map(|m| m.len()).unwrap_or(0);
+    Ok(InfoLocal {
+        app_data: state.app_data.to_string_lossy().into_owned(),
+        ruta_bd: ruta.to_string_lossy().into_owned(),
+        tamano_bd_bytes,
+        tarjetas,
+        adjuntos,
+        tamano_adjuntos_bytes: tamano_adjuntos(&state.app_data),
+    })
+}
+
+/// Reinicia la app (nunca retorna): al arrancar, el setup aplica la
+/// importación pendiente si existe.
+#[tauri::command]
+pub fn reiniciar_app(app: tauri::AppHandle) {
+    app.restart()
 }
 
 #[cfg(test)]

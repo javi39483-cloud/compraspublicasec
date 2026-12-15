@@ -9,6 +9,7 @@
     "notification:allow-request-permission",
     "notification:allow-notify",
     "dialog:allow-open",
+    "dialog:allow-save",
     {
       "identifier": "opener:allow-open-url",
       "allow": [{ "url": "https://portal.compraspublicas.gob.ec/*" }]

@@ -354,6 +354,29 @@ impl Store {
         Ok(out)
     }
 
+    /// Copia exacta de la BD en `destino` vía `VACUUM INTO` (el destino no
+    /// debe existir; SQLite falla si ya existe).
+    pub fn vacuum_into(&self, destino: &Path) -> Result<(), StoreError> {
+        self.conn.execute(
+            "VACUUM INTO ?1",
+            params![destino.to_string_lossy().into_owned()],
+        )?;
+        Ok(())
+    }
+
+    /// Todos los adjuntos, ordenados por `card_id, id`.
+    pub fn list_all_attachments(&self) -> Result<Vec<Attachment>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, card_id, nombre_local, ruta_relativa, tamano FROM attachments ORDER BY card_id ASC, id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(attachment_desde_fila(row)?);
+        }
+        Ok(out)
+    }
+
     /// Devuelve el adjunto por id, o `None` si no existe la fila.
     pub fn get_attachment(&self, id: i64) -> Result<Option<Attachment>, StoreError> {
         let mut stmt = self.conn.prepare(
@@ -585,6 +608,23 @@ mod tests {
 
         // delete de id inexistente (ya borrado) → false.
         assert!(!store.delete_attachment(att.id).unwrap());
+    }
+
+    #[test]
+    fn vacuum_into_crea_copia_con_tarjeta() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_en(&ruta_temp(&dir)).unwrap();
+        store
+            .create_card("OCID-VAC", "Titulo copia", None, "interesado", "", "")
+            .unwrap();
+        let destino = dir.path().join("copia.sqlite3");
+        store.vacuum_into(&destino).unwrap();
+        let copia = Store::open_en(&destino).unwrap();
+        let cards = copia.list_cards().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].titulo, "Titulo copia");
+        // list_all_attachments vacío en una BD sin adjuntos.
+        assert!(copia.list_all_attachments().unwrap().is_empty());
     }
 
     #[test]
