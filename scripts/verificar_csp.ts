@@ -15,12 +15,12 @@
 // el backend) y `object-src` admite `'self' blob:` para incrustar el PDF
 // en un `<object>` desde un Blob local. Nada remoto nuevo entra por ahí.
 export const CSP_PROD_TEXTO =
-  "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; object-src 'self' blob:; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; object-src 'self' blob:; frame-src 'self' blob:; base-uri 'self'; form-action 'self'";
 
 // Desarrollo: idéntica a producción EXCEPTO el preámbulo inline de Vite
 // ('unsafe-inline' en script-src) y el HMR (ws/http en localhost:1420).
 export const CSP_DEV_TEXTO =
-  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 http://localhost:1420; object-src 'self' blob:; base-uri 'self'; form-action 'self'";
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self'; style-src-attr 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 http://localhost:1420; object-src 'self' blob:; frame-src 'self' blob:; base-uri 'self'; form-action 'self'";
 
 /** Normaliza una política CSP: directiva → conjunto de fuentes (minúsculas). */
 export function normalizarCsp(texto: string): Map<string, Set<string>> {

@@ -2,23 +2,16 @@ import { describe, expect, it } from "vitest";
 import {
   coincideEstado,
   coincidePalabraClave,
+  coincideTerminoNic,
   compararPrecios,
   construirParams,
   esTerminoCpc,
-  filtrarInfimas,
-  hayFiltrosCliente,
-  isoLocal,
-  isoLocalDiasAtras,
+  filtrarNecesidades,
   normalizarClave,
-  ordenarInfimas,
   paginarEntradas,
   parsePaginaDestino,
   primerProductoCoincidente,
   resumenComparacionContrato,
-  tipoParaSegmentoInfimas,
-  TIPO_CATALOGO_DIRECTA,
-  type FiltrosInfimas,
-  type ItemInfima,
 } from "../lib/searchFilters";
 
 describe("construirParams", () => {
@@ -131,62 +124,6 @@ describe("paginarEntradas", () => {
       total_paginas: 4,
     });
     expect(items[0]).toBe(1);
-  });
-});
-
-describe("tipoParaSegmentoInfimas (type de servidor por segmento)", () => {
-  it("infimas sin tipo elegido ⇒ undefined (SIN default «Contratacion directa»: verificado en vivo que filtraba casi todo)", () => {
-    expect(tipoParaSegmentoInfimas("infimas", "")).toBeUndefined();
-    expect(tipoParaSegmentoInfimas("infimas", "   ")).toBeUndefined();
-  });
-
-  it("infimas con tipo elegido lo usa recortado", () => {
-    expect(tipoParaSegmentoInfimas("infimas", "Bienes y Servicios únicos")).toBe(
-      "Bienes y Servicios únicos",
-    );
-    expect(tipoParaSegmentoInfimas("infimas", "  Contratacion directa ")).toBe(
-      "Contratacion directa",
-    );
-  });
-
-  it("catalogo ⇒ siempre el tipo fijo, ignore lo elegido", () => {
-    expect(TIPO_CATALOGO_DIRECTA).toBe("Catálogo electrónico - Compra directa");
-    expect(tipoParaSegmentoInfimas("catalogo", "")).toBe(TIPO_CATALOGO_DIRECTA);
-    expect(tipoParaSegmentoInfimas("catalogo", "Contratacion directa")).toBe(
-      TIPO_CATALOGO_DIRECTA,
-    );
-  });
-
-  it("todas sin tipo ⇒ undefined (sin filtro type); con tipo ⇒ recortado", () => {
-    expect(tipoParaSegmentoInfimas("todas", "")).toBeUndefined();
-    expect(tipoParaSegmentoInfimas("todas", "  ")).toBeUndefined();
-    expect(tipoParaSegmentoInfimas("todas", " Contratacion directa ")).toBe(
-      "Contratacion directa",
-    );
-  });
-
-  it("integrado con construirParams: infimas sin tipo ⇒ tipo undefined; con tipo elegido lo pasa", () => {
-    const base = { ano: "2026", texto: "", entidad: "", proveedor: "", metodo: "direct" };
-    const infimas = construirParams(
-      { ...base, tipo: tipoParaSegmentoInfimas("infimas", "") ?? "" },
-      1,
-    );
-    expect(infimas?.metodo).toBe("direct");
-    expect(infimas?.tipo).toBeUndefined();
-    const infimasConTipo = construirParams(
-      {
-        ...base,
-        tipo: tipoParaSegmentoInfimas("infimas", "Bienes y Servicios únicos") ?? "",
-      },
-      1,
-    );
-    expect(infimasConTipo?.tipo).toBe("Bienes y Servicios únicos");
-    const todas = construirParams(
-      { ...base, tipo: tipoParaSegmentoInfimas("todas", "") ?? "" },
-      1,
-    );
-    expect(todas?.metodo).toBe("direct");
-    expect(todas?.tipo).toBeUndefined();
   });
 });
 
@@ -437,175 +374,82 @@ describe("parsePaginaDestino", () => {
   });
 });
 
-describe("filtrarInfimas / ordenarInfimas (filtros cliente de Ínfimas)", () => {
-  const items: ItemInfima[] = [
-    {
-      ocid: "ocid-1",
-      provincia: "PICHINCHA",
-      canton: "QUITO",
-      fecha: "2026-02-04T00:00:00-05:00",
-      monto_usd: 100,
-    },
-    {
-      ocid: "ocid-2",
-      provincia: "PICHINCHA",
-      canton: "RUMIÑAHUI",
-      fecha: "2026-02-10T00:00:00-05:00",
-      monto_usd: 50,
-    },
-    {
-      ocid: "ocid-3",
-      provincia: "GUAYAS",
-      canton: "GUAYAQUIL",
-      fecha: "2026-01-15T00:00:00-05:00",
-      monto_usd: 200,
-    },
-    { ocid: "ocid-4", provincia: null, canton: null, fecha: null, monto_usd: null },
-  ];
 
-  const sinFiltros: FiltrosInfimas = {
+describe("filtrarNecesidades / coincideTerminoNic", () => {
+  const nic = (parcial: Partial<{
+    codigo: string; descripcion: string | null; entidad: string | null;
+    provincia: string | null; canton: string | null;
+    tipo_necesidad: string | null; estado: string | null;
+  }>) => ({
+    codigo: "NIC-000",
+    tipo_necesidad: null,
+    fecha_publicacion: null,
+    provincia: null,
+    canton: null,
+    descripcion: null,
+    estado: null,
+    fecha_limite_proformas: null,
+    entidad: null,
+    direccion_entrega: null,
+    contacto: null,
+    url_detalle: null,
+    ...parcial,
+  });
+
+  const filas = [
+    nic({
+      codigo: "NIC-0968503790001-2026-12345",
+      descripcion: "SERVICIO DE LIMPIEZA",
+      entidad: "HOSPITAL DAULE",
+      provincia: "GUAYAS",
+      canton: "DAULE",
+      tipo_necesidad: "Ínfimas Cuantías",
+      estado: "En Curso",
+    }),
+    nic({
+      codigo: "NIC-0360007320001-2021-40107",
+      descripcion: "ADQUISICION DE MEDICAMENTOS",
+      entidad: "HOSPITAL AZOGUES",
+      provincia: "CAÑAR",
+      canton: "AZOGUES",
+      tipo_necesidad: "Contratación",
+      estado: "Finalizada",
+    }),
+  ];
+  const sinFiltros = {
+    termino: "",
     provincia: "",
     canton: "",
-    fechaDesde: "",
-    fechaHasta: "",
-    montoMin: "",
-    montoMax: "",
+    entidad: "",
+    estado: "todos",
   };
 
-  const ocids = (lista: readonly ItemInfima[]): string[] =>
-    lista.map((i) => i.ocid);
-
-  it("sin filtros devuelve todo (incluido el ítem sin datos)", () => {
-    expect(ocids(filtrarInfimas(items, sinFiltros))).toEqual([
-      "ocid-1",
-      "ocid-2",
-      "ocid-3",
-      "ocid-4",
-    ]);
-    expect(hayFiltrosCliente(sinFiltros)).toBe(false);
+  it("el término coincide en cualquier campo, sin tildes ni caso", () => {
+    expect(coincideTerminoNic(filas[0]!, "daule")).toBe(true);
+    expect(coincideTerminoNic(filas[0]!, "limpieza")).toBe(true);
+    expect(coincideTerminoNic(filas[0]!, "nic-0968")).toBe(true);
+    expect(coincideTerminoNic(filas[0]!, "cuantias")).toBe(true);
+    expect(coincideTerminoNic(filas[1]!, "contratacion")).toBe(true);
+    expect(coincideTerminoNic(filas[0]!, "azogues")).toBe(false);
+    expect(coincideTerminoNic(filas[0]!, "")).toBe(true);
   });
 
-  it("provincia y cantón exactos (sin distinguir caso: dataset «Pichincha» vs API «PICHINCHA»)", () => {
+  it("filtra por término + provincia/cantón + entidad + estado combinados", () => {
+    expect(filtrarNecesidades(filas, sinFiltros)).toHaveLength(2);
     expect(
-      ocids(filtrarInfimas(items, { ...sinFiltros, provincia: "pichincha" })),
-    ).toEqual(["ocid-1", "ocid-2"]);
+      filtrarNecesidades(filas, { ...sinFiltros, termino: "medicamentos" }).map((n) => n.codigo),
+    ).toEqual(["NIC-0360007320001-2021-40107"]);
     expect(
-      ocids(filtrarInfimas(items, { ...sinFiltros, canton: "guayaquil" })),
-    ).toEqual(["ocid-3"]);
-
+      filtrarNecesidades(filas, { ...sinFiltros, provincia: "cañar" }).map((n) => n.codigo),
+    ).toEqual(["NIC-0360007320001-2021-40107"]);
     expect(
-      ocids(filtrarInfimas(items, { ...sinFiltros, provincia: "GUAYAS" })),
-    ).toEqual(["ocid-3"]);
+      filtrarNecesidades(filas, { ...sinFiltros, entidad: "hospital daule" }).map((n) => n.codigo),
+    ).toEqual(["NIC-0968503790001-2026-12345"]);
     expect(
-      ocids(
-        filtrarInfimas(items, {
-          ...sinFiltros,
-          provincia: "PICHINCHA",
-          canton: "QUITO",
-        }),
-      ),
-    ).toEqual(["ocid-1"]);
-    expect(hayFiltrosCliente({ ...sinFiltros, provincia: "GUAYAS" })).toBe(true);
-  });
-
-  it("rango de fechas compara el día ISO (bordes inclusivos); sin fecha queda fuera", () => {
+      filtrarNecesidades(filas, { ...sinFiltros, estado: "En Curso" }).map((n) => n.codigo),
+    ).toEqual(["NIC-0968503790001-2026-12345"]);
     expect(
-      ocids(
-        filtrarInfimas(items, {
-          ...sinFiltros,
-          fechaDesde: "2026-02-04",
-          fechaHasta: "2026-02-04",
-        }),
-      ),
-    ).toEqual(["ocid-1"]);
-    expect(
-      ocids(filtrarInfimas(items, { ...sinFiltros, fechaDesde: "2026-02-05" })),
-    ).toEqual(["ocid-2"]);
-    expect(
-      ocids(filtrarInfimas(items, { ...sinFiltros, fechaHasta: "2026-01-31" })),
-    ).toEqual(["ocid-3"]);
-  });
-
-  it("rango de montos inclusivo; monto nulo fuera; texto inválido se ignora", () => {
-    expect(
-      ocids(
-        filtrarInfimas(items, { ...sinFiltros, montoMin: "100", montoMax: "200" }),
-      ),
-    ).toEqual(["ocid-1", "ocid-3"]);
-    expect(
-      ocids(filtrarInfimas(items, { ...sinFiltros, montoMax: "60" })),
-    ).toEqual(["ocid-2"]);
-    // Texto no numérico: no se aplica el filtro (no excluye todo).
-    expect(
-      ocids(filtrarInfimas(items, { ...sinFiltros, montoMin: "abc" })),
-    ).toEqual(["ocid-1", "ocid-2", "ocid-3", "ocid-4"]);
-    expect(hayFiltrosCliente({ ...sinFiltros, montoMin: "abc" })).toBe(false);
-    expect(hayFiltrosCliente({ ...sinFiltros, montoMin: "10" })).toBe(true);
-  });
-
-  it("excluirCatalogo quita ítems CE-/catálogo; sin la bandera quedan", () => {
-    const mixtos: ItemInfima[] = [
-      ...items,
-      {
-        ocid: "CE-20260002969199-2455",
-        provincia: "PICHINCHA",
-        canton: "QUITO",
-        fecha: "2026-02-05T00:00:00-05:00",
-        monto_usd: 10,
-      },
-      {
-        ocid: "ocid-5",
-        tipo_proceso: "Catálogo electrónico - Compra directa",
-        provincia: "PICHINCHA",
-        canton: "QUITO",
-        fecha: "2026-02-05T00:00:00-05:00",
-        monto_usd: 10,
-      },
-    ];
-    expect(ocids(filtrarInfimas(mixtos, sinFiltros, true))).toEqual([
-      "ocid-1",
-      "ocid-2",
-      "ocid-3",
-      "ocid-4",
-    ]);
-    expect(ocids(filtrarInfimas(mixtos, sinFiltros, false))).toContain(
-      "CE-20260002969199-2455",
-    );
-    expect(ocids(filtrarInfimas(mixtos, sinFiltros))).toContain("ocid-5");
-  });
-
-  it("ordenar: recientes/antiguas y montos, nulos al final, sin mutar", () => {
-    expect(ocids(ordenarInfimas(items, "recientes"))).toEqual([
-      "ocid-2",
-      "ocid-1",
-      "ocid-3",
-      "ocid-4",
-    ]);
-    expect(ocids(ordenarInfimas(items, "antiguas"))).toEqual([
-      "ocid-3",
-      "ocid-1",
-      "ocid-2",
-      "ocid-4",
-    ]);
-    expect(ocids(ordenarInfimas(items, "menorMonto"))).toEqual([
-      "ocid-2",
-      "ocid-1",
-      "ocid-3",
-      "ocid-4",
-    ]);
-    expect(ocids(ordenarInfimas(items, "mayorMonto"))).toEqual([
-      "ocid-3",
-      "ocid-1",
-      "ocid-2",
-      "ocid-4",
-    ]);
-    // La entrada no se muta.
-    expect(items[0]?.ocid).toBe("ocid-1");
-  });
-
-  it("isoLocal e isoLocalDiasAtras usan partes locales y cruzan el año", () => {
-    expect(isoLocal(new Date(2026, 1, 4, 23, 59))).toBe("2026-02-04");
-    expect(isoLocalDiasAtras(new Date(2026, 0, 10), 14)).toBe("2025-12-27");
-    expect(isoLocalDiasAtras(new Date(2026, 11, 15), 14)).toBe("2026-12-01");
+      filtrarNecesidades(filas, { ...sinFiltros, termino: "hospital", provincia: "GUAYAS" }).map((n) => n.codigo),
+    ).toEqual(["NIC-0968503790001-2026-12345"]);
   });
 });

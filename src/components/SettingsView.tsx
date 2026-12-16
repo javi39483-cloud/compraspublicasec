@@ -5,6 +5,7 @@ import {
   getCpcSettings,
   getInfoLocal,
   guardarIaRemota,
+  iaRemotaPresenteIncompleta,
   importBackup,
   leerIaRemota,
   PRESETS_IA,
@@ -454,6 +455,14 @@ export function SettingsView() {
             al usarla, el texto del documento sale hacia ese proveedor.
             Sin API remota se usa Ollama local o el análisis extractivo.
           </p>
+          {iaRemotaPresenteIncompleta() && !iaGuardada ? (
+            <div className="mt-3">
+              <StateBanner
+                tipo="aviso"
+                mensaje="Configuración de API incompleta: revisa URL, clave y modelo."
+              />
+            </div>
+          ) : null}
           {errorIa !== null ? (
             <div className="mt-3">
               <StateBanner tipo="error" mensaje={errorIa} />

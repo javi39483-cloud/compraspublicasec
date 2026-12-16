@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   aCommandError,
+  abrirEnlace,
   analizarDocumentoRemoto,
   leerIaRemota,
   previsualizarDocumento,
@@ -61,12 +62,6 @@ export function VistaPreviaDocumento({
   );
   const [urlPdf, setUrlPdf] = useState<string | null>(null);
   const seqRef = useRef(0);
-  const [pantallaChica] = useState<boolean>(
-    () =>
-      typeof window !== "undefined" &&
-      typeof window.matchMedia === "function" &&
-      window.matchMedia("(max-width: 767px)").matches,
-  );
 
   const abierto = doc !== null;
   const nombreDoc = doc?.nombre ?? "";
@@ -121,6 +116,18 @@ export function VistaPreviaDocumento({
 
   if (!abierto) return null;
 
+  async function abrirEnNavegador(): Promise<void> {
+    try {
+      await abrirEnlace(urlDoc);
+    } catch {
+      setErrorVista({
+        codigo: "ERROR",
+        mensaje:
+          "No se pudo abrir el documento en el navegador. Ábrelo desde tu navegador con el botón Descargar.",
+      });
+    }
+  }
+
   async function analizar(): Promise<void> {
     if (analizando) return;
     setAnalizando(true);
@@ -147,9 +154,11 @@ export function VistaPreviaDocumento({
     }
   }
 
+  // El texto va SIEMPRE abierto cuando existe: en visores sin PDF
+  // incrustable (WebView2/Android) el contenido sigue disponible.
   const textoBloque =
     vista?.texto != null && vista.texto !== "" ? (
-      <details open={pantallaChica || vista.pdf_base64 == null}>
+      <details open>
         <summary className="cursor-pointer text-sm font-medium text-slate-700">
           Texto extraído
           {vista.texto_truncado ? " (recortado)" : ""}
@@ -194,29 +203,33 @@ export function VistaPreviaDocumento({
           ) : errorVista !== null ? (
             <div className="flex flex-col gap-3">
               <StateBanner tipo="error" mensaje={errorVista.mensaje} />
-              <button
-                type="button"
-                onClick={() => onDescargar(urlDoc)}
-                className={`${CLASE_BOTON_SECUNDARIO} self-start`}
-              >
-                Descargar documento
-              </button>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => onDescargar(urlDoc)}
+                  className={`${CLASE_BOTON_SECUNDARIO} self-start`}
+                >
+                  Descargar documento
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void abrirEnNavegador()}
+                  className={`${CLASE_BOTON_SECUNDARIO} self-start`}
+                >
+                  Abrir en el navegador
+                </button>
+              </div>
             </div>
           ) : vista !== null ? (
             <div className="flex flex-col gap-3">
               {urlPdf !== null ? (
                 <>
-                  <object
-                    data={urlPdf}
-                    type="application/pdf"
+                  <iframe
+                    src={urlPdf}
+                    title={nombreDoc}
                     style={{ minHeight: "55vh" }}
                     className="h-[62vh] w-full rounded-md border border-slate-200"
-                  >
-                    <p className="text-sm text-slate-600">
-                      Tu visor no pudo incrustar el PDF. Usa «Texto
-                      extraído» o descarga el archivo.
-                    </p>
-                  </object>
+                  />
                   {textoBloque}
                 </>
               ) : vista.imagen_data_url != null ? (
@@ -264,6 +277,13 @@ export function VistaPreviaDocumento({
             className={CLASE_BOTON_SECUNDARIO}
           >
             Descargar
+          </button>
+          <button
+            type="button"
+            onClick={() => void abrirEnNavegador()}
+            className={CLASE_BOTON_SECUNDARIO}
+          >
+            Abrir en el navegador
           </button>
           <button
             type="button"

@@ -540,6 +540,26 @@ export function leerIaRemota(
 }
 
 /**
+ * ¿Hay una configuración de IA remota PARCIAL guardada (alguna de las
+ * claves no vacía pero `leerIaRemota()` devuelve `null` por faltar otra)?
+ * Para avisar en vez de fallar en silencio. Nunca lanza.
+ */
+export function iaRemotaPresenteIncompleta(
+  almacen?: AlmacenamientoSimple | null,
+): boolean {
+  if (leerIaRemota(almacen) !== null) return false;
+  const store = almacen === undefined ? almacenPorDefecto() : almacen;
+  if (store === null) return false;
+  try {
+    return [CLAVES_IA.base, CLAVES_IA.clave, CLAVES_IA.modelo].some(
+      (k) => (store.getItem(k) ?? "").trim() !== "",
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Guarda (o limpia con `null`) la configuración de IA remota en este
  * equipo. La clave solo vive en el almacenamiento local del webview:
  * nunca entra al respaldo ZIP. Nunca lanza.

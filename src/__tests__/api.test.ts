@@ -31,6 +31,7 @@ import {
   buscarInfimasSoce,
   buscarNecesidadesSoce,
   guardarIaRemota,
+  iaRemotaPresenteIncompleta,
   leerIaRemota,
   PRESETS_IA,
   previsualizarDocumento,
@@ -1126,6 +1127,22 @@ describe("IA remota (almacenamiento, presets y wrappers)", () => {
     store.setItem("compraspublicasec.ia.clave", "sk-x");
     expect(leerIaRemota(store)).toBeNull();
     expect(leerIaRemota(null)).toBeNull();
+  });
+
+  it("iaRemotaPresenteIncompleta detecta guardado parcial con storage inyectado", () => {
+    const store = almacenFalso();
+    expect(iaRemotaPresenteIncompleta(store)).toBe(false);
+    store.setItem("compraspublicasec.ia.clave", "sk-x");
+    expect(iaRemotaPresenteIncompleta(store)).toBe(true);
+    store.setItem("compraspublicasec.ia.base", "https://api.example.com/v1");
+    expect(leerIaRemota(store)).toBeNull();
+    expect(iaRemotaPresenteIncompleta(store)).toBe(true);
+    guardarIaRemota(
+      { base_url: "https://api.example.com/v1", api_key: "sk-x", modelo: "m1" },
+      store,
+    );
+    expect(iaRemotaPresenteIncompleta(store)).toBe(false);
+    expect(iaRemotaPresenteIncompleta(null)).toBe(false);
   });
 
   it("PRESETS_IA trae las URLs exactas de los proveedores", () => {

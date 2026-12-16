@@ -7,6 +7,7 @@ import {
   detectarIA,
   eliminarDocumentoAnalisis,
   eliminarDocumentoLegal,
+  iaRemotaPresenteIncompleta,
   leerIaRemota,
   listarDocumentosAnalisis,
   listarDocumentosLegales,
@@ -419,6 +420,11 @@ export function RevisarView({ initialCodigoProceso }: RevisarViewProps) {
               <p className="mt-1 text-xs text-slate-500">
                 Se usará tu API remota ({iaRemotaActual.modelo}); el campo
                 de modelo local se ignora.
+              </p>
+            ) : iaRemotaPresenteIncompleta() ? (
+              <p className="mt-1 text-xs text-slate-500">
+                Configuración de API incompleta: revisa URL, clave y modelo
+                en Ajustes.
               </p>
             ) : null}
           </div>

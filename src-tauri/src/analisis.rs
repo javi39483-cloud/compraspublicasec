@@ -80,13 +80,6 @@ fn error_local() -> CommandError {
     err("LOCAL_ERROR", "Error al guardar o leer los datos locales.")
 }
 
-fn error_ia() -> CommandError {
-    err(
-        "IA_ERROR",
-        "No se pudo contactar el modelo de IA local. Revisa que Ollama esté ejecutándose.",
-    )
-}
-
 fn error_respuesta_ia() -> CommandError {
     err(
         "INVALID_RESPONSE",
@@ -1635,6 +1628,19 @@ pub async fn probar_ia_remota(cfg: &IaRemotaConfig) -> Result<String, CommandErr
     Err(error_ia_remota())
 }
 
+/// Fallback extractivo compartido: resumen básico + prefijo del proceso
+/// y comparación calculada cuando hay contexto. Es la salida honesta sin
+/// IA (Ollama ausente/caído): jamás un error de conexión disfrazado.
+fn extractivo_con_contexto(texto: &str, contexto: &Option<ContextoProceso>) -> AnalisisIA {
+    let mut basico = resumen_basico(texto);
+    if let Some(ctx) = contexto {
+        basico.con_contexto_proceso = true;
+        basico.comparacion_contrato = ctx.comparacion.clone();
+        basico.resumen = truncar_en(&format!("{}{}", ctx.prefijo, basico.resumen), 1000);
+    }
+    basico
+}
+
 /// Núcleo de análisis compartido (documento local y pliego completo):
 /// elige el modelo efectivo, llama a Ollama en `ollama_base` y, sin modelo
 /// disponible, degrada al resumen extractivo con el prefijo del proceso
@@ -1669,15 +1675,7 @@ async fn analizar_texto(
     };
 
     let resultado = match modelo_efectivo {
-        None => {
-            let mut basico = resumen_basico(texto);
-            if let Some(ctx) = &contexto {
-                basico.con_contexto_proceso = true;
-                basico.comparacion_contrato = ctx.comparacion.clone();
-                basico.resumen = truncar_en(&format!("{}{}", ctx.prefijo, basico.resumen), 1000);
-            }
-            basico
-        }
+        None => extractivo_con_contexto(texto, &contexto),
         Some(modelo_usado) => {
             let (instruccion_sistema, contenido_usuario) =
                 construir_prompt(texto, &pasajes, contexto.as_ref());
@@ -1695,21 +1693,33 @@ async fn analizar_texto(
                     }
                 ]
             });
-            let cliente = reqwest::Client::builder()
+            // Modo local (sin remota): cualquier falla de transporte o
+            // HTTP de Ollama degrada al extractivo — jamás el error
+            // «contactar el modelo local» como resultado del análisis.
+            let cliente = match reqwest::Client::builder()
                 .timeout(Duration::from_secs(90))
                 .build()
-                .map_err(|_| error_ia())?;
+            {
+                Ok(c) => c,
+                Err(_) => return Ok(extractivo_con_contexto(texto, &contexto)),
+            };
             let base_limpia = ollama_base.trim_end_matches('/');
-            let cuerpo_texto = serde_json::to_string(&cuerpo).map_err(|_| error_ia())?;
-            let respuesta = cliente
+            let cuerpo_texto = match serde_json::to_string(&cuerpo) {
+                Ok(ct) => ct,
+                Err(_) => return Ok(extractivo_con_contexto(texto, &contexto)),
+            };
+            let respuesta = match cliente
                 .post(format!("{base_limpia}/api/chat"))
                 .header("content-type", "application/json")
                 .body(cuerpo_texto)
                 .send()
                 .await
-                .map_err(|_| error_ia())?;
+            {
+                Ok(r) => r,
+                Err(_) => return Ok(extractivo_con_contexto(texto, &contexto)),
+            };
             if !respuesta.status().is_success() {
-                return Err(error_ia());
+                return Ok(extractivo_con_contexto(texto, &contexto));
             }
             let texto_respuesta = respuesta.text().await.map_err(|_| error_respuesta_ia())?;
             let valor: serde_json::Value =
@@ -2393,7 +2403,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn analizar_chat_500_es_ia_error() {
+    async fn analizar_chat_500_cae_a_extractivo_sin_error() {
         let dir = dir_temporal();
         let (app_data, id) = sembrar_app(&dir);
         let server = MockServer::start().await;
@@ -2409,10 +2419,13 @@ mod tests {
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-        let err = analizar_en(&app_data, &id, None, None, None, &server.uri(), None)
+        // Sin remota y con Ollama caído: extractivo honesto, jamás el
+        // error «contactar el modelo local» como resultado.
+        let analisis = analizar_en(&app_data, &id, None, None, None, &server.uri(), None)
             .await
-            .unwrap_err();
-        assert_eq!(err.codigo, "IA_ERROR");
+            .expect("sin remota, un 500 de Ollama degrada a extractivo");
+        assert_eq!(analisis.modelo, "extractivo (sin IA)");
+        assert!(!analisis.resumen.is_empty());
     }
 
     #[tokio::test]

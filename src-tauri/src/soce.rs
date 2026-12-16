@@ -1518,7 +1518,9 @@ pub struct InfimaSoce {
 }
 
 /// Criterios de búsqueda IC (argumento del comando). Todos opcionales:
-/// el backend no busca si factura, CPC y objeto vienen vacíos.
+/// el backend no busca si factura, CPC, objeto y entidad vienen vacíos.
+/// `fecha_desde`/`fecha_hasta` en `yyyy-MM-dd` (vacío = ventana del
+/// portal: últimos ~6 meses).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BusquedaInfimaSoce {
     pub factura: Option<String>,
@@ -1526,6 +1528,48 @@ pub struct BusquedaInfimaSoce {
     pub objeto: Option<String>,
     /// Valor del select de tipo de compra de la página (`""` = TODOS).
     pub tipo_compra: Option<String>,
+    #[serde(default)]
+    pub entidad: Option<String>,
+    #[serde(default)]
+    pub fecha_desde: Option<String>,
+    #[serde(default)]
+    pub fecha_hasta: Option<String>,
+}
+
+fn error_fecha_invalida() -> CommandError {
+    CommandError {
+        codigo: "INVALID_FECHA".to_string(),
+        mensaje: "Revisa las fechas de la búsqueda (desde debe ser menor o igual que hasta)."
+            .to_string(),
+    }
+}
+
+/// Valida fechas `yyyy-MM-dd` opcionales devolviendo el rango a enviar:
+/// ausentes ⇒ ventana por defecto del llamador (parámetros vacíos).
+/// Formato inválido o desde>hasta ⇒ `INVALID_FECHA` (sin tocar la red).
+fn validar_fechas_ic(
+    desde: Option<&str>,
+    hasta: Option<&str>,
+) -> Result<(Option<String>, Option<String>), CommandError> {
+    let parsear = |valor: Option<&str>| -> Result<Option<chrono::NaiveDate>, CommandError> {
+        match valor.map(str::trim) {
+            None | Some("") => Ok(None),
+            Some(v) => chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d")
+                .map(Some)
+                .map_err(|_| error_fecha_invalida()),
+        }
+    };
+    let d = parsear(desde)?;
+    let h = parsear(hasta)?;
+    if let (Some(d), Some(h)) = (d, h) {
+        if d > h {
+            return Err(error_fecha_invalida());
+        }
+    }
+    Ok((
+        d.map(|x| x.format("%Y-%m-%d").to_string()),
+        h.map(|x| x.format("%Y-%m-%d").to_string()),
+    ))
 }
 
 /// Texto recortado de un campo JSON (string no vacío o número tal cual).
@@ -1776,14 +1820,15 @@ const ORDENABLES_NCO: [bool; 10] = [
     false, true, false, false, false, true, false, false, false, true,
 ];
 
-/// Parámetros legados DataTables 1.9 para buscar `termino` en la columna
-/// `columna` (4 = descripción `objeto_contratacion`, 1 = código
-/// `codigo_contratacion`; verificado en vivo que `sSearch_1` con un
-/// `NIC-…` devuelve exactamente esa fila), orden por código descendente
-/// (mismo orden que pone la página).
+/// Parámetros legados DataTables 1.9 para buscar `termino`: si
+/// `columna` es `Some(1)` va a `sSearch_1` (código; verificado en vivo
+/// que devuelve exactamente esa fila); si es `None` va al `sSearch`
+/// global (todas las columnas buscables: código, descripción, entidad,
+/// provincia…), que es como filtra la página pública al escribir en
+/// cualquier filtro. Orden por código descendente (como la página).
 fn params_nco(
     termino: &str,
-    columna: usize,
+    columna: Option<usize>,
     inicio: usize,
     largo: usize,
     eco: u32,
@@ -1799,7 +1844,7 @@ fn params_nco(
         pares.push((format!("mDataProp_{i}"), col.to_string()));
         pares.push((
             format!("sSearch_{i}"),
-            if i == columna {
+            if columna == Some(i) {
                 termino.to_string()
             } else {
                 String::new()
@@ -1812,7 +1857,14 @@ fn params_nco(
             if ORDENABLES_NCO[i] { "true" } else { "false" }.to_string(),
         ));
     }
-    pares.push(("sSearch".to_string(), String::new()));
+    pares.push((
+        "sSearch".to_string(),
+        if columna.is_none() {
+            termino.to_string()
+        } else {
+            String::new()
+        },
+    ));
     pares.push(("bRegex".to_string(), "false".to_string()));
     pares.push(("iSortCol_0".to_string(), "1".to_string()));
     pares.push(("sSortDir_0".to_string(), "desc".to_string()));
@@ -1823,10 +1875,10 @@ fn params_nco(
 /// Busca necesidades de contratación (NIC) en el listado público NCO del
 /// SOCE: si el término (recortado) empieza con `NIC-` (sin importar caso)
 /// se busca por la columna de código (`sSearch_1`, devuelve exactamente
-/// esa necesidad — verificado en vivo); si no, por la descripción del
-/// objeto (`sSearch_4`). Término vacío ⇒ lista vacía SIN tocar la red
-/// (el frontend además exige ≥5 caracteres para descripciones, como la
-/// página oficial). Una sola página de hasta 500 filas.
+/// esa necesidad — verificado en vivo); si no, por la búsqueda global
+/// `sSearch` (cualquier columna: código, descripción, entidad, lugar).
+/// Término vacío ⇒ lista vacía SIN tocar la red. Una sola página de
+/// hasta 500 filas por variante de tilde.
 pub async fn buscar_necesidades(descripcion: &str) -> Result<Vec<NecesidadSoce>, CommandError> {
     buscar_necesidades_en(BASE_PROD, descripcion).await
 }
@@ -1845,7 +1897,7 @@ async fn buscar_necesidades_termino(
     let es_codigo = termino
         .get(..4)
         .is_some_and(|p| p.eq_ignore_ascii_case("NIC-"));
-    let pares = params_nco(termino, if es_codigo { 1 } else { 4 }, 0, 500, 1);
+    let pares = params_nco(termino, if es_codigo { Some(1) } else { None }, 0, 500, 1);
     let (cuerpo, _x_json) = post_form_cuerpo(
         http,
         url.as_str(),
@@ -2003,7 +2055,17 @@ async fn buscar_infimas_una_variante(
     let cpc = consulta.cpc.as_deref().unwrap_or("").trim();
     let objeto = consulta.objeto.as_deref().unwrap_or("").trim();
     let tipo_compra = consulta.tipo_compra.as_deref().unwrap_or("").trim();
-    let (f_inicio, f_fin) = ventana_fechas_ic();
+    let entidad = consulta.entidad.as_deref().unwrap_or("").trim();
+    let (f_inicio_def, f_fin_def) = ventana_fechas_ic();
+    let (f_inicio, f_fin) = match validar_fechas_ic(
+        consulta.fecha_desde.as_deref(),
+        consulta.fecha_hasta.as_deref(),
+    )? {
+        (Some(d), None) => (d, f_fin_def),
+        (None, Some(h)) => (f_inicio_def, h),
+        (Some(d), Some(h)) => (d, h),
+        (None, None) => (f_inicio_def, f_fin_def),
+    };
 
     let mut acumulado: Vec<InfimaSoce> = Vec::new();
     let mut offset = 0usize;
@@ -2011,7 +2073,7 @@ async fn buscar_infimas_una_variante(
         let pares: Vec<(String, String)> = vec![
             ("__class".to_string(), "TcomInfima".to_string()),
             ("__action".to_string(), "buscarInfimaxEntidad".to_string()),
-            ("txtEntidadContratante".to_string(), String::new()),
+            ("txtEntidadContratante".to_string(), entidad.to_string()),
             ("cmbEntidad".to_string(), String::new()),
             ("txtNroFactInfima".to_string(), factura.to_string()),
             ("txtIdProducto".to_string(), cpc.to_string()),
@@ -2070,9 +2132,29 @@ pub(crate) async fn buscar_infimas_soce_en(
     let factura = consulta.factura.as_deref().unwrap_or("").trim();
     let cpc = consulta.cpc.as_deref().unwrap_or("").trim();
     let objeto = consulta.objeto.as_deref().unwrap_or("").trim();
-    if factura.is_empty() && cpc.is_empty() && objeto.is_empty() {
+    let entidad = consulta.entidad.as_deref().unwrap_or("").trim();
+    let sin_fechas = consulta
+        .fecha_desde
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+        && consulta
+            .fecha_hasta
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty();
+    if factura.is_empty() && cpc.is_empty() && objeto.is_empty() && entidad.is_empty() && sin_fechas
+    {
         return Ok(Vec::new());
     }
+    // Fechas inválidas se rechazan antes de cualquier petición (la
+    // validación completa vuelve a correr por variante en el envío).
+    validar_fechas_ic(
+        consulta.fecha_desde.as_deref(),
+        consulta.fecha_hasta.as_deref(),
+    )?;
     let (http, base_limpia) = cliente_para_base(base, TIMEOUT_DESCARGA)?;
     let cookie = primar_sesion(&http, &format!("{base_limpia}/IC/buscarInfima.cpe")).await;
     let url = format!("{base_limpia}/servicio/interfazWeb.php");
@@ -3261,7 +3343,7 @@ mod tests {
         assert_eq!(peticiones.len(), 2, "cebado de sesión + POST");
         let cuerpo = String::from_utf8_lossy(&peticiones[1].body).into_owned();
         assert!(
-            cuerpo.contains("sSearch_4=SERVICIO"),
+            cuerpo.contains("sSearch=SERVICIO&"),
             "la descripción va en sSearch_4: {cuerpo}"
         );
         assert!(cuerpo.contains("iDisplayLength=500"), "{cuerpo}");
@@ -3324,6 +3406,9 @@ mod tests {
             cpc: None,
             objeto: Some("LIMPIEZA".to_string()),
             tipo_compra: None,
+            entidad: None,
+            fecha_desde: None,
+            fecha_hasta: None,
         };
         let filas = buscar_infimas_soce_en(&server.uri(), &consulta)
             .await
@@ -3367,7 +3452,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/NCO/NCORetornaRegistros.cpe"))
             .and(wiremock::matchers::body_string_contains(
-                "sSearch_4=VEHICULOS",
+                "sSearch=VEHICULOS&",
             ))
             .respond_with(ResponseTemplate::new(200).set_body_raw(cuerpo_a, "application/json"))
             .mount(&server)
@@ -3375,7 +3460,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/NCO/NCORetornaRegistros.cpe"))
             .and(wiremock::matchers::body_string_contains(
-                "sSearch_4=VEH%C3%8DCULOS",
+                "sSearch=VEH%C3%8DCULOS&",
             ))
             .respond_with(ResponseTemplate::new(200).set_body_raw(cuerpo_b, "application/json"))
             .mount(&server)
@@ -3441,6 +3526,9 @@ mod tests {
             cpc: None,
             objeto: Some("VEHICULOS".to_string()),
             tipo_compra: None,
+            entidad: None,
+            fecha_desde: None,
+            fecha_hasta: None,
         };
         let filas = buscar_infimas_soce_en(&server.uri(), &consulta)
             .await
@@ -3450,6 +3538,61 @@ mod tests {
             .filter_map(|f| f.numero_factura.as_deref())
             .collect();
         assert_eq!(codigos, vec!["F1", "F2", "F3"], "{filas:?}");
+    }
+
+    #[tokio::test]
+    async fn buscar_infimas_envia_entidad_y_fechas_y_valida() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/IC/buscarInfima.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/servicio/interfazWeb.php"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("\r\n", "text/html; charset=utf-8")
+                    .append_header("X-JSON", format!("({})", FIXTURE_IC.trim())),
+            )
+            .mount(&server)
+            .await;
+        let consulta = BusquedaInfimaSoce {
+            factura: None,
+            cpc: None,
+            objeto: Some("LIMPIEZA".to_string()),
+            tipo_compra: None,
+            entidad: Some("HOSPITAL".to_string()),
+            fecha_desde: Some("2026-01-01".to_string()),
+            fecha_hasta: Some("2026-06-30".to_string()),
+        };
+        let filas = buscar_infimas_soce_en(&server.uri(), &consulta)
+            .await
+            .expect("con entidad y fechas debe responder");
+        assert_eq!(filas.len(), 2, "{filas:?}");
+        let peticiones = server.received_requests().await.expect("peticiones");
+        let post = peticiones
+            .iter()
+            .find(|r| r.method == wiremock::http::Method::POST)
+            .expect("POST a interfazWeb");
+        let cuerpo = String::from_utf8_lossy(&post.body).into_owned();
+        assert!(
+            cuerpo.contains("txtEntidadContratante=HOSPITAL"),
+            "{cuerpo}"
+        );
+        assert!(cuerpo.contains("f_inicio=2026-01-01"), "{cuerpo}");
+        assert!(cuerpo.contains("f_fin=2026-06-30"), "{cuerpo}");
+
+        // Fecha inválida: error sin ninguna petición nueva.
+        let antes = peticiones.len();
+        let mut mala = consulta.clone();
+        mala.fecha_desde = Some("2026-13-40".to_string());
+        let err = buscar_infimas_soce_en(&server.uri(), &mala)
+            .await
+            .expect_err("fecha inválida debe rechazarse");
+        assert_eq!(err.codigo, "INVALID_FECHA");
+        let despues = server.received_requests().await.expect("peticiones");
+        assert_eq!(despues.len(), antes, "sin peticiones tras fecha inválida");
     }
 
     #[tokio::test]
@@ -3464,6 +3607,9 @@ mod tests {
             cpc: Some(" ".to_string()),
             objeto: None,
             tipo_compra: None,
+            entidad: None,
+            fecha_desde: None,
+            fecha_hasta: None,
         };
         let ic = buscar_infimas_soce_en(&server.uri(), &consulta_vacia)
             .await

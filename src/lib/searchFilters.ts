@@ -1,8 +1,8 @@
-import { esCatalogoElectronico } from "./format";
 import type {
   ContratoProceso,
   FacturaProceso,
   ItemProceso,
+  NecesidadSoce,
   SearchParams,
 } from "./types";
 
@@ -45,33 +45,6 @@ export function construirParams(
     tipo: textoOpcional(entradas.tipo),
     metodo: textoOpcional(entradas.metodo),
   };
-}
-
-/** Tipo fijo del segmento Catálogo electrónico (nombre exacto de la plataforma). */
-export const TIPO_CATALOGO_DIRECTA = "Catálogo electrónico - Compra directa";
-
-/** Segmento de la vía directa de la vista Ínfimas. */
-export type SegmentoInfimasDirecta = "infimas" | "catalogo" | "todas";
-
-/**
- * `type` de servidor según el segmento de Ínfimas (puro, testeable):
- * - `catalogo` ⇒ siempre {@link TIPO_CATALOGO_DIRECTA}.
- * - `infimas`/`todas` ⇒ el tipo elegido (recortado) o `undefined` (sin
- *   filtro `type`).
- *
- * Sin default para ínfimas A PROPÓSITO (verificado en vivo 2026-12-15):
- * forzar `type=Contratacion directa` filtraba casi todo, porque los
- * ítems directos reales traen `internal_type` como «Bienes y Servicios
- * únicos», «Repuestos o Accesorios» o «Contratos entre Entidades
- * Públicas», no esa cadena literal (y la página quedaba en ceros).
- */
-export function tipoParaSegmentoInfimas(
-  segmento: SegmentoInfimasDirecta,
-  tipoSeleccionado: string,
-): string | undefined {
-  const tipo = tipoSeleccionado.trim();
-  if (segmento === "catalogo") return TIPO_CATALOGO_DIRECTA;
-  return tipo === "" ? undefined : tipo;
 }
 
 /** Una fila de la comparación de precios pliego↔contrato. */
@@ -376,6 +349,58 @@ export function resumenComparacionContrato(
   };
 }
 
+/** Filtros cliente del listado NIC (sobre las filas ya traídas del SOCE). */
+export interface FiltrosNecesidad {
+  termino: string;
+  provincia: string;
+  canton: string;
+  entidad: string;
+  estado: string;
+}
+
+/**
+ * ¿La necesidad coincide con la palabra de búsqueda en cualquiera de
+ * sus campos visibles (código, descripción, entidad, provincia, cantón,
+ * tipo o estado), sin distinguir caso ni tildes? Término vacío ⇒ `true`.
+ */
+export function coincideTerminoNic(n: NecesidadSoce, termino: string): boolean {
+  const clave = normalizarClave(termino);
+  if (clave === "") return true;
+  const campos: (string | null | undefined)[] = [
+    n.codigo,
+    n.descripcion,
+    n.entidad,
+    n.provincia,
+    n.canton,
+    n.tipo_necesidad,
+    n.estado,
+  ];
+  return campos.some((c) => c != null && normalizarClave(c).includes(clave));
+}
+
+/**
+ * Filtra las necesidades traídas por término (cualquier campo), entidad
+ * (contiene, normalizado), provincia/cantón (iguales sin caso) y estado
+ * (`"todos"` o igualdad sin caso). No muta la entrada.
+ */
+export function filtrarNecesidades<T extends NecesidadSoce>(
+  filas: readonly T[],
+  filtros: FiltrosNecesidad,
+): T[] {
+  const entidadClave = normalizarClave(filtros.entidad);
+  const igual = (a: string | null | undefined, b: string) =>
+    (a ?? "").trim().toLowerCase() === b.trim().toLowerCase();
+  return filas.filter(
+    (n) =>
+      coincideTerminoNic(n, filtros.termino) &&
+      (filtros.provincia === "" || igual(n.provincia, filtros.provincia)) &&
+      (filtros.canton === "" || igual(n.canton, filtros.canton)) &&
+      (entidadClave === "" ||
+        normalizarClave(n.entidad ?? "").includes(entidadClave)) &&
+      (filtros.estado === "todos" || igual(n.estado, filtros.estado)),
+  );
+}
+
 /**
  * Pagina una lista en memoria (p. ej. preguntas del SOCE en la ficha):
  * `porPagina` (defecto 5; no válido ⇒ 5), `pagina` clampeada a
@@ -411,165 +436,4 @@ export function parsePaginaDestino(s: string): number | null {
   return Number.isInteger(n) && n >= 1 ? n : null;
 }
 
-// ---------------------------------------------------------------------------
-// Ínfimas: filtros/orden CLIENTE sobre la página ya consultada al SERCOP
-// (el payload no admite provincia/cantón/fechas/montos del lado servidor).
-// ---------------------------------------------------------------------------
-
-/** Filtros cliente de la vista Ínfimas (valores crudos de los inputs). */
-export interface FiltrosInfimas {
-  provincia: string;
-  canton: string;
-  /** Fecha `yyyy-mm-dd` o `""` (sin cota inferior). */
-  fechaDesde: string;
-  /** Fecha `yyyy-mm-dd` o `""` (sin cota superior). */
-  fechaHasta: string;
-  /** Texto del input numérico o `""` (sin mínimo). */
-  montoMin: string;
-  /** Texto del input numérico o `""` (sin máximo). */
-  montoMax: string;
-}
-
-/** Orden cliente de la vista Ínfimas. */
-export type OrdenInfimas =
-  | "recientes"
-  | "antiguas"
-  | "menorMonto"
-  | "mayorMonto";
-
-/** Vista mínima de un ítem para filtrar/ordenar (un `ProcesoResumen`). */
-export interface ItemInfima {
-  ocid: string;
-  tipo_proceso?: string | null;
-  provincia: string | null;
-  canton: string | null;
-  fecha: string | null;
-  monto_usd: number | null;
-}
-
-const REGEX_DIA = /^\d{4}-\d{2}-\d{2}/;
-
-/** Día `yyyy-mm-dd` de una fecha ISO, o `null` si no empieza así. */
-function diaDe(fecha: string | null): string | null {
-  if (fecha == null) return null;
-  const m = REGEX_DIA.exec(fecha);
-  return m === null ? null : m[0];
-}
-
-/** Monto de filtro válido (finito, >= 0) o `undefined` si no aplica. */
-function montoFiltro(texto: string): number | undefined {
-  const recortado = texto.trim();
-  if (recortado === "") return undefined;
-  const n = Number(recortado);
-  return Number.isFinite(n) && n >= 0 ? n : undefined;
-}
-
-/**
- * Aplica los filtros cliente (provincia, cantón, rango de fechas por día
- * ISO y rango de montos) a los ítems de UNA página. Con una cota activa,
- * los ítems sin fecha/monto válido quedan fuera. No muta la entrada.
- * Con `excluirCatalogo`, además quedan fuera los ítems de catálogo
- * electrónico (`CE-…` o tipo catálogo) detectados en cliente.
- */
-export function filtrarInfimas<T extends ItemInfima>(
-  items: readonly T[],
-  filtros: FiltrosInfimas,
-  excluirCatalogo = false,
-): T[] {
-  const desde = filtros.fechaDesde.trim();
-  const hasta = filtros.fechaHasta.trim();
-  const min = montoFiltro(filtros.montoMin);
-  const max = montoFiltro(filtros.montoMax);
-  return items.filter((it) => {
-    if (excluirCatalogo && esCatalogoElectronico(it.ocid, it.tipo_proceso)) {
-      return false;
-    }
-    // Provincia/cantón se comparan sin distinguir caso ni espacios: el
-    // dataset de selects usa nombres propios («Pichincha») y la API suele
-    // traer mayúsculas («PICHINCHA»). Ítem sin valor queda fuera con cota.
-    if (
-      filtros.provincia !== "" &&
-      (it.provincia ?? "").trim().toLowerCase() !==
-        filtros.provincia.trim().toLowerCase()
-    ) {
-      return false;
-    }
-    if (
-      filtros.canton !== "" &&
-      (it.canton ?? "").trim().toLowerCase() !==
-        filtros.canton.trim().toLowerCase()
-    ) {
-      return false;
-    }
-    if (desde !== "" || hasta !== "") {
-      const dia = diaDe(it.fecha);
-      if (dia === null) return false;
-      if (desde !== "" && dia < desde) return false;
-      if (hasta !== "" && dia > hasta) return false;
-    }
-    if (min !== undefined || max !== undefined) {
-      if (it.monto_usd === null || !Number.isFinite(it.monto_usd)) return false;
-      if (min !== undefined && it.monto_usd < min) return false;
-      if (max !== undefined && it.monto_usd > max) return false;
-    }
-    return true;
-  });
-}
-
-function msFecha(fecha: string | null): number | null {
-  if (fecha == null || fecha.trim() === "") return null;
-  const ms = Date.parse(fecha);
-  return Number.isFinite(ms) ? ms : null;
-}
-
-/**
- * Ordena una copia de los ítems. Los valores ausentes (sin fecha/monto)
- * van al final en cualquier modo; el desempate es por OCID ascendente.
- */
-export function ordenarInfimas<T extends ItemInfima>(
-  items: readonly T[],
-  orden: OrdenInfimas,
-): T[] {
-  const clave = (it: T): number | null =>
-    orden === "recientes" || orden === "antiguas"
-      ? msFecha(it.fecha)
-      : it.monto_usd !== null && Number.isFinite(it.monto_usd)
-        ? it.monto_usd
-        : null;
-  const descendente = orden === "recientes" || orden === "mayorMonto";
-  return [...items].sort((a, b) => {
-    const ka = clave(a);
-    const kb = clave(b);
-    if (ka === null && kb === null) return a.ocid.localeCompare(b.ocid);
-    if (ka === null) return 1;
-    if (kb === null) return -1;
-    if (ka !== kb) return descendente ? kb - ka : ka - kb;
-    return a.ocid.localeCompare(b.ocid);
-  });
-}
-
-/** `yyyy-mm-dd` (partes LOCALES) de una fecha. */
-export function isoLocal(fecha: Date): string {
-  const dos = (n: number): string => String(n).padStart(2, "0");
-  return `${fecha.getFullYear()}-${dos(fecha.getMonth() + 1)}-${dos(fecha.getDate())}`;
-}
-
-/** `yyyy-mm-dd` local de `dias` días ANTES de `desde` (cruza meses/año). */
-export function isoLocalDiasAtras(desde: Date, dias: number): string {
-  return isoLocal(
-    new Date(desde.getFullYear(), desde.getMonth(), desde.getDate() - dias),
-  );
-}
-
-/** ¿Hay algún filtro cliente activo? (para el conteo honesto de la vista). */
-export function hayFiltrosCliente(filtros: FiltrosInfimas): boolean {
-  return (
-    filtros.provincia !== "" ||
-    filtros.canton !== "" ||
-    filtros.fechaDesde.trim() !== "" ||
-    filtros.fechaHasta.trim() !== "" ||
-    montoFiltro(filtros.montoMin) !== undefined ||
-    montoFiltro(filtros.montoMax) !== undefined
-  );
-}
 
