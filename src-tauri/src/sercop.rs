@@ -62,7 +62,7 @@ pub(crate) const BASE_OFICIAL: &str = "https://datosabiertos.compraspublicas.gob
 pub(crate) const MAX_BYTES_PROD: usize = 5_000_000;
 
 const TTL_PROD: Duration = Duration::from_secs(300);
-const TIMEOUT_HTTP: Duration = Duration::from_secs(30);
+const TIMEOUT_HTTP: Duration = Duration::from_secs(15);
 const USER_AGENT: &str = "COMPRASPUBLICASEC/0.1";
 
 // ---------------------------------------------------------------------------
@@ -442,17 +442,22 @@ fn cliente_http(host_permitido: &str, solo_https: bool) -> Result<reqwest::Clien
         .map_err(|e| ErrorSercop::Cliente(e.without_url().to_string()))
 }
 
-/// Backoff de producción: 60s·2^n con tope de 300s (4 reintentos).
+/// Backoff de producción para escritorio interactivo: 1s, 3s y 9s (3
+/// reintentos; ante un 429 persistente el usuario ve el error o la caché
+/// obsoleta en ~13s en vez de minutos). La amabilidad con la API la dan el
+/// tope de intentos, la caché de 5 min y los redirects acotados.
 fn delays_produccion() -> Vec<Duration> {
-    (0..4)
-        .map(|n| Duration::from_secs(60u64.checked_shl(n).unwrap_or(u64::MAX).min(300)))
-        .collect()
+    vec![
+        Duration::from_secs(1),
+        Duration::from_secs(3),
+        Duration::from_secs(9),
+    ]
 }
 
 impl SercopClient {
-    /// Cliente de producción: base oficial, TTL 300s, backoff 60s·2^n (tope
-    /// 300s), máximo 5 MB por respuesta y solo-https con redirects acotados
-    /// al host oficial.
+    /// Cliente de producción: base oficial, TTL 300s, backoff interactivo
+    /// 1s/3s/9s, máximo 5 MB por respuesta y solo-https con redirects
+    /// acotados al host oficial.
     pub fn new(cache: Arc<Mutex<Store>>) -> Result<Self, ErrorSercop> {
         Self::con_config(
             BASE_OFICIAL.to_string(),
