@@ -27,6 +27,7 @@ use crate::alerts::{
 };
 use crate::analisis::{AnalisisIA, DestinoAnalisis, DocEntrada, InfoIA};
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
+use crate::soce::DocumentoSorce;
 use crate::store::{Alert, Attachment, Favorite, NuevoFavorite, PipelineCard, Store, StoreError};
 
 /// Nombre constante del archivo de BD local (nunca viene del frontend).
@@ -534,6 +535,19 @@ pub async fn get_process(
         .record(&ocid)
         .await
         .map_err(error_sercop_para_frontend)
+}
+
+/// Documentos anexos públicos del SOCE para un código de proceso
+/// (p. ej. `SIE-HGLPS-2026-020-2038476`): el backend deriva el ID
+/// numérico y lee la pestaña pública `tab.php?tab=6&id={id}%2C`.
+/// No usa el store: `_state` solo por simetría de firma con el resto
+/// de comandos; los errores ya vienen genéricos desde `soce`.
+#[tauri::command]
+pub async fn documentos_proceso(
+    _state: State<'_, AppState>,
+    codigo: String,
+) -> Result<Vec<DocumentoSorce>, CommandError> {
+    crate::soce::documentos_soce(&codigo).await
 }
 
 // ---------------------------------------------------------------------------

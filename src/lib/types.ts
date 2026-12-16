@@ -85,6 +85,16 @@ export interface DocumentoProceso {
   fecha: string | null;
 }
 
+/** Documento anexado en el SOCE (pestaña pública «Documentos Anexos»), espejo de `DocumentoSorce` Rust. */
+export interface DocumentoSorce {
+  nombre: string;
+  categoria: string | null;
+  fecha: string | null;
+  subido_por: string | null;
+  razon_social: string | null;
+  url: string;
+}
+
 /** Participante de un proceso (oferente o proveedor adjudicado). */
 export interface ParticipanteProceso {
   nombre: string;

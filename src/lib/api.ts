@@ -23,6 +23,7 @@ import type {
   CommandError,
   CpcSettings,
   DocEntrada,
+  DocumentoSorce,
   ExportOutcome,
   Favorite,
   ImportOutcome,
@@ -58,6 +59,11 @@ export function searchProcesses(params: SearchParams): Promise<SearchOutcome> {
 /** Detalle de un proceso por OCID. Arg `ocid` idéntico en ambos lados. */
 export function getProcess(ocid: string): Promise<RecordOutcome> {
   return invoke<RecordOutcome>("get_process", { ocid });
+}
+
+/** Documentos anexos públicos del SOCE para un código de proceso (el backend deriva el ID numérico). */
+export function documentosProceso(codigo: string): Promise<DocumentoSorce[]> {
+  return invoke<DocumentoSorce[]>("documentos_proceso", { codigo });
 }
 
 /** CPCs que sigue el usuario. Sin argumentos. */
@@ -460,24 +466,41 @@ export function urlProcesoEnPortal(ocid: string): string {
 }
 
 /**
+ * ID numérico que espera el SOCE en sus rutas públicas: último segmento
+ * del código tras `-` si es todo dígitos (`SIE-HGLPS-2026-020-2038476` →
+ * `2038476`; `CE-20260002969199-2455` → `2455`); si no, el código tal
+ * cual (recortado). Espejo de `id_numerico` en el backend Rust.
+ */
+export function idNumericoSonce(codigo: string): string {
+  const limpio = codigo.trim();
+  const partes = limpio.split("-");
+  const ultimo = partes[partes.length - 1] ?? "";
+  return ultimo !== "" && /^\d+$/.test(ultimo) ? ultimo : limpio;
+}
+
+/** Alias de {@link idNumericoSonce}. */
+export const idNumericoSoce = idNumericoSonce;
+
+/**
  * URLs públicas del SOCE (portal de contratación) por código corto de
- * proceso (p. ej. `SIE-HGLPS-2026-020-2038476`): la coma final va DENTRO
- * del valor codificado (`%2C`), tal como las verifica el portal oficial.
- * Esas páginas pueden pedir sesión SOCE allí; no son llamadas al backend
- * de terceros.
+ * proceso (p. ej. `SIE-HGLPS-2026-020-2038476`): llevan el ID NUMÉRICO
+ * con la coma final DENTRO del valor codificado (`%2C`), tal como las
+ * verifica el portal oficial (con el código completo la pestaña de
+ * documentos devuelve solo el encabezado; con el numérico responde
+ * públicamente). No son llamadas al backend de terceros.
  */
 export function urlSercopTab(codigo: string): string {
-  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=${encodeURIComponent(`${codigo},`)}`;
+  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=${encodeURIComponent(`${idNumericoSonce(codigo)},`)}`;
 }
 
 /** Datos del pliego de un proceso en el SOCE. */
 export function urlSercopInfo(codigo: string): string {
-  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=${encodeURIComponent(`${codigo},`)}`;
+  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=${encodeURIComponent(`${idNumericoSonce(codigo)},`)}`;
 }
 
 /** Preguntas y respuestas de un proceso en el SOCE. */
 export function urlSercopPreguntas(codigo: string): string {
-  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/pregunta.cpe?id=${encodeURIComponent(`${codigo},`)}&pagina=1`;
+  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/pregunta.cpe?id=${encodeURIComponent(`${idNumericoSonce(codigo)},`)}&pagina=1`;
 }
 
 function esUrlPermitida(url: string): boolean {

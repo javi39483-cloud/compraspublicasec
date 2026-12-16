@@ -1,6 +1,6 @@
 [package]
 name = "compraspublicasec"
-version = "0.3.1"
+version = "0.3.2"
 description = "COMPRASPUBLICASEC — contratos públicos del SERCOP (app de escritorio gratuita)"
 authors = ["COMPRASPUBLICASEC contributors"]
 edition = "2024"
@@ -45,5 +45,6 @@ calamine = "0.40.0"
 codegen-units = 1
 lto = true
 opt-level = 3
-panic = "abort"
+# unwind (default): un pánico en un hilo de trabajo no tumba toda la app
+panic = "unwind"
 strip = true

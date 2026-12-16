@@ -3,6 +3,7 @@ import {
   aCommandError,
   abrirEnlace,
   createCard,
+  documentosProceso,
   getProcess,
   SOCE_INGRESO,
   urlProcesoEnPortal,
@@ -24,6 +25,7 @@ import {
 } from "../lib/format";
 import type {
   CommandError,
+  DocumentoSorce,
   ProcesoResumen,
   RecordOutcome,
 } from "../lib/types";
@@ -49,6 +51,13 @@ const CLASE_ETIQUETA_CAMPO =
 const CLASE_VALOR_CAMPO = "mt-0.5 text-sm break-words text-slate-900";
 const CLASE_TH =
   "border-b border-slate-200 py-1.5 pr-2 text-left text-xs text-slate-500 font-medium";
+
+/** Insignia de extensión del archivo SOCE (mayúsculas); «Archivo» si no trae. */
+function insigniaExtension(nombre: string): string {
+  const match = /\.([^./\s]+)$/.exec(nombre.trim());
+  const ext = match?.[1] ?? "";
+  return ext !== "" && ext.length <= 8 ? ext.toUpperCase() : "Archivo";
+}
 
 /** «Provincia · Cantón» uniendo solo las partes presentes; "" si ninguna. */
 function ubicacion(
@@ -84,6 +93,11 @@ export function ContractDetail({
   const [feedback, setFeedback] = useState<string | null>(null);
   const [errorGuardar, setErrorGuardar] = useState<CommandError | null>(null);
   const [errorEnlace, setErrorEnlace] = useState<string | null>(null);
+  // Documentos anexos públicos del SOCE (null = aún no cargados para este
+  // proceso); se piden cuando el detalle ya está disponible.
+  const [docsSorce, setDocsSorce] = useState<DocumentoSorce[] | null>(null);
+  const [cargandoDocsSorce, setCargandoDocsSorce] = useState(false);
+  const [errorDocsSorce, setErrorDocsSorce] = useState<string | null>(null);
   const [abriendoPortal, setAbriendoPortal] = useState(false);
   const [abriendoDocUrl, setAbriendoDocUrl] = useState<string | null>(null);
   // Espejo del ocid visible, sincronizado en efecto: una continuación
@@ -103,6 +117,9 @@ export function ContractDetail({
     setFeedback(null);
     setErrorGuardar(null);
     setErrorEnlace(null);
+    setDocsSorce(null);
+    setCargandoDocsSorce(false);
+    setErrorDocsSorce(null);
     setAbriendoDocUrl(null);
     getProcess(proceso.ocid)
       .then((out) => {
@@ -128,6 +145,35 @@ export function ContractDetail({
   const detalle = outcome?.detalle ?? null;
   const codigoProceso = detalle?.codigo_proceso ?? null;
   const yaGuardado = guardados.has(proceso.ocid);
+
+  // Documentos anexos públicos del SOCE: se piden con el código del
+  // detalle ya cargado (o el visible del OCID mientras tanto) y se
+  // ignoran respuestas rezagadas si cambia el proceso/selección.
+  useEffect(() => {
+    if (detalle === null) return;
+    const codigo = detalle.codigo_proceso ?? codigoProcesoVisible(proceso.ocid);
+    let cancelado = false;
+    setDocsSorce(null);
+    setErrorDocsSorce(null);
+    setCargandoDocsSorce(true);
+    documentosProceso(codigo)
+      .then((docs) => {
+        if (cancelado) return;
+        setDocsSorce(docs);
+        setCargandoDocsSorce(false);
+      })
+      .catch(() => {
+        if (cancelado) return;
+        setDocsSorce(null);
+        setErrorDocsSorce(
+          "No se pudieron listar los documentos del SOCE ahora (puede requerir sesión). Ábrelos con el botón inferior.",
+        );
+        setCargandoDocsSorce(false);
+      });
+    return () => {
+      cancelado = true;
+    };
+  }, [detalle, proceso.ocid]);
 
   async function guardarEnPipeline(): Promise<void> {
     if (detalle === null) return;
@@ -389,6 +435,46 @@ export function ContractDetail({
         ]
       : []),
   ];
+
+  // Última subida SOCE (máximo lexicográfico: las fechas vienen
+  // normalizadas `AAAA-MM-DDTHH:mm:ss` desde el backend).
+  const ultimaCargaSorce: string | null =
+    docsSorce === null
+      ? null
+      : docsSorce.reduce<string | null>(
+          (maxima, doc) =>
+            doc.fecha != null && doc.fecha !== "" && (maxima === null || doc.fecha > maxima)
+              ? doc.fecha
+              : maxima,
+          null,
+        );
+  const cargandoSorce =
+    cargandoDocsSorce || (docsSorce === null && errorDocsSorce === null);
+
+  // Botones de respaldo al SOCE (sesión): ingreso al portal y pestaña
+  // pública de documentos anexos del proceso.
+  const botonesSoce = (
+    <div className="mt-2 flex flex-wrap gap-2">
+      <button
+        type="button"
+        disabled={abriendoDocUrl === SOCE_INGRESO}
+        onClick={() => void abrirDocumento(SOCE_INGRESO)}
+        className={CLASE_BOTON_SECUNDARIO}
+      >
+        {abriendoDocUrl === SOCE_INGRESO ? "Abriendo…" : "Ingresar al SOCE"}
+      </button>
+      <button
+        type="button"
+        disabled={abriendoDocUrl === urlSercopTab(codigoSercop)}
+        onClick={() => void abrirDocumento(urlSercopTab(codigoSercop))}
+        className={CLASE_BOTON_SECUNDARIO}
+      >
+        {abriendoDocUrl === urlSercopTab(codigoSercop)
+          ? "Abriendo…"
+          : "Abrir documentos anexos en el SOCE"}
+      </button>
+    </div>
+  );
 
   return (
     <section
@@ -810,13 +896,12 @@ export function ContractDetail({
               <h3 className={CLASE_TITULO_SECCION}>
                 Documentos del proceso
               </h3>
+              {errorEnlace !== null ? (
+                <div className="mt-2">
+                  <StateBanner tipo="error" mensaje={errorEnlace} />
+                </div>
+              ) : null}
               {(detalle.documentos ?? []).length > 0 ? (
-                <>
-                  {errorEnlace !== null ? (
-                    <div className="mt-2">
-                      <StateBanner tipo="error" mensaje={errorEnlace} />
-                    </div>
-                  ) : null}
                   <ul className="mt-2 flex flex-col divide-y divide-slate-100">
                     {(detalle.documentos ?? []).map((doc) => (
                       <li
@@ -852,45 +937,94 @@ export function ContractDetail({
                       </li>
                     ))}
                   </ul>
-                </>
-              ) : (
-                <div className="mt-2">
-                  {errorEnlace !== null ? (
-                    <StateBanner tipo="error" mensaje={errorEnlace} />
-                  ) : null}
-                  <p className="text-sm text-slate-600">
-                    Este proceso no incluye documentos descargables en los
-                    datos abiertos. Los documentos anexos (pliegos, términos
-                    de referencia y demás) están en el SOCE: primero ingresa
-                    con tu cuenta SOCE y luego abre la pestaña de documentos
-                    de este proceso (código {codigoSercop}).
+              ) : null}
+
+              <div className="mt-4">
+                <h4 className="text-sm font-medium text-slate-700">
+                  Documentos anexos (SOCE)
+                  {docsSorce !== null ? ` (${docsSorce.length})` : ""}
+                </h4>
+                {ultimaCargaSorce !== null ? (
+                  <p className="mt-1 text-xs text-slate-500">
+                    Última carga: {formatearFecha(ultimaCargaSorce)}
                   </p>
-                  <div className="mt-2 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={abriendoDocUrl === SOCE_INGRESO}
-                      onClick={() => void abrirDocumento(SOCE_INGRESO)}
-                      className={CLASE_BOTON_SECUNDARIO}
-                    >
-                      {abriendoDocUrl === SOCE_INGRESO
-                        ? "Abriendo…"
-                        : "Ingresar al SOCE"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={abriendoDocUrl === urlSercopTab(codigoSercop)}
-                      onClick={() =>
-                        void abrirDocumento(urlSercopTab(codigoSercop))
-                      }
-                      className={CLASE_BOTON_SECUNDARIO}
-                    >
-                      {abriendoDocUrl === urlSercopTab(codigoSercop)
-                        ? "Abriendo…"
-                        : "Abrir documentos anexos en el SOCE"}
-                    </button>
-                  </div>
-                </div>
-              )}
+                ) : null}
+                {cargandoSorce ? (
+                  <p
+                    aria-busy="true"
+                    className="mt-2 text-sm text-slate-600"
+                  >
+                    Cargando documentos anexos del SOCE…
+                  </p>
+                ) : errorDocsSorce !== null ? (
+                  <>
+                    <p className="mt-2 text-sm text-slate-600">
+                      {errorDocsSorce}
+                    </p>
+                    {botonesSoce}
+                  </>
+                ) : docsSorce !== null && docsSorce.length === 0 ? (
+                  <>
+                    <p className="mt-2 text-sm text-slate-600">
+                      El SOCE no muestra documentos anexos públicos para
+                      este proceso. Los anexos (pliegos, términos) pueden
+                      requerir sesión SOCE: usa los botones.
+                    </p>
+                    {botonesSoce}
+                  </>
+                ) : docsSorce !== null ? (
+                  <ul className="mt-2 flex flex-col divide-y divide-slate-100">
+                    {docsSorce.map((doc) => {
+                      const partesMeta = [
+                        doc.categoria,
+                        doc.fecha !== null && doc.fecha !== ""
+                          ? formatearFecha(doc.fecha)
+                          : null,
+                        doc.subido_por,
+                      ].filter(
+                        (v): v is string => v != null && v.trim() !== "",
+                      );
+                      const meta = partesMeta.join(" · ");
+                      return (
+                        <li
+                          key={doc.url}
+                          className="flex flex-wrap items-center gap-2 py-2"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600"
+                          >
+                            {insigniaExtension(doc.nombre)}
+                          </span>
+                          <span
+                            title={doc.url}
+                            className="min-w-0 flex-1"
+                          >
+                            <span className="block truncate text-sm text-slate-800">
+                              {doc.nombre}
+                            </span>
+                            {meta !== "" ? (
+                              <span className="block text-xs text-slate-500">
+                                {meta}
+                              </span>
+                            ) : null}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={abriendoDocUrl === doc.url}
+                            onClick={() => void abrirDocumento(doc.url)}
+                            className="text-xs font-semibold text-emerald-800 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {abriendoDocUrl === doc.url
+                              ? "Abriendo…"
+                              : "Descargar"}
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+              </div>
             </section>
           </>
         ) : null}

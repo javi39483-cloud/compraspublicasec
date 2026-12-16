@@ -4,6 +4,7 @@ pub mod backup;
 pub mod commands;
 pub mod cpc;
 pub mod sercop;
+pub mod soce;
 pub mod store;
 
 use commands::AppState;
@@ -64,6 +65,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::search_processes,
             commands::get_process,
+            commands::documentos_proceso,
             commands::list_cpcs,
             commands::add_cpc,
             commands::remove_cpc,

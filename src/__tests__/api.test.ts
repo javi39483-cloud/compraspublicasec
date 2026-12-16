@@ -29,12 +29,14 @@ import {
   checkAlerts,
   deleteAttachment,
   detectarIA,
+  documentosProceso,
   eliminarDocumentoAnalisis,
   eliminarDocumentoLegal,
   exportBackup,
   getCpcSettings,
   getInfoLocal,
   getProcess,
+  idNumericoSonce,
   importBackup,
   listAttachments,
   listFavorites,
@@ -121,6 +123,41 @@ describe("getProcess", () => {
   });
 });
 
+describe("documentosProceso", () => {
+  it("llama a documentos_proceso con { codigo } y resuelve la lista SOCE", async () => {
+    const docs = [
+      {
+        nombre: "contratacion_pli_subinv.ushay",
+        categoria: "Archivo Pliego USHAY",
+        fecha: "2026-12-10T15:00:01",
+        subido_por: "jmontalvo86",
+        razon_social: "HOSPITAL GENERAL DR. LIBORIO PANCHANA SOTOMAYOR",
+        url: "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/bajarArchivo.cpe?Archivo=gAL9AXx1tYRRC0zarUdNMwV-l1J4T7HMmJG09hdQvqk,",
+      },
+    ];
+    mockInvoke.mockResolvedValue(docs);
+
+    const result = await documentosProceso("SIE-HGLPS-2026-020-2038476");
+
+    expect(result).toEqual(docs);
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(mockInvoke).toHaveBeenCalledWith("documentos_proceso", {
+      codigo: "SIE-HGLPS-2026-020-2038476",
+    });
+  });
+
+  it("rechaza con el CommandError del backend sin parsear strings", async () => {
+    mockInvoke.mockRejectedValue({
+      codigo: "INVALID_CODE",
+      mensaje: "No se pudo obtener el código numérico del proceso.",
+    });
+
+    await expect(documentosProceso("SINNUMERO")).rejects.toMatchObject({
+      codigo: "INVALID_CODE",
+    });
+  });
+});
+
 describe("addCpc", () => {
   it("llama a add_cpc con { cpc }", async () => {
     mockInvoke.mockResolvedValue(undefined);
@@ -190,22 +227,30 @@ describe("abrirEnlace", () => {
 describe("urls SOCE por código de proceso", () => {
   const CODIGO = "SIE-HGLPS-2026-020-2038476";
 
-  it("urlSercopTab: plantilla exacta con la coma codificada (%2C) al final", () => {
+  it("urlSercopTab: lleva el ID numérico con la coma codificada (%2C) al final", () => {
     expect(urlSercopTab(CODIGO)).toBe(
-      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=SIE-HGLPS-2026-020-2038476%2C",
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=2038476%2C",
     );
   });
 
-  it("urlSercopInfo: plantilla exacta de datos del pliego con %2C", () => {
+  it("urlSercopInfo: plantilla exacta de datos del pliego con el ID numérico y %2C", () => {
     expect(urlSercopInfo(CODIGO)).toBe(
-      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=SIE-HGLPS-2026-020-2038476%2C",
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=2038476%2C",
     );
   });
 
-  it("urlSercopPreguntas: plantilla exacta de preguntas con %2C y pagina=1", () => {
+  it("urlSercopPreguntas: plantilla exacta de preguntas con el ID numérico, %2C y pagina=1", () => {
     expect(urlSercopPreguntas(CODIGO)).toBe(
-      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/pregunta.cpe?id=SIE-HGLPS-2026-020-2038476%2C&pagina=1",
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/pregunta.cpe?id=2038476%2C&pagina=1",
     );
+  });
+
+  it("idNumericoSonce: último segmento dígito o el código tal cual", () => {
+    expect(idNumericoSonce(CODIGO)).toBe("2038476");
+    expect(idNumericoSonce("CE-20260002969199-2455")).toBe("2455");
+    expect(idNumericoSonce("2038476")).toBe("2038476");
+    expect(idNumericoSonce(" SIE-ABC ")).toBe("SIE-ABC");
+    expect(urlSercopTab("CE-20260002969199-2455")).toContain("id=2455%2C");
   });
 
   it("abrirEnlace acepta las URLs www.compraspublicas.gob.ec del SOCE", async () => {

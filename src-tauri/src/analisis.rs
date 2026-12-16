@@ -324,6 +324,22 @@ pub fn extraer_texto(ruta: &Path, ext: &str) -> Result<String, CommandError> {
     }
 }
 
+/// Igual que [`extraer_texto`] pero en un hilo aparte: las librerías de
+/// extracción (pdf-extract/calamine) pueden entrar en pánico con archivos
+/// malformados o inusuales; con `panic = "unwind"` el hilo muere y este
+/// wrapper devuelve un error normal en vez de tumbar toda la app.
+fn extraer_texto_seguro(ruta: &Path, ext: &str) -> Result<String, CommandError> {
+    let ruta_propia = ruta.to_path_buf();
+    let ext_propia = ext.to_string();
+    match std::thread::spawn(move || extraer_texto(&ruta_propia, &ext_propia)).join() {
+        Ok(resultado) => resultado,
+        Err(_) => Err(err(
+            "INVALID_FILE",
+            "No se pudo leer el texto de este documento (formato no soportado o archivo dañado).",
+        )),
+    }
+}
+
 /// DOCX: descomprime `word/document.xml` del ZIP y quita las etiquetas con
 /// un escaneo manual (sin dependencia XML nueva). `</w:p>` ⇒ salto de
 /// línea y `<w:tab` ⇒ tabulador antes de quitar etiquetas, como cortes
@@ -499,7 +515,7 @@ fn agregar_uno(
 
     // (7) Texto desde la COPIA; si falla o es ilegible (< 20 caracteres),
     // se borra la carpeta completa (copia huérfana jamás).
-    let texto = match extraer_texto(&ruta_copia, &ext) {
+    let texto = match extraer_texto_seguro(&ruta_copia, &ext) {
         Ok(t) => t,
         Err(e) => {
             let _ = fs::remove_dir_all(&dir_doc);
@@ -895,10 +911,16 @@ struct AnalisisParcial {
 fn codigo_visible(codigo: &str) -> String {
     let limpio = codigo.trim();
     let prefijo = "ocds-5wno2w-";
-    if limpio.len() >= prefijo.len() && limpio[..prefijo.len()].eq_ignore_ascii_case(prefijo) {
-        limpio[prefijo.len()..].to_string()
-    } else {
-        limpio.to_string()
+    // `.get(..)` en vez de indexar: jamás entra en pánico con texto no ASCII.
+    match limpio.get(prefijo.len()..) {
+        Some(resto)
+            if limpio
+                .get(..prefijo.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefijo)) =>
+        {
+            resto.to_string()
+        }
+        _ => limpio.to_string(),
     }
 }
 
@@ -1143,7 +1165,7 @@ async fn analizar_en(
                 ]
             });
             let cliente = reqwest::Client::builder()
-                .timeout(Duration::from_secs(180))
+                .timeout(Duration::from_secs(90))
                 .build()
                 .map_err(|_| error_ia())?;
             let base_limpia = base.trim_end_matches('/');
@@ -1173,8 +1195,9 @@ async fn analizar_en(
             if fin < inicio {
                 return Err(error_respuesta_ia());
             }
+            let fragmento = contenido.get(inicio..=fin).ok_or_else(error_respuesta_ia)?;
             let parcial: AnalisisParcial =
-                serde_json::from_str(&contenido[inicio..=fin]).map_err(|_| error_respuesta_ia())?;
+                serde_json::from_str(fragmento).map_err(|_| error_respuesta_ia())?;
             if parcial.resumen.trim().is_empty() {
                 return Err(error_respuesta_ia());
             }
@@ -1809,6 +1832,23 @@ mod tests {
             ctx.resumen
         );
         assert_eq!(ctx.prefijo, "Proceso X-1: ENTIDAD X · sie. ");
+    }
+
+    #[test]
+    fn truncar_y_extraer_no_panican_con_tildes_en_el_borde() {
+        // Regresión: cortar un String por bytes en un borde multibyte entra
+        // en pánico; con panic=abort eso cerraba toda la app al analizar.
+        let largo = "á".repeat(15_000);
+        let cortado = truncar_en(&largo, 12_000);
+        assert_eq!(cortado.chars().count(), 12_000);
+        // El prefijo ocds- tampoco debe cortar caracteres multibyte.
+        assert_eq!(codigo_visible("áéíóúáéíóúáéí"), "áéíóúáéíóúáéí");
+        // PDF basura vía el wrapper con hilo: error normal, nunca pánico.
+        let dir = dir_temporal();
+        let pdf = dir.path().join("basura.pdf");
+        fs::write(&pdf, b"esto no es un pdf en absoluto").unwrap();
+        let err = extraer_texto_seguro(&pdf, "pdf").unwrap_err();
+        assert_eq!(err.codigo, "INVALID_FILE");
     }
 
     #[tokio::test]
