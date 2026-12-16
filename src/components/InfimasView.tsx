@@ -632,7 +632,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                     nicFiltradas.length === 0 ? (
                       <StateBanner
                         tipo="info"
-                        mensaje="Sin resultados para esa búsqueda en el SOCE. Prueba con otra palabra o quita los filtros de entidad, provincia, cantón o estado."
+                        mensaje="Sin resultados para esa búsqueda en el SOCE. Prueba con otra palabra o quita los filtros de entidad, provincia, cantón o estado. Si buscas una compra ya realizada con factura, usa la pestaña Ínfima cuantía (IC)."
                       />
                     ) : (
                       <>
@@ -863,8 +863,8 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                     <p className="text-xs text-slate-500">
                       Ingresa al menos uno: palabra clave (si parece un CPC
                       se busca por CPC; si no, por objeto), CPC, factura,
-                      entidad o un rango de fechas. Sin fechas se usa la
-                      ventana del portal (últimos 6 meses). Con o sin
+                      entidad o un rango de fechas. Sin fechas se busca
+                      en los últimos 2 años. Con o sin
                       tildes da igual: «vehiculos» también encuentra
                       «VEHÍCULOS».
                     </p>
@@ -891,12 +891,14 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                     icFiltradas.length === 0 ? (
                       <StateBanner
                         tipo="info"
-                        mensaje="Sin resultados para esa búsqueda en el SOCE. Prueba con otra palabra, CPC, factura o rango de fechas."
+                        mensaje="Sin resultados para esa búsqueda en el SOCE. Prueba con otra palabra, CPC, factura o rango de fechas. Sin fechas se busca en los últimos 2 años; ajústalas si tu compra es más antigua."
                       />
                     ) : (
                       <>
                         <p className="text-sm text-slate-600">
-                          {icFiltradas.length} ínfimas en esta búsqueda
+                          {icFiltradas.length} ínfimas en esta búsqueda. Si
+                          no aparece, refina con más palabras, factura, CPC
+                          o fechas más cortas.
                         </p>
                         {icFiltradas.map((f, i) => (
                           <article

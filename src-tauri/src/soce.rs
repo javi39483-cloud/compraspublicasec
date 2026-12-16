@@ -265,11 +265,13 @@ async fn post_form_cuerpo(
         .send()
         .await
         .map_err(|_| FallaDescarga::Generica)?;
+    // Bytes crudos + lossy: el portal puede meter UTF-8 (tildes en
+    // razones sociales/objetos) en el header, y `to_str()` rechaza todo
+    // valor con bytes >127 perdiendo el payload entero.
     let x_json = respuesta
         .headers()
         .get("x-json")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+        .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
     let cuerpo = leer_cuerpo(respuesta, max_bytes).await?;
     Ok((cuerpo, x_json))
 }
@@ -2021,11 +2023,23 @@ pub fn parsear_infimas_soce(payload: &str) -> Vec<InfimaSoce> {
     salida
 }
 
-/// Ventana de fechas por defecto del formulario IC: últimos ~6 meses
-/// (la página precarga ese rango, de solo-lectura, y valida ≤6 meses).
+/// Tope de filas por variante de tilde en la búsqueda IC: una palabra
+/// amplia («ADQUISICION») trae miles de filas en el portal; sin tope se
+/// paginaban 25 páginas secuenciales (~48 s en vivo). 100 filas (5
+/// páginas) por variante bastan para la lista de la vista.
+const TOPE_IC_POR_VARIANTE: usize = 100;
+
+/// Tope global fusionado de la búsqueda IC (tras unir variantes).
+const TOPE_IC_GLOBAL: usize = 200;
+
+/// Ventana de fechas por defecto del formulario IC: últimos ~2 años.
+/// Verificado en vivo (2026-12-16): el portal honra `f_inicio` mayor a
+/// 6 meses — «ADQUISICION» contó 39 231 con 730 días vs 8 553 con 182, y
+/// la fecha mínima de la última página fue exactamente `f_inicio` en
+/// ambas ventanas.
 fn ventana_fechas_ic() -> (String, String) {
     let hoy = chrono::Utc::now().date_naive();
-    let inicio = hoy - chrono::TimeDelta::days(182);
+    let inicio = hoy - chrono::TimeDelta::days(730);
     (
         inicio.format("%Y-%m-%d").to_string(),
         hoy.format("%Y-%m-%d").to_string(),
@@ -2035,7 +2049,7 @@ fn ventana_fechas_ic() -> (String, String) {
 /// Busca ínfimas cuantía registradas en el buscador público IC del SOCE.
 /// Sin factura/CPC/objeto ⇒ lista vacía sin tocar la red (el frontend
 /// aplica la misma regla). Pagina de 20 en 20 (tamaño fijo de la página)
-/// hasta agotar resultados o el tope de 500.
+/// hasta agotar resultados o el tope por variante ([`TOPE_IC_POR_VARIANTE`]).
 pub async fn buscar_infimas_soce(
     consulta: &BusquedaInfimaSoce,
 ) -> Result<Vec<InfimaSoce>, CommandError> {
@@ -2043,7 +2057,7 @@ pub async fn buscar_infimas_soce(
 }
 
 /// Una búsqueda IC con UN objeto tal cual: pagina de 20 en 20 hasta
-/// agotar resultados o el tope dado (500 por variante en el llamador).
+/// agotar resultados o el tope dado ([`TOPE_IC_POR_VARIANTE`] en el llamador).
 async fn buscar_infimas_una_variante(
     http: &reqwest::Client,
     url: &str,
@@ -2123,8 +2137,8 @@ async fn buscar_infimas_una_variante(
 /// El buscador IC es sensible a tildes (verificado en vivo: conteos
 /// distintos para «VEHICULOS» y «VEHÍCULOS»), así que si el objeto tiene
 /// variantes de tilde se pagina por cada una y se fusiona deduplicando
-/// por factura+CPC+fecha+objeto (tope global 500); si una variante falla
-/// y otra responde, se continúa con la sana.
+/// por factura+CPC+fecha+objeto (tope global [`TOPE_IC_GLOBAL`]); si una
+/// variante falla y otra responde, se continúa con la sana.
 pub(crate) async fn buscar_infimas_soce_en(
     base: &str,
     consulta: &BusquedaInfimaSoce,
@@ -2165,7 +2179,8 @@ pub(crate) async fn buscar_infimas_soce_en(
         crate::sercop::variantes_busqueda(objeto)
     };
     if variantes.len() <= 1 {
-        return buscar_infimas_una_variante(&http, &url, &cookie, consulta, 500).await;
+        return buscar_infimas_una_variante(&http, &url, &cookie, consulta, TOPE_IC_POR_VARIANTE)
+            .await;
     }
     let mut acumulado: Vec<InfimaSoce> = Vec::new();
     let mut vistos: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2173,7 +2188,9 @@ pub(crate) async fn buscar_infimas_soce_en(
     for variante in &variantes {
         let mut consulta_v = consulta.clone();
         consulta_v.objeto = Some(variante.clone());
-        match buscar_infimas_una_variante(&http, &url, &cookie, &consulta_v, 500).await {
+        match buscar_infimas_una_variante(&http, &url, &cookie, &consulta_v, TOPE_IC_POR_VARIANTE)
+            .await
+        {
             Ok(filas) => {
                 for fila in filas {
                     let clave = format!(
@@ -2185,7 +2202,7 @@ pub(crate) async fn buscar_infimas_soce_en(
                     );
                     if vistos.insert(clave) {
                         acumulado.push(fila);
-                        if acumulado.len() >= 500 {
+                        if acumulado.len() >= TOPE_IC_GLOBAL {
                             break;
                         }
                     }
@@ -2197,7 +2214,7 @@ pub(crate) async fn buscar_infimas_soce_en(
                 }
             }
         }
-        if acumulado.len() >= 500 {
+        if acumulado.len() >= TOPE_IC_GLOBAL {
             break;
         }
     }
@@ -3538,6 +3555,88 @@ mod tests {
             .filter_map(|f| f.numero_factura.as_deref())
             .collect();
         assert_eq!(codigos, vec!["F1", "F2", "F3"], "{filas:?}");
+    }
+
+    /// El header `X-JSON` puede traer UTF-8 crudo (tildes en objetos y
+    /// razones sociales): `HeaderValue::to_str()` lo rechaza y se perdía
+    /// el payload; la lectura por bytes debe parsearlo igual.
+    #[tokio::test]
+    async fn buscar_infimas_acepta_xjson_con_utf8_crudo() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/IC/buscarInfima.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        let payload = "([{\"n\":\"001-001-000000001\",\"r\":\"HOSPITAL ÍNFIMA ÑANDÚ\",\"d\":\"ADQUISICIÓN DE MOBILIARIO\",\"c\":\"12345.00.1\",\"f\":\"2026-12-14\",\"co\":\"ADQUISICIÓN DE ARMARIO METÁLICO\",\"ca\":\"1\",\"t\":\"10.50\"}])";
+        Mock::given(method("POST"))
+            .and(path("/servicio/interfazWeb.php"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("\r\n", "text/html; charset=utf-8")
+                    .append_header(
+                        "X-JSON",
+                        reqwest::header::HeaderValue::from_bytes(payload.as_bytes())
+                            .expect("bytes UTF-8 válidos como header"),
+                    ),
+            )
+            .mount(&server)
+            .await;
+        let consulta = BusquedaInfimaSoce {
+            factura: None,
+            cpc: None,
+            objeto: Some("ARMARIO".to_string()),
+            tipo_compra: None,
+            entidad: None,
+            fecha_desde: None,
+            fecha_hasta: None,
+        };
+        let filas = buscar_infimas_soce_en(&server.uri(), &consulta)
+            .await
+            .expect("el X-JSON con UTF-8 crudo debe parsear");
+        assert_eq!(filas.len(), 1, "{filas:?}");
+        assert_eq!(
+            filas[0].objeto_compra.as_deref(),
+            Some("ADQUISICIÓN DE ARMARIO METÁLICO")
+        );
+        assert_eq!(
+            filas[0].razon_social.as_deref(),
+            Some("HOSPITAL ÍNFIMA ÑANDÚ")
+        );
+    }
+
+    /// Vivo contra el SOCE real (manual): la búsqueda IC por palabra
+    /// («ADQUISICION» y «ARMARIO») debe devolver filas en tiempo
+    /// razonable. Ignorado por defecto: requiere red y el portal puede
+    /// cambiar. Correr con `cargo test -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "live: requiere red contra el SOCE real (manual)"]
+    async fn vivo_buscar_infimas_palabra_devuelve_filas() {
+        for palabra in ["ADQUISICION", "ARMARIO"] {
+            let inicio = std::time::Instant::now();
+            let consulta = BusquedaInfimaSoce {
+                factura: None,
+                cpc: None,
+                objeto: Some(palabra.to_string()),
+                tipo_compra: None,
+                entidad: None,
+                fecha_desde: None,
+                fecha_hasta: None,
+            };
+            let filas = buscar_infimas_soce(&consulta)
+                .await
+                .expect("la búsqueda IC viva debe responder sin error");
+            eprintln!(
+                "vivo IC {palabra}: {} filas en {:?} (primera: {:?})",
+                filas.len(),
+                inicio.elapsed(),
+                filas.first().and_then(|f| f.objeto_compra.as_deref())
+            );
+            assert!(
+                !filas.is_empty(),
+                "la búsqueda IC viva por «{palabra}» devolvió 0 filas"
+            );
+        }
     }
 
     #[tokio::test]
