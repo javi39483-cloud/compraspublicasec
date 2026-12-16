@@ -445,6 +445,15 @@ export async function seleccionarArchivoRespaldo(): Promise<string | null> {
 export const PORTAL_BASE =
   "https://datosabiertos.compraspublicas.gob.ec/PLATAFORMA";
 
+/**
+ * Ingreso al portal transaccional SOCE (página de login verificada 200).
+ * Los anexos del proceso (Documentos Anexos) solo se entregan con sesión
+ * SOCE iniciada en el navegador: primero ingresar aquí, luego abrir la
+ * pestaña de documentos del proceso ({@link urlSercopTab}).
+ */
+export const SOCE_INGRESO =
+  "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/";
+
 /** URL de la ficha de un proceso en la plataforma de datos abiertos. */
 export function urlProcesoEnPortal(ocid: string): string {
   return `${PORTAL_BASE}/ocds/${encodeURIComponent(ocid)}`;

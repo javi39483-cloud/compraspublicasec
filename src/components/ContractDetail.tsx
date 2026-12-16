@@ -4,6 +4,7 @@ import {
   abrirEnlace,
   createCard,
   getProcess,
+  SOCE_INGRESO,
   urlProcesoEnPortal,
   urlSercopInfo,
   urlSercopPreguntas,
@@ -853,11 +854,42 @@ export function ContractDetail({
                   </ul>
                 </>
               ) : (
-                <p className="mt-2 text-sm text-slate-600">
-                  Este proceso no incluye documentos en los datos abiertos. En
-                  la ficha del portal encontrarás los documentos anexados del
-                  proceso en el SOCE.
-                </p>
+                <div className="mt-2">
+                  {errorEnlace !== null ? (
+                    <StateBanner tipo="error" mensaje={errorEnlace} />
+                  ) : null}
+                  <p className="text-sm text-slate-600">
+                    Este proceso no incluye documentos descargables en los
+                    datos abiertos. Los documentos anexos (pliegos, términos
+                    de referencia y demás) están en el SOCE: primero ingresa
+                    con tu cuenta SOCE y luego abre la pestaña de documentos
+                    de este proceso (código {codigoSercop}).
+                  </p>
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={abriendoDocUrl === SOCE_INGRESO}
+                      onClick={() => void abrirDocumento(SOCE_INGRESO)}
+                      className={CLASE_BOTON_SECUNDARIO}
+                    >
+                      {abriendoDocUrl === SOCE_INGRESO
+                        ? "Abriendo…"
+                        : "Ingresar al SOCE"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={abriendoDocUrl === urlSercopTab(codigoSercop)}
+                      onClick={() =>
+                        void abrirDocumento(urlSercopTab(codigoSercop))
+                      }
+                      className={CLASE_BOTON_SECUNDARIO}
+                    >
+                      {abriendoDocUrl === urlSercopTab(codigoSercop)
+                        ? "Abriendo…"
+                        : "Abrir documentos anexos en el SOCE"}
+                    </button>
+                  </div>
+                </div>
               )}
             </section>
           </>
