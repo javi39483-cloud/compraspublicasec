@@ -113,6 +113,12 @@ pub struct ProcesoResumen {
     pub provincia: Option<String>,
     /// Cantón (`locality`), si la búsqueda la trae.
     pub canton: Option<String>,
+    /// Textos de producto de la fila de búsqueda: descripciones de
+    /// `items[]` si los trae (hasta 5), o el campo `description` del
+    /// resultado (el resumen «…productos: X» que indexa el servidor).
+    /// Solo exhibición/filtro cliente: el detalle manda.
+    #[serde(default)]
+    pub productos: Vec<String>,
 }
 
 impl ProcesoResumen {
@@ -866,6 +872,25 @@ fn resumen_desde(item: &Value) -> Option<ProcesoResumen> {
         fecha: texto_recortado(item.get("date")),
         provincia: texto_recortado(item.get("region")),
         canton: texto_recortado(item.get("locality")),
+        productos: {
+            let mut productos: Vec<String> = Vec::new();
+            if let Some(arr) = item.get("items").and_then(|v| v.as_array()) {
+                for it in arr {
+                    if productos.len() >= 5 {
+                        break;
+                    }
+                    if let Some(d) = texto_recortado(it.get("description")) {
+                        productos.push(d);
+                    }
+                }
+            }
+            if productos.is_empty() {
+                if let Some(d) = texto_recortado(item.get("description")) {
+                    productos.push(d);
+                }
+            }
+            productos
+        },
     })
 }
 
@@ -1597,6 +1622,13 @@ mod tests {
         );
         assert_eq!(p.provincia.as_deref(), Some("PICHINCHA"));
         assert_eq!(p.canton.as_deref(), Some("QUITO"));
+        // La fila trae `description` con los productos: queda como texto
+        // de producto para coincidencia por palabra clave en cliente.
+        assert!(
+            p.productos.iter().any(|d| d.contains("Sunitinib")),
+            "productos: {:?}",
+            p.productos
+        );
         // Totales oficiales del payload (total/pages).
         assert_eq!(out.pagina.total, Some(138210));
         assert_eq!(out.pagina.paginas, Some(13821));
@@ -1619,6 +1651,7 @@ mod tests {
             fecha: None,
             provincia: None,
             canton: None,
+            productos: vec![],
         };
         let cpc2 = sin_metodo.a_proceso_cpc();
         assert_eq!(cpc2.metodo, "");

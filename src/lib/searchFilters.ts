@@ -200,6 +200,110 @@ export function compararPrecios(
 }
 
 /**
+ * Normaliza un texto para comparar palabras clave: trim, minúsculas y sin
+ * diacríticos (NFD + marcas combinantes). Vacío ⇒ `""`.
+ */
+export function normalizarClave(texto: string): string {
+  return texto
+    .trim()
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[̀-ͯ]/g, "");
+}
+
+/** ¿El término parece un código CPC (solo dígitos ≥4, o dígitos con puntos)? */
+export function esTerminoCpc(termino: string): boolean {
+  const limpio = termino.trim();
+  if (!/^\d+(\.\d+)*$/.test(limpio)) return false;
+  const digitos = limpio.replace(/\./g, "").length;
+  return digitos >= 4 || limpio.includes(".");
+}
+
+/** Campos de un proceso contra los que se prueba la palabra clave. */
+export interface CamposPalabraClave {
+  titulo: string | null;
+  entidad: string | null;
+  ocid: string;
+  cpc_codes: readonly string[];
+  productos?: readonly string[] | null;
+}
+
+/**
+ * ¿La palabra clave (normalizada) aparece en título, entidad, código,
+ * CPCs o productos del proceso? Término vacío ⇒ `true` (sin filtro).
+ * OJO: en las búsquedas OCDS el servidor ya busca en título/productos
+ * (verificado en vivo), así que esto se usa para exhibir el producto
+ * coincidente y para filtrar filas ya traídas de IC/NIC, no para
+ * re-filtrar lo que el servidor devolvió por `search`.
+ */
+export function coincidePalabraClave(
+  campos: CamposPalabraClave,
+  termino: string,
+): boolean {
+  const clave = normalizarClave(termino);
+  if (clave === "") return true;
+  const candidatos: (string | null | undefined)[] = [
+    campos.titulo,
+    campos.entidad,
+    campos.ocid,
+    ...campos.cpc_codes,
+    ...(campos.productos ?? []),
+  ];
+  return candidatos.some(
+    (c) => c != null && normalizarClave(c).includes(clave),
+  );
+}
+
+/** Primer producto que contiene la palabra clave (para la línea «Producto: …»); `null` si ninguno. */
+export function primerProductoCoincidente(
+  productos: readonly string[] | null | undefined,
+  termino: string,
+): string | null {
+  const clave = normalizarClave(termino);
+  if (clave === "" || productos == null) return null;
+  return (
+    productos.find((p) => normalizarClave(p).includes(clave)) ?? null
+  );
+}
+
+/** Filtro cliente de estado del proceso (el listado `search_ocds` no acepta parámetro de estado — verificado en vivo). */
+export type FiltroEstado = "todos" | "en_curso" | "finalizados";
+
+const ESTADOS_EN_CURSO = new Set(["active", "en curso", "en_curso"]);
+const ESTADOS_FINALIZADOS = new Set([
+  "terminated",
+  "complete",
+  "completed",
+  "successful",
+  "cancelled",
+  "canceled",
+  "finalizada",
+  "finalizado",
+  "terminado",
+  "terminada",
+]);
+
+/**
+ * ¿`estado` (crudo OCDS: `active`, `terminated`, … o texto tipo NIC
+ * «En Curso») cae en el filtro elegido? Con `todos` siempre `true`.
+ * Sin estado (`null`) solo pasa con `todos`: el listado de búsqueda
+ * live no trae el campo, así que un filtro activo puede mostrar cero
+ * hasta que el registro lo exponga (se avisa en la UI y se auto-rellena
+ * con páginas siguientes, igual que la exclusión de catálogo).
+ */
+export function coincideEstado(
+  estado: string | null | undefined,
+  filtro: FiltroEstado,
+): boolean {
+  if (filtro === "todos") return true;
+  const clave = normalizarClave(estado ?? "");
+  if (clave === "") return false;
+  return filtro === "en_curso"
+    ? ESTADOS_EN_CURSO.has(clave)
+    : ESTADOS_FINALIZADOS.has(clave);
+}
+
+/**
  * Pagina una lista en memoria (p. ej. preguntas del SOCE en la ficha):
  * `porPagina` (defecto 5; no válido ⇒ 5), `pagina` clampeada a
  * `1..total_paginas` (no finita ⇒ 1; fracciones se truncan). Vacío ⇒

@@ -65,6 +65,7 @@ function resumenDesdeTarjeta(card: PipelineCard): ProcesoResumen {
     monto_usd: card.monto_usd,
     fecha_fin: null,
     cpc_codes: [],
+    productos: [],
     proveedor: null,
     fecha: null,
     provincia: null,

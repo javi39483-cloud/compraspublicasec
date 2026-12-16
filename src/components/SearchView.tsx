@@ -8,7 +8,13 @@ import {
   formatearFechaHora,
   formatearUSD,
 } from "../lib/format";
-import { construirParams, parsePaginaDestino } from "../lib/searchFilters";
+import {
+  coincideEstado,
+  construirParams,
+  parsePaginaDestino,
+  primerProductoCoincidente,
+  type FiltroEstado,
+} from "../lib/searchFilters";
 import type {
   CommandError,
   ProcesoResumen,
@@ -31,8 +37,11 @@ interface SearchViewProps {
 
 /**
  * Vista de búsqueda: filtros → tabla de procesos → paginación.
- * Año/texto/entidad/proveedor/tipo se consultan al SERCOP (el payload de
- * búsqueda no trae provincia, estado ni CPC: no se ofrecen esos filtros).
+ * Año/texto/entidad/proveedor/tipo se consultan al SERCOP (el servidor
+ * SÍ busca también en los productos — verificado en vivo). El estado no
+ * tiene parámetro de servidor honrado ni viene en el listado: se filtra
+ * en cliente sobre lo traído, con auto-relleno de páginas siguientes
+ * (máx. 5 fetches extra) mientras haya menos de 5 visibles.
  * Al seleccionar un proceso, la ficha completa reemplaza a la lista
  * (el estado de filtros/paginación vive aquí y sobrevive al volver).
  */
@@ -42,6 +51,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
   const [entidad, setEntidad] = useState("");
   const [proveedor, setProveedor] = useState("");
   const [tipoFiltro, setTipoFiltro] = useState("");
+  const [estadoFiltro, setEstadoFiltro] = useState<FiltroEstado>("todos");
   const [pagina, setPagina] = useState(1);
   const [paginaInput, setPaginaInput] = useState("");
   const [resultado, setResultado] = useState<SearchOutcome | null>(null);
@@ -89,6 +99,54 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
       setResultado(outcome);
       setPagina(outcome.pagina.pagina);
       setPaginaInput("");
+
+      // Auto-relleno por estado (filtro cliente): el servidor no honra
+      // ningún parámetro de estado y el listado live no trae el campo;
+      // cuando el estado está activo se traen páginas siguientes (máx. 5
+      // fetches extra) hasta juntar 5 visibles o agotar páginas, igual
+      // que en Ínfimas. `pagina`/`ultimosParams` quedan en la última
+      // página traída.
+      if (estadoFiltro !== "todos") {
+        let acumuladas: ProcesoResumen[] = [...outcome.pagina.procesos];
+        let paginaActual = outcome.pagina.pagina;
+        const totalPaginas = outcome.pagina.paginas;
+        const total = outcome.pagina.total;
+        let fetchesExtra = 0;
+        const visiblesDe = (items: readonly ProcesoResumen[]): number =>
+          items.filter((p) => coincideEstado(p.estado, estadoFiltro)).length;
+        while (
+          visiblesDe(acumuladas) < 5 &&
+          fetchesExtra < 5 &&
+          total !== null &&
+          total > 0 &&
+          (totalPaginas === null || paginaActual < totalPaginas)
+        ) {
+          if (seq !== seqRef.current) return;
+          let extra;
+          try {
+            extra = await searchProcesses({ ...params, page: paginaActual + 1 });
+          } catch {
+            break; // se conserva lo ya acumulado
+          }
+          if (seq !== seqRef.current) return;
+          fetchesExtra += 1;
+          paginaActual = extra.pagina.pagina;
+          if (extra.pagina.procesos.length > 0) {
+            acumuladas = [...acumuladas, ...extra.pagina.procesos];
+            const fusion = acumuladas;
+            setResultado((prev) =>
+              prev === null
+                ? prev
+                : { ...prev, pagina: { ...prev.pagina, procesos: fusion } },
+            );
+          }
+          if (extra.pagina.procesos.length === 0) break;
+        }
+        if (fetchesExtra > 0 && seq === seqRef.current) {
+          setPagina(paginaActual);
+          setUltimosParams({ ...params, page: paginaActual });
+        }
+      }
     } catch (e) {
       if (seq !== seqRef.current) return; // respuesta rezagada: no aplica
       // Se conserva el último resultado bueno visible bajo el aviso.
@@ -126,6 +184,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
     setEntidad("");
     setProveedor("");
     setTipoFiltro("");
+    setEstadoFiltro("todos");
     setPaginaInput("");
     setSeleccionado(null);
     void buscar(1, { year: ANO_ACTUAL, page: 1 });
@@ -150,7 +209,16 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
   }
 
   const procesosPagina = resultado?.pagina.procesos ?? [];
-  const visibles = procesosPagina;
+  const visibles =
+    estadoFiltro === "todos"
+      ? procesosPagina
+      : procesosPagina.filter((p) => coincideEstado(p.estado, estadoFiltro));
+  const totalServidor = resultado?.pagina.total ?? null;
+  const sinCoincidenciaEstado =
+    estadoFiltro !== "todos" &&
+    resultado !== null &&
+    procesosPagina.length > 0 &&
+    visibles.length === 0;
   const sinResultadosServidor =
     resultado !== null && procesosPagina.length === 0;
 
@@ -200,7 +268,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
             </div>
             <div>
               <label htmlFor="filtro-texto" className={claseEtiqueta}>
-                Texto
+                Palabra clave (título, objeto o producto)
               </label>
               <input
                 id="filtro-texto"
@@ -259,6 +327,24 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                 ))}
               </select>
             </div>
+            <div>
+              <label htmlFor="filtro-estado" className={claseEtiqueta}>
+                Estado
+              </label>
+              <select
+                id="filtro-estado"
+                value={estadoFiltro}
+                disabled={cargando}
+                onChange={(e) =>
+                  setEstadoFiltro(e.currentTarget.value as FiltroEstado)
+                }
+                className={claseInput}
+              >
+                <option value="todos">Todos los estados</option>
+                <option value="en_curso">En curso</option>
+                <option value="finalizados">Finalizados</option>
+              </select>
+            </div>
           </div>
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -279,8 +365,10 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
               Limpiar
             </button>
             <p className="text-xs text-slate-500">
-              Año, texto, entidad, proveedor y tipo de proceso se consultan al
-              SERCOP.
+              Año, palabra clave (también busca en los productos), entidad,
+              proveedor y tipo de proceso se consultan al SERCOP. El estado
+              se filtra en cliente sobre los resultados traídos (el listado
+              oficial no siempre lo incluye).
             </p>
           </div>
         </div>
@@ -314,6 +402,20 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
               accionLabel="Limpiar filtros"
               onAccion={limpiar}
               accionDeshabilitada={cargando}
+            />
+          ) : null}
+
+          {estadoFiltro !== "todos" && resultado !== null && !cargando ? (
+            <p className="text-sm text-slate-600">
+              {visibles.length} en esta búsqueda
+              {totalServidor !== null ? ` (de ${totalServidor} en total)` : ""}
+            </p>
+          ) : null}
+
+          {sinCoincidenciaEstado && !cargando ? (
+            <StateBanner
+              tipo="info"
+              mensaje="En estas páginas ningún proceso coincide con el estado elegido — pulsa Siguiente para seguir buscando. El listado oficial no incluye el estado siempre; el filtro se aplica sobre el estado cuando el registro lo trae."
             />
           ) : null}
 
@@ -390,6 +492,17 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                           </td>
                           <td className="px-4 py-2.5 text-slate-900">
                             {p.titulo ?? "—"}
+                            {(() => {
+                              const prod = primerProductoCoincidente(
+                                p.productos,
+                                texto,
+                              );
+                              return prod !== null ? (
+                                <span className="mt-0.5 block text-xs font-normal text-slate-500">
+                                  Producto: {prod}
+                                </span>
+                              ) : null;
+                            })()}
                           </td>
                           <td className="px-4 py-2.5 text-slate-700">
                             {p.entidad ?? "—"}

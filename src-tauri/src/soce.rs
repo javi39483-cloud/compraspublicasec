@@ -895,6 +895,11 @@ pub struct NecesidadSoce {
     pub entidad: Option<String>,
     pub direccion_entrega: Option<String>,
     pub contacto: Option<String>,
+    /// URL pública del detalle de esta necesidad
+    /// (`NCORegistroDetalle.cpe?&id={token},&op=0`, ancla de la columna
+    /// Entidad en la respuesta viva), absolutizada al portal SOCE.
+    #[serde(default)]
+    pub url_detalle: Option<String>,
 }
 
 /// Una ínfima cuantía registrada en el buscador público IC
@@ -980,6 +985,34 @@ fn normalizar_fecha_soce(fecha: &str) -> String {
     normalizar_fecha(fecha.trim())
 }
 
+/// Extrae el primer `href` de un fragmento HTML (el ancla de detalle de la
+/// columna Entidad NCO: `../NCO/NCORegistroDetalle.cpe?&id={token},&op=0`)
+/// y lo absolutiza contra la página pública de listado del SOCE. Solo se
+/// conserva si el resultado es https del host SOCE.
+fn href_detalle_absoluto(fragmento: &str) -> Option<String> {
+    let bajo = fragmento.to_lowercase();
+    let pos = bajo.find("href=")?;
+    let resto = fragmento[pos + "href=".len()..].trim_start();
+    let resto = resto
+        .strip_prefix('"')
+        .or_else(|| resto.strip_prefix('\''))
+        .unwrap_or(resto);
+    let fin = resto
+        .find(|c: char| c == '"' || c == '\'' || c == '>' || c.is_whitespace())
+        .unwrap_or(resto.len());
+    let href = resto[..fin].trim().replace("&amp;", "&");
+    if href.is_empty() {
+        return None;
+    }
+    let base = reqwest::Url::parse(&format!("{BASE_PROD}/NCO/FrmNCOListado.cpe")).ok()?;
+    let unida = base.join(&href).ok()?;
+    if url_soce_permitida(unida.as_str()) {
+        Some(unida.to_string())
+    } else {
+        None
+    }
+}
+
 /// Una fila NCO desde su objeto JSON (claves del endpoint DataTables).
 fn necesidad_desde_json(obj: &serde_json::Value) -> Option<NecesidadSoce> {
     let codigo = texto_campo_json(obj, "codigo_contratacion")?;
@@ -1018,6 +1051,7 @@ fn necesidad_desde_json(obj: &serde_json::Value) -> Option<NecesidadSoce> {
         entidad,
         direccion_entrega: texto_campo_json(obj, "direccion_entrega"),
         contacto,
+        url_detalle: texto_campo_json(obj, "url").and_then(|u| href_detalle_absoluto(&u)),
     })
 }
 
@@ -1055,6 +1089,7 @@ fn parsear_necesidades_html(html: &str) -> Vec<NecesidadSoce> {
                 entidad: texto_opcional_html(&celdas[7]),
                 direccion_entrega: texto_opcional_html(&celdas[8]),
                 contacto: texto_opcional_html(&celdas[9]),
+                url_detalle: href_detalle_absoluto(fila),
             });
             if salida.len() >= 500 {
                 break;
@@ -1158,10 +1193,18 @@ const ORDENABLES_NCO: [bool; 10] = [
     false, true, false, false, false, true, false, false, false, true,
 ];
 
-/// Parámetros legados DataTables 1.9 para la búsqueda por descripción en
-/// la columna 4 (`objeto_contratacion`), orden por código descendente
+/// Parámetros legados DataTables 1.9 para buscar `termino` en la columna
+/// `columna` (4 = descripción `objeto_contratacion`, 1 = código
+/// `codigo_contratacion`; verificado en vivo que `sSearch_1` con un
+/// `NIC-…` devuelve exactamente esa fila), orden por código descendente
 /// (mismo orden que pone la página).
-fn params_nco(descripcion: &str, inicio: usize, largo: usize, eco: u32) -> Vec<(String, String)> {
+fn params_nco(
+    termino: &str,
+    columna: usize,
+    inicio: usize,
+    largo: usize,
+    eco: u32,
+) -> Vec<(String, String)> {
     let mut pares: Vec<(String, String)> = vec![
         ("sEcho".to_string(), eco.to_string()),
         ("iColumns".to_string(), "10".to_string()),
@@ -1173,8 +1216,8 @@ fn params_nco(descripcion: &str, inicio: usize, largo: usize, eco: u32) -> Vec<(
         pares.push((format!("mDataProp_{i}"), col.to_string()));
         pares.push((
             format!("sSearch_{i}"),
-            if i == 4 {
-                descripcion.to_string()
+            if i == columna {
+                termino.to_string()
             } else {
                 String::new()
             },
@@ -1195,9 +1238,12 @@ fn params_nco(descripcion: &str, inicio: usize, largo: usize, eco: u32) -> Vec<(
 }
 
 /// Busca necesidades de contratación (NIC) en el listado público NCO del
-/// SOCE por descripción del objeto. Descripción vacía (tras trim) ⇒ lista
-/// vacía SIN tocar la red (el frontend además exige ≥5 caracteres, como
-/// la página oficial). Una sola página de hasta 500 filas.
+/// SOCE: si el término (recortado) empieza con `NIC-` (sin importar caso)
+/// se busca por la columna de código (`sSearch_1`, devuelve exactamente
+/// esa necesidad — verificado en vivo); si no, por la descripción del
+/// objeto (`sSearch_4`). Término vacío ⇒ lista vacía SIN tocar la red
+/// (el frontend además exige ≥5 caracteres para descripciones, como la
+/// página oficial). Una sola página de hasta 500 filas.
 pub async fn buscar_necesidades(descripcion: &str) -> Result<Vec<NecesidadSoce>, CommandError> {
     buscar_necesidades_en(BASE_PROD, descripcion).await
 }
@@ -1218,7 +1264,10 @@ pub(crate) async fn buscar_necesidades_en(
     let mut url = reqwest::Url::parse(&format!("{base_limpia}/NCO/NCORetornaRegistros.cpe"))
         .map_err(|_| error_busqueda_soce())?;
     url.query_pairs_mut().append_pair("lot", "1");
-    let pares = params_nco(desc, 0, 500, 1);
+    let es_codigo = desc
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("NIC-"));
+    let pares = params_nco(desc, if es_codigo { 1 } else { 4 }, 0, 500, 1);
     let (cuerpo, _x_json) = post_form_cuerpo(
         &http,
         url.as_str(),
@@ -2073,6 +2122,13 @@ mod tests {
         assert_eq!(filas[1].tipo_necesidad.as_deref(), Some("Contratación"));
         assert_eq!(filas[1].provincia.as_deref(), Some("CAÑAR"));
         assert_eq!(filas[1].canton.as_deref(), Some("AZOGUES"));
+        // El ancla de Entidad trae el detalle público de la necesidad.
+        assert_eq!(
+            primera.url_detalle.as_deref(),
+            Some(
+                "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/NCO/NCORegistroDetalle.cpe?&id=TOKEN123,&op=0"
+            )
+        );
     }
 
     #[test]
@@ -2142,6 +2198,40 @@ mod tests {
             "la descripción va en sSearch_4: {cuerpo}"
         );
         assert!(cuerpo.contains("iDisplayLength=500"), "{cuerpo}");
+    }
+
+    #[tokio::test]
+    async fn buscar_necesidades_por_codigo_usa_columna_1() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/NCO/FrmNCOListado.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/NCO/NCORetornaRegistros.cpe"))
+            .and(query_param("lot", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(FIXTURE_NCO.to_string(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let filas = buscar_necesidades_en(&server.uri(), "nic-0968503790001-2026-12345")
+            .await
+            .expect("la búsqueda por código del mock debe responder");
+        assert_eq!(filas.len(), 2, "{filas:?}");
+        let peticiones = server.received_requests().await.expect("peticiones");
+        let cuerpo = String::from_utf8_lossy(&peticiones[1].body).into_owned();
+        assert!(
+            cuerpo.contains("sSearch_1=nic-0968503790001-2026-12345"),
+            "el código NIC- va en sSearch_1: {cuerpo}"
+        );
+        assert!(
+            cuerpo.contains("sSearch_4=&"),
+            "sSearch_4 queda vacío buscando por código: {cuerpo}"
+        );
     }
 
     #[tokio::test]

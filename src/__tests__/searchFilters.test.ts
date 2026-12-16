@@ -1,14 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
+  coincideEstado,
+  coincidePalabraClave,
   compararPrecios,
   construirParams,
+  esTerminoCpc,
   filtrarInfimas,
   hayFiltrosCliente,
   isoLocal,
   isoLocalDiasAtras,
+  normalizarClave,
   ordenarInfimas,
   paginarEntradas,
   parsePaginaDestino,
+  primerProductoCoincidente,
   tipoParaSegmentoInfimas,
   TIPO_CATALOGO_DIRECTA,
   type FiltrosInfimas,
@@ -276,6 +281,61 @@ describe("compararPrecios", () => {
       total_pliego: null,
       total_contrato: null,
     });
+  });
+});
+
+describe("palabra clave / estado (helpers de búsqueda)", () => {
+  const proceso = {
+    titulo: "Adquisición de insumos médicos",
+    entidad: "MINISTERIO DE SALUD",
+    ocid: "ocds-5wno2w-SIE-HGLPS-2026-020-2038476",
+    cpc_codes: ["3310000000"],
+    productos: ["Orden de compra para adquirir: Sunitinib 50mg"],
+  };
+
+  it("normalizarClave quita diacríticos, caso y espacios", () => {
+    expect(normalizarClave("  ADQUISICIÓN Sólido ")).toBe("adquisicion solido");
+    expect(normalizarClave("")).toBe("");
+  });
+
+  it("coincidePalabraClave busca en título/entidad/código/CPC/productos", () => {
+    expect(coincidePalabraClave(proceso, "sunitinib")).toBe(true);
+    expect(coincidePalabraClave(proceso, "SALUD")).toBe(true);
+    expect(coincidePalabraClave(proceso, "2038476")).toBe(true);
+    expect(coincidePalabraClave(proceso, "3310000000")).toBe(true);
+    expect(coincidePalabraClave(proceso, "insumos")).toBe(true);
+    expect(coincidePalabraClave(proceso, "inexistente")).toBe(false);
+    expect(coincidePalabraClave(proceso, "  ")).toBe(true);
+  });
+
+  it("primerProductoCoincidente devuelve el producto que matchea o null", () => {
+    expect(primerProductoCoincidente(proceso.productos, "SUNITINIB")).toBe(
+      "Orden de compra para adquirir: Sunitinib 50mg",
+    );
+    expect(primerProductoCoincidente(proceso.productos, "otra")).toBeNull();
+    expect(primerProductoCoincidente(null, "sunitinib")).toBeNull();
+    expect(primerProductoCoincidente(proceso.productos, " ")).toBeNull();
+  });
+
+  it("esTerminoCpc: dígitos ≥4 o dígitos con puntos", () => {
+    expect(esTerminoCpc("85330")).toBe(true);
+    expect(esTerminoCpc("28229.00.1")).toBe(true);
+    expect(esTerminoCpc("12.3")).toBe(true);
+    expect(esTerminoCpc("123")).toBe(false);
+    expect(esTerminoCpc("SERVICIO")).toBe(false);
+    expect(esTerminoCpc(" 85330 ")).toBe(true);
+  });
+
+  it("coincideEstado: todos pasa siempre; sin estado solo pasa con todos", () => {
+    expect(coincideEstado(null, "todos")).toBe(true);
+    expect(coincideEstado(null, "en_curso")).toBe(false);
+    expect(coincideEstado(undefined, "finalizados")).toBe(false);
+    expect(coincideEstado("active", "en_curso")).toBe(true);
+    expect(coincideEstado("active", "finalizados")).toBe(false);
+    expect(coincideEstado("terminated", "finalizados")).toBe(true);
+    expect(coincideEstado("successful", "finalizados")).toBe(true);
+    expect(coincideEstado("En Curso", "en_curso")).toBe(true);
+    expect(coincideEstado("Finalizada", "finalizados")).toBe(true);
   });
 });
 

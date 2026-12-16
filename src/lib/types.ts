@@ -38,6 +38,8 @@ export interface ProcesoResumen {
   provincia: string | null;
   /** Cantón (`locality`), si la búsqueda la trae. */
   canton: string | null;
+  /** Textos de producto de la fila (`description`/ítems de la búsqueda), para coincidencia por palabra clave en cliente. */
+  productos: string[];
 }
 
 /** Una página de resultados de búsqueda. */
@@ -125,6 +127,8 @@ export interface NecesidadSoce {
   entidad: string | null;
   direccion_entrega: string | null;
   contacto: string | null;
+  /** URL pública del detalle de la necesidad (`NCORegistroDetalle.cpe`), si el listado la trae. */
+  url_detalle: string | null;
 }
 
 /** Ínfima cuantía registrada en el buscador público IC del SOCE, espejo de `InfimaSoce` Rust (claves cortas de la respuesta mapeadas). */

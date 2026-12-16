@@ -21,13 +21,18 @@ import {
 } from "../lib/format";
 import { cantonesDeProvincia, PROVINCIAS_EC } from "../lib/geoEcuador";
 import {
+  coincideEstado,
   construirParams,
+  esTerminoCpc,
   filtrarInfimas,
   hayFiltrosCliente,
   isoLocalDiasAtras,
+  normalizarClave,
   ordenarInfimas,
+  primerProductoCoincidente,
   tipoParaSegmentoInfimas,
   TIPO_CATALOGO_DIRECTA,
+  type FiltroEstado,
   type FiltrosInfimas,
   type OrdenInfimas,
 } from "../lib/searchFilters";
@@ -89,6 +94,7 @@ function resumenDesdeFavorito(f: Favorite): ProcesoResumen {
     estado: null,
     fecha_fin: null,
     cpc_codes: [],
+    productos: [],
   };
 }
 
@@ -115,6 +121,8 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
   const [texto, setTexto] = useState("");
   const [entidad, setEntidad] = useState("");
   const [tipoFiltro, setTipoFiltro] = useState("");
+  const [estadoFiltroInfimas, setEstadoFiltroInfimas] =
+    useState<FiltroEstado>("todos");
 
   // Filtros del CLIENTE (sobre la página ya recibida).
   const [provincia, setProvincia] = useState("");
@@ -142,13 +150,14 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
   // Búsquedas SOCE (segmentos NIC e IC): estado local propio, sin tocar
   // los params/paginación OCDS (`ultimosParams`).
   const [descNic, setDescNic] = useState("");
+  const [estadoNic, setEstadoNic] = useState("todos");
   const [resultadosNic, setResultadosNic] = useState<NecesidadSoce[] | null>(
     null,
   );
   const [cargandoNic, setCargandoNic] = useState(false);
   const [errorNic, setErrorNic] = useState<CommandError | null>(null);
   const nicSeqRef = useRef(0);
-  const [objIc, setObjIc] = useState("");
+  const [palabraClaveIc, setPalabraClaveIc] = useState("");
   const [cpcIc, setCpcIc] = useState("");
   const [facturaIc, setFacturaIc] = useState("");
   const [tipoIc, setTipoIc] = useState("");
@@ -242,15 +251,17 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
       setResultado(outcome);
       setPagina(outcome.pagina.pagina);
 
-      // Auto-relleno del segmento Ínfimas: si tras excluir el catálogo
-      // electrónico en cliente quedan menos de 5 visibles (p. ej. la
-      // página vino casi toda CE), se siguen trayendo páginas siguientes
-      // (máx. 5 fetches extra) y se ACUMULAN sus ítems no-CE sobre la
-      // misma página fusionada, hasta juntar 5 visibles o agotar páginas.
+      // Auto-relleno: en el segmento Ínfimas (tras excluir CE en cliente)
+      // o con el filtro de estado activo (cualquier segmento OCDS), si
+      // quedan menos de 5 visibles se siguen trayendo páginas siguientes
+      // (máx. 5 fetches extra) y se acumulan sobre la misma página
+      // fusionada hasta juntar 5 visibles o agotar páginas.
       // `pagina`/`ultimosParams` quedan en la última página traída, así
-      // «Siguiente» continúa desde ahí.
+      // «Siguiente» continúa desde ahí. Ambos filtros (CE + estado) se
+      // componen al contar visibles.
       const seg = segmentoExplicito ?? segmento;
-      if (seg === "infimas") {
+      const excluirCeAuto = seg === "infimas";
+      if (excluirCeAuto || estadoFiltroInfimas !== "todos") {
         const filtrosVacios: FiltrosInfimas = {
           provincia: "",
           canton: "",
@@ -268,7 +279,9 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
           montoMax,
         };
         const visiblesDe = (items: readonly ProcesoResumen[]): number =>
-          filtrarInfimas(items, filtrosClienteActual, true).length;
+          filtrarInfimas(items, filtrosClienteActual, excluirCeAuto).filter(
+            (p) => coincideEstado(p.estado, estadoFiltroInfimas),
+          ).length;
         let acumuladas: ProcesoResumen[] = [...outcome.pagina.procesos];
         let paginaActual = outcome.pagina.pagina;
         const totalPaginas = outcome.pagina.paginas;
@@ -295,11 +308,9 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
           if (seq !== seqRef.current) return;
           fetchesExtra += 1;
           paginaActual = extra.pagina.pagina;
-          const nuevos = filtrarInfimas(
-            extra.pagina.procesos,
-            filtrosVacios,
-            true,
-          );
+          const nuevos = excluirCeAuto
+            ? filtrarInfimas(extra.pagina.procesos, filtrosVacios, true)
+            : extra.pagina.procesos;
           if (nuevos.length > 0) {
             acumuladas = [...acumuladas, ...nuevos];
             const fusion = acumuladas;
@@ -397,12 +408,24 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
     }
   }
 
-  /** Búsqueda de ínfimas registradas en el IC del SOCE (al menos un criterio). */
+  /**
+   * Búsqueda de ínfimas registradas en el IC del SOCE (al menos un
+   * criterio). La palabra clave manda: si parece CPC (dígitos ≥4 o con
+   * puntos) va como `cpc`; si no, como `objeto`. CPC/factura ingresados
+   * en los campos secundarios se conservan (si la palabra clave es CPC
+   * y también hay CPC en su campo, manda la palabra clave).
+   */
   async function buscarIc(): Promise<void> {
+    const clave = palabraClaveIc.trim();
+    const claveEsCpc = clave !== "" && esTerminoCpc(clave);
     const consulta = {
       factura: facturaIc.trim() === "" ? null : facturaIc.trim(),
-      cpc: cpcIc.trim() === "" ? null : cpcIc.trim(),
-      objeto: objIc.trim() === "" ? null : objIc.trim(),
+      cpc: claveEsCpc
+        ? clave
+        : cpcIc.trim() === ""
+          ? null
+          : cpcIc.trim(),
+      objeto: claveEsCpc || clave === "" ? null : clave,
       tipo_compra: tipoIc === "" ? null : tipoIc,
     };
     if (
@@ -476,26 +499,64 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
   // electrónico que traiga el servidor se apartan también en cliente.
   const excluirCatalogo = segmento === "infimas";
   const visibles = ordenarInfimas(
-    filtrarInfimas(procesosPagina, filtrosCliente, excluirCatalogo),
+    filtrarInfimas(procesosPagina, filtrosCliente, excluirCatalogo).filter(
+      (p) => coincideEstado(p.estado, estadoFiltroInfimas),
+    ),
     orden,
   );
-  const clienteActivo = hayFiltrosCliente(filtrosCliente) || excluirCatalogo;
+  const clienteActivo =
+    hayFiltrosCliente(filtrosCliente) ||
+    excluirCatalogo ||
+    estadoFiltroInfimas !== "todos";
   const total = resultado?.pagina.total ?? null;
   const sinResultadosServidor =
     resultado !== null && procesosPagina.length === 0;
   const sinResultadosCliente =
     resultado !== null && procesosPagina.length > 0 && visibles.length === 0;
   // Filas NIC visibles según provincia/cantón elegidos (dataset completo;
-  // comparación sin caso, como en `filtrarInfimas`).
-  const nicFiltradas = (resultadosNic ?? []).filter(
-    (n) =>
+  // comparación sin caso) y la palabra clave tal como se buscó (código
+  // NIC- parcial o descripción, normalizada sin diacríticos).
+  const nicFiltradas = (resultadosNic ?? []).filter((n) => {
+    const terminoNic = normalizarClave(descNic);
+    const coincideTermino =
+      terminoNic === "" ||
+      n.codigo.toLowerCase().includes(descNic.trim().toLowerCase()) ||
+      normalizarClave(n.descripcion ?? "").includes(terminoNic);
+    return (
+      coincideTermino &&
+      (estadoNic === "todos" ||
+        (n.estado ?? "").trim().toLowerCase() ===
+          estadoNic.trim().toLowerCase()) &&
       (provincia === "" ||
         (n.provincia ?? "").trim().toLowerCase() ===
           provincia.trim().toLowerCase()) &&
       (canton === "" ||
         (n.canton ?? "").trim().toLowerCase() ===
-          canton.trim().toLowerCase()),
-  );
+          canton.trim().toLowerCase())
+    );
+  });
+  // Estados distintos presentes en las filas NIC traídas (para el select
+  // de estado del segmento: se adapta a lo que el SOCE devuelva).
+  const estadosNic = [
+    ...new Set(
+      (resultadosNic ?? [])
+        .map((n) => n.estado?.trim() ?? "")
+        .filter((e) => e !== ""),
+    ),
+  ].sort((a, b) => a.localeCompare(b, "es"));
+  // Filas IC visibles según la palabra clave (sobre lo ya traído del
+  // servidor): objeto, descripción CPC, CPC, factura o razón social.
+  const icFiltradas = (resultadosIc ?? []).filter((f) => {
+    const clave = normalizarClave(palabraClaveIc);
+    if (clave === "") return true;
+    return [
+      f.objeto_compra,
+      f.descripcion_cpc,
+      f.cpc,
+      f.numero_factura,
+      f.razon_social,
+    ].some((c) => c != null && normalizarClave(c).includes(clave));
+  });
   const favSet = new Set(favoritos.map((f) => f.ocid));
 
   function cambiarProvincia(valor: string): void {
@@ -520,6 +581,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
     setTexto("");
     setEntidad("");
     setTipoFiltro("");
+    setEstadoFiltroInfimas("todos");
     limpiarCliente();
     setOrden("recientes");
     setMasFiltrosAbiertos(false);
@@ -668,6 +730,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
   if (resultado !== null) {
     if (
       excluirCatalogo &&
+      estadoFiltroInfimas === "todos" &&
       !hayFiltrosCliente(filtrosCliente) &&
       visibles.length === 0 &&
       procesosPagina.length > 0 &&
@@ -732,6 +795,12 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
             {p.titulo ?? codigoProcesoVisible(p.ocid)}
           </button>
         </div>
+        {(() => {
+          const prod = primerProductoCoincidente(p.productos, texto);
+          return prod !== null ? (
+            <p className="mt-1 text-xs text-slate-500">Producto: {prod}</p>
+          ) : null;
+        })()}
         <p className="mt-1.5">
           <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-700">
             {codigoProcesoVisible(p.ocid)}
@@ -917,7 +986,8 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                         className={claseInput}
                       />
                       <p className="mt-1 text-xs text-slate-500">
-                        Escribe al menos 5 caracteres de la descripción.
+                        Escribe la descripción (mín. 5) o pega el código
+                        NIC-…
                       </p>
                     </div>
                     <button
@@ -929,7 +999,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                     </button>
                   </div>
                 </form>
-                <div className="mt-3 grid max-w-xl grid-cols-2 gap-3">
+                <div className="mt-3 grid max-w-3xl grid-cols-2 gap-3 lg:grid-cols-3">
                   <div>
                     <label htmlFor="nic-provincia" className={claseEtiqueta}>
                       Provincia
@@ -968,6 +1038,25 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                       {cantones.map((c) => (
                         <option key={c} value={c}>
                           {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="nic-estado" className={claseEtiqueta}>
+                      Estado (sobre lo cargado)
+                    </label>
+                    <select
+                      id="nic-estado"
+                      value={estadoNic}
+                      disabled={cargandoNic}
+                      onChange={(e) => setEstadoNic(e.currentTarget.value)}
+                      className={claseInput}
+                    >
+                      <option value="todos">Todos los estados</option>
+                      {estadosNic.map((e) => (
+                        <option key={e} value={e}>
+                          {e}
                         </option>
                       ))}
                     </select>
@@ -1069,7 +1158,10 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  void abrirPaginaSoce(URL_SOCE_NCO, setErrorNic)
+                                  void abrirPaginaSoce(
+                                    n.url_detalle ?? URL_SOCE_NCO,
+                                    setErrorNic,
+                                  )
                                 }
                                 className={`${CLASE_BOTON_SECUNDARIO} mt-3`}
                               >
@@ -1099,16 +1191,18 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                   <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
                     <div>
                       <label htmlFor="ic-objeto" className={claseEtiqueta}>
-                        Objeto de compra
+                        Palabra clave (título, objeto o producto)
                       </label>
                       <input
                         id="ic-objeto"
                         type="text"
                         maxLength={200}
-                        placeholder="Ej.: LIMPIEZA"
-                        value={objIc}
+                        placeholder="Ej.: LIMPIEZA o un CPC como 85330"
+                        value={palabraClaveIc}
                         disabled={cargandoIc}
-                        onChange={(e) => setObjIc(e.currentTarget.value)}
+                        onChange={(e) =>
+                          setPalabraClaveIc(e.currentTarget.value)
+                        }
                         className={claseInput}
                       />
                     </div>
@@ -1165,7 +1259,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                       type="submit"
                       disabled={
                         cargandoIc ||
-                        (objIc.trim() === "" &&
+                        (palabraClaveIc.trim() === "" &&
                           cpcIc.trim() === "" &&
                           facturaIc.trim() === "")
                       }
@@ -1174,9 +1268,10 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                       {cargandoIc ? "Buscando…" : "Buscar"}
                     </button>
                     <p className="text-xs text-slate-500">
-                      Ingresa al menos uno: objeto, CPC o número de factura.
-                      La búsqueda usa por defecto los últimos 6 meses (la
-                      ventana del portal).
+                      Ingresa al menos uno: palabra clave (si parece un CPC
+                      se busca por CPC; si no, por objeto), CPC o número de
+                      factura. La búsqueda usa por defecto los últimos 6
+                      meses (la ventana del portal).
                     </p>
                   </div>
                 </form>
@@ -1198,7 +1293,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                     />
                   ) : null}
                   {!cargandoIc && resultadosIc !== null ? (
-                    resultadosIc.length === 0 ? (
+                    icFiltradas.length === 0 ? (
                       <StateBanner
                         tipo="info"
                         mensaje="Sin resultados para esa búsqueda en el SOCE. Prueba con otro objeto, CPC o número de factura."
@@ -1206,9 +1301,9 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                     ) : (
                       <>
                         <p className="text-sm text-slate-600">
-                          {resultadosIc.length} ínfimas en esta búsqueda
+                          {icFiltradas.length} ínfimas en esta búsqueda
                         </p>
-                        {resultadosIc.map((f, i) => (
+                        {icFiltradas.map((f, i) => (
                           <article
                             key={`${f.numero_factura ?? "factura"}-${i}`}
                             className="rounded-lg border border-slate-200 bg-white p-4"
@@ -1300,7 +1395,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
               <div className="flex flex-wrap items-end gap-2">
                 <div className="min-w-64 flex-1">
                   <label htmlFor="inf-q" className={claseEtiqueta}>
-                    Buscar ínfimas
+                    Palabra clave (título, objeto o producto)
                   </label>
                   <input
                     id="inf-q"
@@ -1370,6 +1465,26 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                         ))}
                       </>
                     )}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="inf-estado" className={claseEtiqueta}>
+                    Estado
+                  </label>
+                  <select
+                    id="inf-estado"
+                    value={estadoFiltroInfimas}
+                    disabled={cargando}
+                    onChange={(e) =>
+                      setEstadoFiltroInfimas(
+                        e.currentTarget.value as FiltroEstado,
+                      )
+                    }
+                    className={claseInput}
+                  >
+                    <option value="todos">Todos los estados</option>
+                    <option value="en_curso">En curso</option>
+                    <option value="finalizados">Finalizados</option>
                   </select>
                 </div>
                 <div>
@@ -1613,7 +1728,9 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                 <StateBanner
                   tipo="info"
                   mensaje={
-                    excluirCatalogo && !hayFiltrosCliente(filtrosCliente)
+                    excluirCatalogo &&
+                    estadoFiltroInfimas === "todos" &&
+                    !hayFiltrosCliente(filtrosCliente)
                       ? "En estas páginas solo hay catálogo electrónico — pulsa Siguiente para seguir buscando ínfimas."
                       : "Ninguna ínfima de esta página coincide con los filtros de provincia, cantón, fechas o montos. Ajusta los filtros o ve a otra página."
                   }
