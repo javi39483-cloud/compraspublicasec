@@ -351,6 +351,15 @@ export interface InfoIA {
   detalle: string;
 }
 
+/** Hallazgo de revisión del pliego, espejo de `Hallazgo` Rust. */
+export interface Hallazgo {
+  severidad: string;
+  titulo: string;
+  detalle: string;
+  evidencia: string | null;
+  referencia: string | null;
+}
+
 /** Análisis de un documento (IA local/remota o extractivo), espejo de `AnalisisIA` Rust. */
 export interface AnalisisIA {
   resumen: string;
@@ -366,6 +375,10 @@ export interface AnalisisIA {
   requisitos_minimos: string[];
   /** Divergencias pliego↔contrato cuando hay contrato firmado en el contexto. */
   comparacion_contrato: string[];
+  /** Hallazgos de revisión detectados (vacío en resultados previos al campo). */
+  hallazgos: Hallazgo[];
+  /** Veredicto derivado de los hallazgos (vacío en resultados previos). */
+  veredicto: string;
 }
 
 /** Vista previa de un documento del SOCE, espejo de `VistaPrevia` Rust. */

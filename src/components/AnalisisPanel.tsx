@@ -1,14 +1,39 @@
+import { useState } from "react";
 import { formatearFechaHora } from "../lib/format";
-import type { AnalisisIA } from "../lib/types";
+import { generarInformeCompleto, veredictoDe } from "../lib/informe";
+import type { AnalisisIA, Hallazgo } from "../lib/types";
+import { CLASE_BOTON_SECUNDARIO } from "./clases";
 
 /**
  * Cuerpo compartido del resultado de un análisis (documento local en
  * Revisar o pliego completo del proceso en la ficha): línea meta (modelo ·
- * fecha · fundamento/contexto), resumen y secciones por bullets solo si
- * no están vacías. El contenedor y el título los pone cada vista.
+ * fecha · fundamento/contexto), veredicto, resumen, hallazgos por
+ * severidad y secciones por bullets solo si no están vacías. El botón
+ * «Mostrar informe completo» despliega el informe en texto plano
+ * copiable. El contenedor y el título los pone cada vista.
  * Todos los textos se renderizan como texto React, nunca HTML.
  */
 export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
+  const [mostrarInforme, setMostrarInforme] = useState(false);
+  const [avisoCopia, setAvisoCopia] = useState<string | null>(null);
+  const veredicto = veredictoDe(analisis);
+  const claseVeredicto = veredicto.includes("SIN ERRORES")
+    ? "text-green-700"
+    : veredicto.includes("OBSERVACIONES")
+      ? "text-amber-700"
+      : veredicto.includes("ERRORES GRAVES")
+        ? "text-red-700"
+        : "text-slate-700";
+
+  async function copiarInforme(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(generarInformeCompleto(analisis));
+      setAvisoCopia("Copiado");
+    } catch {
+      setAvisoCopia("No se pudo copiar");
+    }
+  }
+
   const meta = [
     formatearFechaHora(analisis.generado_en),
     analisis.fundamento
@@ -23,9 +48,46 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
 
   return (
     <>
-      <p className="mt-1 text-xs text-slate-500">
-        Modelo: {analisis.modelo} · {meta}
+      <div className="mt-1 flex flex-wrap items-start justify-between gap-2">
+        <p className="text-xs text-slate-500">
+          Modelo: {analisis.modelo} · {meta}
+        </p>
+        <button
+          type="button"
+          aria-expanded={mostrarInforme}
+          onClick={() => {
+            setMostrarInforme((v) => !v);
+            setAvisoCopia(null);
+          }}
+          className={CLASE_BOTON_SECUNDARIO}
+        >
+          Mostrar informe completo
+        </button>
+      </div>
+      <p className={`mt-2 text-sm font-semibold ${claseVeredicto}`}>
+        Veredicto: {veredicto}
       </p>
+      {mostrarInforme ? (
+        <div className="mt-3">
+          <pre className="max-h-96 overflow-auto rounded-md border border-slate-200 bg-slate-50 p-3 text-xs leading-relaxed whitespace-pre-wrap text-slate-800">
+            {generarInformeCompleto(analisis)}
+          </pre>
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void copiarInforme()}
+              className={CLASE_BOTON_SECUNDARIO}
+            >
+              Copiar informe
+            </button>
+            {avisoCopia !== null ? (
+              <span role="status" className="text-xs text-slate-600">
+                {avisoCopia}
+              </span>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
       {analisis.resumen !== "" ? (
         <p className="mt-3 text-sm leading-relaxed text-slate-800">
           {analisis.resumen}
@@ -35,6 +97,20 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
       <SeccionAnalisis
         titulo="Requisitos mínimos"
         items={analisis.requisitos_minimos}
+      />
+      <SeccionHallazgos
+        titulo="Hallazgos graves"
+        hallazgos={analisis.hallazgos.filter((h) => h.severidad === "grave")}
+        clase="text-red-900"
+      />
+      <SeccionHallazgos
+        titulo="Hallazgos medios"
+        hallazgos={analisis.hallazgos.filter((h) => h.severidad === "medio")}
+        clase="text-amber-900"
+      />
+      <SeccionHallazgos
+        titulo="Hallazgos leves"
+        hallazgos={analisis.hallazgos.filter((h) => h.severidad === "leve")}
       />
       <SeccionAnalisis
         titulo="Riesgos y observaciones"
@@ -48,6 +124,41 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
         items={analisis.comparacion_contrato}
       />
     </>
+  );
+}
+
+interface SeccionHallazgosProps {
+  titulo: string;
+  hallazgos: Hallazgo[];
+  clase?: string;
+}
+
+/** Grupo de hallazgos de una severidad; no se renderiza si está vacío. */
+function SeccionHallazgos({ titulo, hallazgos, clase }: SeccionHallazgosProps) {
+  if (hallazgos.length === 0) return null;
+  return (
+    <div className="mt-4">
+      <h4 className="text-sm font-semibold text-slate-900">{titulo}</h4>
+      <ul
+        className={`mt-1 list-disc space-y-1 pl-5 text-sm text-slate-800 ${clase ?? ""}`}
+      >
+        {hallazgos.map((h, i) => (
+          <li key={`${i}-${h.titulo.slice(0, 24)}`}>
+            <span className="font-medium">{h.titulo}:</span> {h.detalle}
+            {h.evidencia != null && h.evidencia !== "" ? (
+              <span className="block text-xs text-slate-600">
+                Evidencia: “{h.evidencia}”
+              </span>
+            ) : null}
+            {h.referencia != null && h.referencia !== "" ? (
+              <span className="block text-xs text-slate-500">
+                Referencia: “{h.referencia}”
+              </span>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

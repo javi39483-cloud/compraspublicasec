@@ -177,6 +177,23 @@ fn cliente_ia_remota(
     builder.build().map_err(|_| error_ia_remota())
 }
 
+/// Hallazgo de revisión del pliego contra la normativa vigente y los
+/// requisitos del documento. `severidad`: `"grave"`, `"medio"` o
+/// `"leve"`. Los textos son de presencia/consistencia en el texto
+/// analizado, nunca conclusiones legales automáticas.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hallazgo {
+    pub severidad: String,
+    pub titulo: String,
+    pub detalle: String,
+    /// Fragmento del documento que sustenta el hallazgo (si aplica).
+    #[serde(default)]
+    pub evidencia: Option<String>,
+    /// Fragmento de la base legal local relacionado (si hay pasaje).
+    #[serde(default)]
+    pub referencia: Option<String>,
+}
+
 /// Resultado de un análisis (con IA local o extractivo básico).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalisisIA {
@@ -205,6 +222,14 @@ pub struct AnalisisIA {
     /// en el contexto (vacío si no hay contrato o son previos al campo).
     #[serde(default)]
     pub comparacion_contrato: Vec<String>,
+    /// Hallazgos de revisión (errores/omisiones detectados) del modelo o
+    /// de las comprobaciones deterministas del texto.
+    #[serde(default)]
+    pub hallazgos: Vec<Hallazgo>,
+    /// Veredicto derivado de los hallazgos (ver
+    /// [`veredicto_desde_hallazgos`]); vacío en resultados previos.
+    #[serde(default)]
+    pub veredicto: String,
 }
 
 /// Destino de almacenamiento de un documento agregado.
@@ -923,6 +948,63 @@ pub fn pasajes_relevantes(
     salida
 }
 
+/// Temas normativos siempre buscados en el corpus (normalizados, sin
+/// tildes): aunque el documento no los mencione, sus pasajes anclan la
+/// revisión de garantías, anticipos, plazos, multas, presupuesto,
+/// requisitos habilitantes, experiencia, patrimonio, forma de pago,
+/// vigencia, evaluación y cronograma.
+const TEMAS_PASAJES_AMPLIADOS: [&str; 12] = [
+    "garantia",
+    "anticipo",
+    "plazo",
+    "multa",
+    "presupuesto referencial",
+    "requisito habilitante",
+    "experiencia",
+    "patrimonio",
+    "forma de pago",
+    "vigencia",
+    "evaluacion",
+    "cronograma",
+];
+
+/// Pasajes base ([`pasajes_relevantes`] 6/6000) aumentados por tema: por
+/// cada tema de [`TEMAS_PASAJES_AMPLIADOS`] se agrega el primer párrafo
+/// del corpus que lo menciona y no esté ya incluido (dedupe por prefijo
+/// del párrafo), hasta `6 + 12` pasajes y ~12000 caracteres en total.
+fn pasajes_ampliados(texto_doc: &str, corpus: &[(String, String)]) -> Vec<String> {
+    let mut salida = pasajes_relevantes(texto_doc, corpus, 6, 6000);
+    let mut caracteres: usize = salida.iter().map(|p| p.chars().count()).sum();
+    'temas: for tema in TEMAS_PASAJES_AMPLIADOS {
+        if salida.len() >= 18 {
+            break;
+        }
+        for (nombre, texto_corpus) in corpus {
+            for parrafo in parrafos(texto_corpus) {
+                if !crate::sercop::sin_tildes(&parrafo)
+                    .to_lowercase()
+                    .contains(tema)
+                {
+                    continue;
+                }
+                let prefijo: String = parrafo.trim().chars().take(80).collect();
+                if prefijo.is_empty() || salida.iter().any(|p| p.contains(&prefijo)) {
+                    continue;
+                }
+                let formateado = format!("[P{}] ({}) {}", salida.len() + 1, nombre, parrafo);
+                let largo = formateado.chars().count();
+                if caracteres > 0 && caracteres + largo > 12_000 {
+                    break 'temas;
+                }
+                caracteres += largo;
+                salida.push(formateado);
+                break;
+            }
+        }
+    }
+    salida
+}
+
 // ---------------------------------------------------------------------------
 // Resumen extractivo básico (sin IA)
 // ---------------------------------------------------------------------------
@@ -1018,6 +1100,8 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
     let resumen = resumen_legible(texto);
 
     let todas = oraciones_legibles(texto);
+    let requisitos_minimos = requisitos_basicos(texto);
+    let hallazgos = hallazgos_basicos(texto, &[], &requisitos_minimos);
     AnalisisIA {
         resumen,
         puntos_clave: oraciones_con(
@@ -1055,8 +1139,10 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
         generado_en: ahora_rfc3339(),
         fundamento: false,
         con_contexto_proceso: false,
-        requisitos_minimos: requisitos_basicos(texto),
+        veredicto: veredicto_desde_hallazgos(&hallazgos),
+        requisitos_minimos,
         comparacion_contrato: Vec::new(),
+        hallazgos,
     }
 }
 
@@ -1089,6 +1175,194 @@ fn requisitos_basicos(texto: &str) -> Vec<String> {
                 break;
             }
         }
+    }
+    salida
+}
+
+/// Veredicto único derivado de los hallazgos: cualquier grave ⇒ errores
+/// graves; cualquier medio ⇒ observaciones; si no, sin errores graves
+/// detectados. Único punto de cómputo (camino IA y extractivo).
+fn veredicto_desde_hallazgos(hallazgos: &[Hallazgo]) -> String {
+    if hallazgos.iter().any(|h| h.severidad == "grave") {
+        "CON ERRORES GRAVES".to_string()
+    } else if hallazgos.iter().any(|h| h.severidad == "medio") {
+        "CON OBSERVACIONES".to_string()
+    } else {
+        "SIN ERRORES GRAVES DETECTADOS".to_string()
+    }
+}
+
+/// Comprobaciones deterministas de presencia en el texto (normalizado
+/// sin tildes): son chequeos de mención, NO conclusiones legales.
+/// `requisitos` es la lista ya calculada (extractiva o del modelo).
+/// Cada hallazgo cita como `referencia` el primer pasaje legal cuyo
+/// texto normalizado contenga el tema, si existe.
+fn hallazgos_basicos(texto: &str, pasajes: &[String], requisitos: &[String]) -> Vec<Hallazgo> {
+    let normalizado = crate::sercop::sin_tildes(texto).to_lowercase();
+    let referencia_para = |tema: &str| -> Option<String> {
+        pasajes
+            .iter()
+            .find(|p| crate::sercop::sin_tildes(p).to_lowercase().contains(tema))
+            .map(|p| truncar_en(p.trim(), 240))
+    };
+    let mut salida: Vec<Hallazgo> = Vec::new();
+    let mut hallazgo =
+        |severidad: &str, titulo: &str, detalle: &str, tema: &str, evidencia: Option<String>| {
+            salida.push(Hallazgo {
+                severidad: severidad.to_string(),
+                titulo: titulo.to_string(),
+                detalle: detalle.to_string(),
+                evidencia,
+                referencia: referencia_para(tema),
+            });
+        };
+
+    if !normalizado.contains("garantia de fiel cumplimiento") {
+        hallazgo(
+            "medio",
+            "Garantía de fiel cumplimiento no mencionada",
+            "El texto analizado no menciona la garantía de fiel cumplimiento. Verifica que el pliego la exija indicando porcentaje y momento de constitución.",
+            "garantia",
+            None,
+        );
+    }
+    // Anticipo mencionado sin garantía de anticipo: el único grave
+    // automático (la evidencia es la oración que menciona el anticipo).
+    let oracion_anticipo = oraciones_legibles(texto).into_iter().find(|o| {
+        crate::sercop::sin_tildes(o)
+            .to_lowercase()
+            .contains("anticipo")
+    });
+    if oracion_anticipo.is_some()
+        && !normalizado.contains("garantia de anticipo")
+        && !normalizado.contains("garantia del anticipo")
+    {
+        hallazgo(
+            "grave",
+            "Anticipo sin garantía de anticipo",
+            "El texto menciona un anticipo pero no exige garantía de anticipo en el texto analizado. Un anticipo sin respaldo deja a la entidad sin cobertura si el contratista incumple.",
+            "anticipo",
+            oracion_anticipo.map(|o| truncar_en(o.trim(), 240)),
+        );
+    }
+    if !normalizado.contains("plazo de ejecucion")
+        && !normalizado.contains("plazo para la ejecucion")
+        && !normalizado.contains("tiempo de ejecucion")
+    {
+        hallazgo(
+            "medio",
+            "Plazo de ejecución no mencionado",
+            "El texto analizado no indica el plazo de ejecución ni el tiempo total de entrega.",
+            "plazo",
+            None,
+        );
+    }
+    if !normalizado.contains("forma de pago") {
+        hallazgo(
+            "medio",
+            "Forma de pago no mencionada",
+            "El texto analizado no describe la forma de pago (anticipo, pagos por planilla, contra entrega o hitos).",
+            "pago",
+            None,
+        );
+    }
+    if !normalizado.contains("multa") && !normalizado.contains("penalidad") {
+        hallazgo(
+            "medio",
+            "Multas o penalidades no mencionadas",
+            "El texto analizado no menciona multas ni penalidades por atraso o incumplimiento.",
+            "multa",
+            None,
+        );
+    }
+    if !normalizado.contains("presupuesto referencial") {
+        hallazgo(
+            "medio",
+            "Presupuesto referencial no mencionado",
+            "El texto analizado no menciona el presupuesto referencial.",
+            "presupuesto",
+            None,
+        );
+    }
+    if requisitos.is_empty() {
+        hallazgo(
+            "medio",
+            "Requisitos mínimos no identificables",
+            "No se identificaron requisitos mínimos ni habilitantes (experiencia, patrimonio, personal, certificaciones) en el texto analizado.",
+            "requisito",
+            None,
+        );
+    }
+    if !normalizado.contains("vigencia de la oferta") && !normalizado.contains("vigencia de oferta")
+    {
+        hallazgo(
+            "leve",
+            "Vigencia de la oferta no mencionada",
+            "El texto analizado no indica la vigencia de la oferta.",
+            "vigencia",
+            None,
+        );
+    }
+    if ![
+        "criterio de evaluacion",
+        "criterios de evaluacion",
+        "parametros de evaluacion",
+        "metodologia de evaluacion",
+    ]
+    .iter()
+    .any(|t| normalizado.contains(t))
+    {
+        hallazgo(
+            "leve",
+            "Criterios de evaluación no mencionados",
+            "El texto analizado no menciona criterios ni metodología de evaluación de ofertas.",
+            "evaluacion",
+            None,
+        );
+    }
+    if !normalizado.contains("cronograma") {
+        hallazgo(
+            "leve",
+            "Cronograma no mencionado",
+            "El texto analizado no menciona un cronograma del proceso.",
+            "cronograma",
+            None,
+        );
+    }
+    salida
+}
+
+/// Convierte los hallazgos crudos del modelo a [`Hallazgo`] tolerantes:
+/// severidad normalizada a grave/medio/leve (otra ⇒ "medio"), titulo y
+/// detalle recortados y no vacíos, textos ≤400 caracteres, tope 12.
+fn hallazgos_desde_modelo(valores: Vec<HallazgoParcial>) -> Vec<Hallazgo> {
+    let mut salida: Vec<Hallazgo> = Vec::new();
+    for h in valores {
+        if salida.len() >= 12 {
+            break;
+        }
+        let titulo = h.titulo.trim().to_string();
+        let detalle = h.detalle.trim().to_string();
+        if titulo.is_empty() || detalle.is_empty() {
+            continue;
+        }
+        let severidad = match h.severidad.trim().to_lowercase().as_str() {
+            "grave" => "grave",
+            "leve" => "leve",
+            _ => "medio",
+        };
+        let limpio = |v: Option<String>| -> Option<String> {
+            v.map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(|s| truncar_en(&s, 400))
+        };
+        salida.push(Hallazgo {
+            severidad: severidad.to_string(),
+            titulo: truncar_en(&titulo, 400),
+            detalle: truncar_en(&detalle, 400),
+            evidencia: limpio(h.evidencia),
+            referencia: limpio(h.referencia),
+        });
     }
     salida
 }
@@ -1195,6 +1469,21 @@ fn guardar_analisis(
     Ok(())
 }
 
+/// Hallazgo crudo del modelo (forma tolerante de [`Hallazgo`]).
+#[derive(Debug, Default, Deserialize)]
+struct HallazgoParcial {
+    #[serde(default)]
+    severidad: String,
+    #[serde(default)]
+    titulo: String,
+    #[serde(default)]
+    detalle: String,
+    #[serde(default)]
+    evidencia: Option<String>,
+    #[serde(default)]
+    referencia: Option<String>,
+}
+
 /// Forma parcial devuelta por el modelo: claves del JSON pedido en el
 /// prompt, todas con default vacío si el modelo las omite.
 #[derive(Debug, Default, Deserialize)]
@@ -1213,6 +1502,8 @@ struct AnalisisParcial {
     requisitos_minimos: Vec<String>,
     #[serde(default)]
     comparacion_contrato: Vec<String>,
+    #[serde(default)]
+    hallazgos: Vec<HallazgoParcial>,
 }
 
 /// Limpia una lista del modelo: recorta, descarta vacíos, tope 10.
@@ -1603,7 +1894,7 @@ async fn analizar_en(
     // Corpus legal opcional: texto de cada documento de la base legal
     // (los que fallen al leerse se saltan en silencio).
     let corpus = cargar_corpus_legal(app_data);
-    let pasajes = pasajes_relevantes(&texto_doc, &corpus, 6, 6000);
+    let pasajes = pasajes_ampliados(&texto_doc, &corpus);
 
     // Contexto oficial del proceso (opcional): si el registro OCDS se
     // puede leer, el análisis contrasta el documento contra él; si no,
@@ -1628,7 +1919,7 @@ fn construir_prompt(
     } else {
         pasajes.join("\n\n")
     };
-    let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array), requisitos_minimos (array: requisitos mínimos o habilitantes exigidos en el pliego — experiencia, patrimonio, personal, certificaciones, equipo, plazos mínimos — solo lo que el texto diga), comparacion_contrato (array: SOLO si el contexto trae contrato firmado, divergencias concretas pliego vs contrato en precios, cantidades, montos o plazos; vacío si no hay contrato). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
+    let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array), requisitos_minimos (array: requisitos mínimos o habilitantes exigidos en el pliego — experiencia, patrimonio, personal, certificaciones, equipo, plazos mínimos — solo lo que el texto diga), comparacion_contrato (array: SOLO si el contexto trae contrato firmado, divergencias concretas pliego vs contrato en precios, cantidades, montos o plazos; vacío si no hay contrato), hallazgos (array de objetos {severidad: \"grave\"|\"medio\"|\"leve\", titulo, detalle, evidencia (fragmento textual del documento, si aplica), referencia (pasaje [P#] relacionado, si aplica)}: errores u omisiones del pliego frente a la normativa vigente y a sus propios requisitos — graves: omisiones críticas como garantías ausentes, anticipo sin garantía que lo respalde, plazos imposibles o ausentes, requisitos imposibles de cumplir o excluyentes sin sustento, criterios de evaluación ausentes o discriminatorios, multas desproporcionadas; medios: garantía de fiel cumplimiento, plazo de ejecución, forma de pago, multas o presupuesto referencial no mencionados; leves: vigencia de la oferta, criterios de evaluación o cronograma no mencionados. Cita la evidencia textual exacta cuando exista; no afirmes incumplimientos que el texto no sustente). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
     let contenido_usuario = match contexto {
         Some(ctx) => {
             instruccion_sistema.push_str(
@@ -1679,6 +1970,8 @@ fn analisis_desde_contenido(
         return Err(error_respuesta_ia());
     }
     let comparacion_modelo = limpiar_lista_modelo(parcial.comparacion_contrato);
+    let hallazgos = hallazgos_desde_modelo(parcial.hallazgos);
+    let veredicto = veredicto_desde_hallazgos(&hallazgos);
     Ok(AnalisisIA {
         resumen: parcial.resumen,
         puntos_clave: parcial.puntos_clave,
@@ -1698,6 +1991,8 @@ fn analisis_desde_contenido(
         } else {
             comparacion_modelo
         },
+        hallazgos,
+        veredicto,
     })
 }
 
@@ -1795,13 +2090,21 @@ pub async fn probar_ia_remota(cfg: &IaRemotaConfig) -> Result<String, CommandErr
 /// Fallback extractivo compartido: resumen básico + prefijo del proceso
 /// y comparación calculada cuando hay contexto. Es la salida honesta sin
 /// IA (Ollama ausente/caído): jamás un error de conexión disfrazado.
-fn extractivo_con_contexto(texto: &str, contexto: &Option<ContextoProceso>) -> AnalisisIA {
+fn extractivo_con_contexto(
+    texto: &str,
+    contexto: &Option<ContextoProceso>,
+    pasajes: &[String],
+) -> AnalisisIA {
     let mut basico = resumen_basico(texto);
     if let Some(ctx) = contexto {
         basico.con_contexto_proceso = true;
         basico.comparacion_contrato = ctx.comparacion.clone();
         basico.resumen = truncar_en(&format!("{}{}", ctx.prefijo, basico.resumen), 1000);
     }
+    // Con pasajes reales las referencias de los hallazgos se resuelven
+    // contra la base legal (resumen_basico las deja vacías).
+    basico.hallazgos = hallazgos_basicos(texto, pasajes, &basico.requisitos_minimos);
+    basico.veredicto = veredicto_desde_hallazgos(&basico.hallazgos);
     basico
 }
 
@@ -1822,7 +2125,13 @@ async fn analizar_texto(
     if let Some(cfg) = ia_remota {
         let cfg = validar_ia_remota(cfg)?;
         let (sistema, usuario) = construir_prompt(texto, &pasajes, contexto.as_ref());
-        return analizar_remoto_chat(&cfg, &sistema, &usuario, &pasajes, &contexto).await;
+        let mut resultado =
+            analizar_remoto_chat(&cfg, &sistema, &usuario, &pasajes, &contexto).await?;
+        if resultado.hallazgos.is_empty() {
+            resultado.hallazgos = hallazgos_basicos(texto, &pasajes, &resultado.requisitos_minimos);
+        }
+        resultado.veredicto = veredicto_desde_hallazgos(&resultado.hallazgos);
+        return Ok(resultado);
     }
     // Modelo efectivo: el pedido (sin tocar la red para detectarlo), o el
     // Qwen detectado, o el primero detectado, o ninguno ⇒ extractivo.
@@ -1839,7 +2148,7 @@ async fn analizar_texto(
     };
 
     let resultado = match modelo_efectivo {
-        None => extractivo_con_contexto(texto, &contexto),
+        None => extractivo_con_contexto(texto, &contexto, &pasajes),
         Some(modelo_usado) => {
             let (instruccion_sistema, contenido_usuario) =
                 construir_prompt(texto, &pasajes, contexto.as_ref());
@@ -1865,12 +2174,12 @@ async fn analizar_texto(
                 .build()
             {
                 Ok(c) => c,
-                Err(_) => return Ok(extractivo_con_contexto(texto, &contexto)),
+                Err(_) => return Ok(extractivo_con_contexto(texto, &contexto, &pasajes)),
             };
             let base_limpia = ollama_base.trim_end_matches('/');
             let cuerpo_texto = match serde_json::to_string(&cuerpo) {
                 Ok(ct) => ct,
-                Err(_) => return Ok(extractivo_con_contexto(texto, &contexto)),
+                Err(_) => return Ok(extractivo_con_contexto(texto, &contexto, &pasajes)),
             };
             let respuesta = match cliente
                 .post(format!("{base_limpia}/api/chat"))
@@ -1880,10 +2189,10 @@ async fn analizar_texto(
                 .await
             {
                 Ok(r) => r,
-                Err(_) => return Ok(extractivo_con_contexto(texto, &contexto)),
+                Err(_) => return Ok(extractivo_con_contexto(texto, &contexto, &pasajes)),
             };
             if !respuesta.status().is_success() {
-                return Ok(extractivo_con_contexto(texto, &contexto));
+                return Ok(extractivo_con_contexto(texto, &contexto, &pasajes));
             }
             let texto_respuesta = respuesta.text().await.map_err(|_| error_respuesta_ia())?;
             let valor: serde_json::Value =
@@ -1897,6 +2206,14 @@ async fn analizar_texto(
         }
     };
 
+    // Punto único de cierre: si el modelo no trajo hallazgos se usan las
+    // comprobaciones deterministas y el veredicto siempre se deriva de
+    // los hallazgos finales (camino IA local; el extractivo ya lo trae).
+    let mut resultado = resultado;
+    if resultado.hallazgos.is_empty() {
+        resultado.hallazgos = hallazgos_basicos(texto, &pasajes, &resultado.requisitos_minimos);
+    }
+    resultado.veredicto = veredicto_desde_hallazgos(&resultado.hallazgos);
     Ok(resultado)
 }
 
@@ -2052,7 +2369,7 @@ pub(crate) async fn analizar_pliego_en(
     // Contexto oficial (best-effort, como en el análisis de un documento).
     let contexto = contexto_del_proceso(Some(sercop), Some(codigo)).await;
     let corpus = cargar_corpus_legal(app_data);
-    let pasajes = pasajes_relevantes(&bundle, &corpus, 6, 6000);
+    let pasajes = pasajes_ampliados(&bundle, &corpus);
     analizar_texto(
         &bundle,
         pasajes,
@@ -2121,7 +2438,7 @@ pub(crate) async fn analizar_documento_remoto_en(
     }
     let contexto = contexto_del_proceso(Some(sercop), codigo).await;
     let corpus = cargar_corpus_legal(app_data);
-    let pasajes = pasajes_relevantes(&texto, &corpus, 6, 6000);
+    let pasajes = pasajes_ampliados(&texto, &corpus);
     analizar_texto(
         &texto,
         pasajes,
@@ -2429,6 +2746,95 @@ mod tests {
             pasajes[0]
         );
         assert!(pasajes[0].contains("garantía"), "{}", pasajes[0]);
+    }
+
+    #[test]
+    fn pasajes_ampliados_agrega_temas_y_respeta_base() {
+        let doc =
+            "El objeto es la contratación del servicio de limpieza institucional de oficinas.";
+        let garantia = "La garantía de fiel cumplimiento garantiza la seriedad de la oferta \
+                        y el cumplimiento de las obligaciones del contratista adjudicado.";
+        let corpus = vec![("Norma de garantías".to_string(), garantia.to_string())];
+        let ampl = pasajes_ampliados(doc, &corpus);
+        assert!(
+            ampl.iter()
+                .any(|p| p.contains("garantía de fiel cumplimiento")),
+            "{ampl:?}"
+        );
+        // Sin corpus ni temas: igual a la base.
+        let vacio: Vec<(String, String)> = Vec::new();
+        assert_eq!(
+            pasajes_ampliados(doc, &vacio),
+            pasajes_relevantes(doc, &vacio, 6, 6000)
+        );
+    }
+
+    #[test]
+    fn hallazgos_basicos_texto_completo_sin_ausencias() {
+        let texto = "La garantía de fiel cumplimiento será del 10% del monto total. \
+                     El plazo de ejecución es de 90 días. \
+                     La forma de pago es contra entrega total. \
+                     Se impondrán multas por atraso en la entrega. \
+                     El presupuesto referencial es de USD 50000. \
+                     La vigencia de la oferta será de 90 días. \
+                     Los criterios de evaluación incluyen precio y experiencia. \
+                     El cronograma incluye las fechas de preguntas y respuestas.";
+        let requisitos = vec!["Experiencia mínima de 2 años".to_string()];
+        let hallazgos = hallazgos_basicos(texto, &[], &requisitos);
+        assert!(hallazgos.is_empty(), "{hallazgos:?}");
+        assert_eq!(
+            veredicto_desde_hallazgos(&hallazgos),
+            "SIN ERRORES GRAVES DETECTADOS"
+        );
+    }
+
+    #[test]
+    fn hallazgos_basicos_anticipo_sin_garantia_es_grave() {
+        let texto = "Se entregará un anticipo del 50% del monto a la firma del contrato. \
+                     El plazo de ejecución es de 60 días.";
+        let pasajes = vec![
+            "[P1] (Ley) El anticipo debe respaldarse con garantía del anticipo por igual valor."
+                .to_string(),
+        ];
+        let hallazgos = hallazgos_basicos(texto, &pasajes, &[]);
+        let grave = hallazgos
+            .iter()
+            .find(|h| h.severidad == "grave")
+            .expect("debe haber un hallazgo grave");
+        assert_eq!(grave.titulo, "Anticipo sin garantía de anticipo");
+        assert!(
+            grave
+                .evidencia
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("anticipo"),
+            "{grave:?}"
+        );
+        assert!(
+            grave
+                .referencia
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("anticipo"),
+            "{grave:?}"
+        );
+        assert_eq!(veredicto_desde_hallazgos(&hallazgos), "CON ERRORES GRAVES");
+        // Solo medios ⇒ observaciones.
+        let solo_medios =
+            hallazgos_basicos("Un texto sin ninguna de las menciones buscadas.", &[], &[]);
+        assert!(solo_medios.iter().all(|h| h.severidad != "grave"));
+        assert_eq!(veredicto_desde_hallazgos(&solo_medios), "CON OBSERVACIONES");
+    }
+
+    #[test]
+    fn analisisia_viejo_deserializa_sin_hallazgos() {
+        let viejo = r#"{"resumen":"x","puntos_clave":[],"riesgos":[],"plazos":[],"montos":[],"modelo":"m","generado_en":"f","fundamento":false}"#;
+        let a: AnalisisIA = serde_json::from_str(viejo).unwrap();
+        assert!(a.hallazgos.is_empty());
+        assert!(a.veredicto.is_empty());
+        assert!(!a.con_contexto_proceso);
     }
 
     #[test]
@@ -3388,6 +3794,11 @@ mod tests {
             "plazos": [],
             "montos": [],
             "requisitos_minimos": ["Experiencia mínima de 3 años"],
+            "hallazgos": [
+                {"severidad": "grave", "titulo": "Anticipo sin garantía", "detalle": "Anticipo del 50% sin respaldo.", "evidencia": "anticipo del 50%", "referencia": "[P1] garantía de anticipo"},
+                {"severidad": "ALTA", "titulo": "Sin cronograma", "detalle": "No hay cronograma en el texto."},
+                {"severidad": "leve", "titulo": "", "detalle": "sin título válido"}
+            ],
             "comparacion_contrato": ["Ítem X: pliego $100 → contrato $90"]
         })
         .to_string();
@@ -3412,6 +3823,16 @@ mod tests {
             analisis.comparacion_contrato,
             vec!["Ítem X: pliego $100 → contrato $90".to_string()]
         );
+        // Hallazgos del modelo: severidad normalizada, sin-título fuera.
+        assert_eq!(analisis.hallazgos.len(), 2, "{:?}", analisis.hallazgos);
+        assert_eq!(analisis.hallazgos[0].severidad, "grave");
+        assert_eq!(analisis.hallazgos[0].titulo, "Anticipo sin garantía");
+        assert_eq!(
+            analisis.hallazgos[0].evidencia.as_deref(),
+            Some("anticipo del 50%")
+        );
+        assert_eq!(analisis.hallazgos[1].severidad, "medio");
+        assert_eq!(analisis.veredicto, "CON ERRORES GRAVES");
         let recibidas = server.received_requests().await.unwrap();
         let chat = recibidas
             .iter()
