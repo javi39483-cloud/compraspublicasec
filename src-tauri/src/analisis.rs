@@ -486,6 +486,73 @@ fn leer_entrada_zip(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, nombre: &str) -> O
     Some(datos)
 }
 
+/// ¿`token` es un valor base64 del `proceso.xml` USHAY que se puede
+/// reemplazar por su texto decodificado? Reglas: longitud ≥8, alfabeto
+/// base64 con relleno `=` solo al final (máx. 2) y longitud total
+/// múltiplo de 4; el decodificado debe ser UTF-8 válido, sin caracteres
+/// de control, ≥90 % imprimible, ≥1 carácter y distinto del token.
+/// Los códigos reales (RUC de 13 dígitos, códigos con guiones) no
+/// cumplen el conjunto y quedan intactos.
+fn valor_base64_decodificado(token: &str) -> Option<String> {
+    if token.len() < 8 || token.len() % 4 != 0 {
+        return None;
+    }
+    let bytes = token.as_bytes();
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 {
+        return None;
+    }
+    let nucleo = &bytes[..bytes.len() - pad];
+    if nucleo.is_empty()
+        || !nucleo
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+    {
+        return None;
+    }
+    let crudos = crate::soce::base64_decodificar(token)?;
+    let texto = String::from_utf8(crudos).ok()?;
+    if texto.is_empty() || texto == token || texto.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let total = texto.chars().count();
+    let imprimibles = texto.chars().filter(|c| !c.is_control()).count();
+    if (imprimibles as f64) / (total as f64) < 0.9 {
+        return None;
+    }
+    Some(texto)
+}
+
+/// Reemplaza, token por token (conservando los separadores), los valores
+/// base64 aceptados por [`valor_base64_decodificado`] con su texto. El
+/// `proceso.xml` del USHAY guarda así TODOS sus campos (entidad, cargos,
+/// fechas…), así que sin esto el texto extraído es ruido ilegible.
+fn decodificar_tokens_base64(texto: &str) -> String {
+    fn empujar(salida: &mut String, token: &str) {
+        match valor_base64_decodificado(token) {
+            Some(decodificado) => salida.push_str(&decodificado),
+            None => salida.push_str(token),
+        }
+    }
+    let mut salida = String::with_capacity(texto.len());
+    let mut token = String::new();
+    for ch in texto.chars() {
+        if ch.is_whitespace() {
+            if !token.is_empty() {
+                let token = std::mem::take(&mut token);
+                empujar(&mut salida, &token);
+            }
+            salida.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    if !token.is_empty() {
+        empujar(&mut salida, &token);
+    }
+    salida
+}
+
 /// USHAY (ZIP del pliego SOCE) desde bytes: secciones `== {entrada} ==`
 /// con el texto de cada `.xml` (ordenado por nombre; `proceso.xml` primero
 /// en la práctica) y de cada `.docx` interno (extraído como DOCX), en ese
@@ -525,7 +592,9 @@ fn extraer_ushay_bytes(bytes: &[u8]) -> Result<String, CommandError> {
             let xml = String::from_utf8_lossy(&datos).into_owned();
             // Separar nodos de texto vecinos (`><` ⇒ `> <`) antes de pelar
             // etiquetas para que no se peguen las palabras entre nodos.
-            xml_a_texto(&xml.replace("><", "> <"))
+            // Los valores del proceso.xml vienen en base64: se decodifican
+            // token a token (los no aceptados quedan tal cual).
+            decodificar_tokens_base64(&xml_a_texto(&xml.replace("><", "> <")))
         } else {
             match extraer_docx_bytes(&datos) {
                 Ok(t) => t,
@@ -869,6 +938,60 @@ fn oraciones(texto: &str) -> Vec<String> {
         .collect()
 }
 
+/// ¿`token` parece basura base64/binaria sin decodificar (blob largo)?
+/// Criterio simple: longitud ≥24 con alfabeto base64 y relleno `=` al
+/// final, o longitud ≥40 totalmente alfanumérica (ninguna palabra real
+/// del español llega a tanto sin espacios). Se ignora puntuación final.
+fn token_parece_basura(token: &str) -> bool {
+    let token = token.trim_end_matches(['.', ',', ';', ':']);
+    let largo = token.chars().count();
+    if largo >= 24
+        && token.ends_with('=')
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+    {
+        return true;
+    }
+    largo >= 40 && token.chars().all(|c| c.is_alphanumeric())
+}
+
+/// Oraciones sin tokens basura: la cabeza de un USHAY sin decodificar
+/// (o de un DOCX con blobs embebidos) no debe contaminar el extractivo.
+fn oraciones_legibles(texto: &str) -> Vec<String> {
+    oraciones(texto)
+        .into_iter()
+        .filter(|o| !o.split_whitespace().any(token_parece_basura))
+        .collect()
+}
+
+/// Resumen extractivo legible: primeras 1–2 oraciones legibles del texto
+/// completo (hasta ~280 caracteres). Sin ninguna oración legible ⇒
+/// frase genérica honesta, jamás volcado de texto crudo.
+fn resumen_legible(texto: &str) -> String {
+    let mut salida = String::new();
+    for oracion in oraciones_legibles(texto) {
+        if salida.is_empty() {
+            salida = oracion;
+            if salida.chars().count() >= 280 {
+                break;
+            }
+            continue;
+        }
+        if salida.chars().count() + 1 + oracion.chars().count() > 280 {
+            break;
+        }
+        salida.push(' ');
+        salida.push_str(&oracion);
+    }
+    if salida.is_empty() {
+        let n = texto.chars().count();
+        format!("El documento tiene {n} caracteres de texto, sin oraciones legibles para resumir.")
+    } else {
+        truncar_en(&salida, 280)
+    }
+}
+
 /// Oraciones que contienen alguna de `claves` (sin distinción de
 /// mayúsculas), hasta `max`, recortadas a 200 caracteres.
 fn oraciones_con(todas: &[String], claves: &[&str], max: usize) -> Vec<String> {
@@ -885,23 +1008,16 @@ fn oraciones_con(todas: &[String], claves: &[&str], max: usize) -> Vec<String> {
     salida
 }
 
-/// Resumen extractivo SIN IA: primeras líneas + oraciones por palabra
-/// clave. Siempre `modelo = "extractivo (sin IA)"` y `fundamento = false`.
+/// Resumen extractivo SIN IA: primeras oraciones legibles + oraciones
+/// por palabra clave. Siempre `modelo = "extractivo (sin IA)"` y
+/// `fundamento = false`.
 pub fn resumen_basico(texto: &str) -> AnalisisIA {
-    // Primeros dos párrafos NO vacíos (sin el mínimo de 40 que usa la
-    // recuperación de pasajes: el resumen debe funcionar con textos cortos).
-    let inicio: Vec<String> = texto
-        .replace("\r\n", "\n")
-        .split("\n\n")
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect();
-    let resumen = truncar_en(
-        &inicio.iter().take(2).cloned().collect::<Vec<_>>().join(" "),
-        600,
-    );
+    // Antes: primeros dos párrafos crudos (la cabeza de un USHAY era
+    // basura base64). Ahora: primeras oraciones legibles de todo el
+    // texto (ver [`resumen_legible`]).
+    let resumen = resumen_legible(texto);
 
-    let todas = oraciones(texto);
+    let todas = oraciones_legibles(texto);
     AnalisisIA {
         resumen,
         puntos_clave: oraciones_con(
@@ -961,7 +1077,7 @@ fn requisitos_basicos(texto: &str) -> Vec<String> {
         "capacidad minim",
     ];
     let mut salida: Vec<String> = Vec::new();
-    for oracion in oraciones(texto) {
+    for oracion in oraciones_legibles(texto) {
         let normalizada = crate::sercop::sin_tildes(&oracion).to_lowercase();
         if !MARCAS.iter().any(|m| normalizada.contains(m)) {
             continue;
@@ -1176,26 +1292,66 @@ struct ContextoProceso {
     comparacion: Vec<String>,
 }
 
-/// Comparación pliego↔contrato desde el detalle: el primer contrato
-/// contra los ítems del pliego (`detalle.items`, preferencia tender),
-/// cruzando por `id` exacto o por clave descripción+CPC normalizada.
-/// Emite línea solo si difiere precio o cantidad; más la línea de monto
-/// total si el monto del contrato difiere >0,5% del referencial.
+/// Comparación pliego↔contrato desde el detalle. Lado pliego:
+/// `detalle.items` (tender) o, si viene vacío, `detalle.items_adjudicados`.
+/// Lado contrato: `contratos[0].items` o, solo si el lado pliego vino del
+/// tender, `items_adjudicados` (si ambos lados quedaran del mismo origen
+/// las diferencias serían vacías y solo va la línea de monto). Cruce por
+/// `id` exacto o clave descripción+CPC normalizada. Con contrato firmado
+/// el resultado NUNCA es vacío: líneas de diferencia (tope 10 con la de
+/// monto), línea de monto siempre que haya monto del contrato (explícito
+/// o suma de subtotales de sus ítems), o la línea honesta final.
 fn comparacion_desde_detalle(detalle: &ProcesoDetalle) -> Vec<String> {
     use crate::sercop::ItemProceso;
     let Some(contrato) = detalle.contratos.first() else {
         return Vec::new();
     };
-    let linea_monto = match (contrato.monto, detalle.monto_usd) {
-        (Some(cm), Some(pm)) if pm > 0.0 && (cm - pm).abs() / pm > 0.005 => {
-            let pct = ((cm - pm) / pm * 1000.0).round() / 10.0;
-            Some(format!(
-                "Monto contrato ${} vs presupuesto referencial ${} ({}%)",
-                numero_contexto(cm),
-                numero_contexto(pm),
-                numero_contexto(pct)
-            ))
+    let vienen_del_tender = !detalle.items.is_empty();
+    let pliego_items: &[ItemProceso] = if vienen_del_tender {
+        &detalle.items
+    } else {
+        &detalle.items_adjudicados
+    };
+    let contrato_items: &[ItemProceso] = if !contrato.items.is_empty() {
+        &contrato.items
+    } else if vienen_del_tender {
+        &detalle.items_adjudicados
+    } else {
+        &[]
+    };
+    let mismo_origen = !vienen_del_tender && contrato.items.is_empty();
+
+    let monto_contrato = contrato.monto.or_else(|| {
+        let mut suma = 0.0;
+        let mut hay = false;
+        for it in contrato_items {
+            if let (Some(precio), Some(cant)) = (it.precio_unitario, it.cantidad) {
+                suma += precio * cant;
+                hay = true;
+            }
         }
+        if hay { Some(suma) } else { None }
+    });
+    let presupuesto = detalle.presupuesto_referencial.or(detalle.monto_usd);
+    let linea_monto = match (monto_contrato, presupuesto) {
+        (Some(cm), Some(pm)) if pm > 0.0 => {
+            if (cm - pm).abs() / pm > 0.005 {
+                let pct = ((cm - pm) / pm * 1000.0).round() / 10.0;
+                Some(format!(
+                    "Monto contrato ${} vs presupuesto referencial ${} ({}%)",
+                    numero_contexto(cm),
+                    numero_contexto(pm),
+                    numero_contexto(pct)
+                ))
+            } else {
+                Some(format!(
+                    "Monto contrato ${} (sin variación frente al presupuesto referencial ${})",
+                    numero_contexto(cm),
+                    numero_contexto(pm)
+                ))
+            }
+        }
+        (Some(cm), _) => Some(format!("Monto contrato ${}", numero_contexto(cm))),
         _ => None,
     };
     let tope_items = if linea_monto.is_some() { 9 } else { 10 };
@@ -1219,66 +1375,74 @@ fn comparacion_desde_detalle(detalle: &ProcesoDetalle) -> Vec<String> {
             cant.map(numero_contexto).unwrap_or_else(|| "—".to_string())
         )
     };
-    let mut usados: Vec<bool> = vec![false; contrato.items.len()];
+    let mut usados: Vec<bool> = vec![false; contrato_items.len()];
     let mut lineas: Vec<String> = Vec::new();
-    for pliego in &detalle.items {
-        if lineas.len() >= tope_items {
-            break;
-        }
-        let id_pliego = pliego.id.as_deref().unwrap_or("").trim();
-        let mut hallado: Option<usize> = None;
-        if !id_pliego.is_empty() {
-            for (j, c) in contrato.items.iter().enumerate() {
-                if !usados[j] && c.id.as_deref().unwrap_or("").trim() == id_pliego {
-                    hallado = Some(j);
-                    break;
-                }
+    if !mismo_origen {
+        for pliego in pliego_items {
+            if lineas.len() >= tope_items {
+                break;
             }
-        }
-        if hallado.is_none() {
-            let clave_pliego = clave(pliego);
-            if clave_pliego != "|" {
-                for (j, c) in contrato.items.iter().enumerate() {
-                    if !usados[j] && clave(c) == clave_pliego {
+            let id_pliego = pliego.id.as_deref().unwrap_or("").trim();
+            let mut hallado: Option<usize> = None;
+            if !id_pliego.is_empty() {
+                for (j, c) in contrato_items.iter().enumerate() {
+                    if !usados[j] && c.id.as_deref().unwrap_or("").trim() == id_pliego {
                         hallado = Some(j);
                         break;
                     }
                 }
             }
+            if hallado.is_none() {
+                let clave_pliego = clave(pliego);
+                if clave_pliego != "|" {
+                    for (j, c) in contrato_items.iter().enumerate() {
+                        if !usados[j] && clave(c) == clave_pliego {
+                            hallado = Some(j);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(idx) = hallado else {
+                continue;
+            };
+            usados[idx] = true;
+            let del_contrato = &contrato_items[idx];
+            let precio_difiere = match (pliego.precio_unitario, del_contrato.precio_unitario) {
+                (Some(a), Some(b)) => a != b,
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            let cantidad_difiere = match (pliego.cantidad, del_contrato.cantidad) {
+                (Some(a), Some(b)) => a != b,
+                (Some(_), None) | (None, Some(_)) => true,
+                (None, None) => false,
+            };
+            if !precio_difiere && !cantidad_difiere {
+                continue;
+            }
+            let desc = pliego
+                .descripcion
+                .as_deref()
+                .map(|d| truncar_en(d.trim(), 60))
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| "Ítem".to_string());
+            lineas.push(format!(
+                "{}: pliego {} → contrato {}",
+                desc,
+                fmt_pc(pliego.precio_unitario, pliego.cantidad),
+                fmt_pc(del_contrato.precio_unitario, del_contrato.cantidad)
+            ));
         }
-        let Some(idx) = hallado else {
-            continue;
-        };
-        usados[idx] = true;
-        let del_contrato = &contrato.items[idx];
-        let precio_difiere = match (pliego.precio_unitario, del_contrato.precio_unitario) {
-            (Some(a), Some(b)) => a != b,
-            (Some(_), None) | (None, Some(_)) => true,
-            (None, None) => false,
-        };
-        let cantidad_difiere = match (pliego.cantidad, del_contrato.cantidad) {
-            (Some(a), Some(b)) => a != b,
-            (Some(_), None) | (None, Some(_)) => true,
-            (None, None) => false,
-        };
-        if !precio_difiere && !cantidad_difiere {
-            continue;
-        }
-        let desc = pliego
-            .descripcion
-            .as_deref()
-            .map(|d| truncar_en(d.trim(), 60))
-            .filter(|d| !d.is_empty())
-            .unwrap_or_else(|| "Ítem".to_string());
-        lineas.push(format!(
-            "{}: pliego {} → contrato {}",
-            desc,
-            fmt_pc(pliego.precio_unitario, pliego.cantidad),
-            fmt_pc(del_contrato.precio_unitario, del_contrato.cantidad)
-        ));
     }
     if let Some(lm) = linea_monto {
         lineas.push(lm);
+    }
+    if lineas.is_empty() {
+        lineas.push(
+            "Existe contrato firmado; el registro no trae montos ni ítems para comparar."
+                .to_string(),
+        );
     }
     lineas
 }
@@ -2623,6 +2787,142 @@ mod tests {
         assert_eq!(ctx.prefijo, "Proceso X-1: ENTIDAD X · sie. ");
     }
 
+    /// Detalle mínimo para las pruebas de comparación (sin contrato).
+    fn detalle_para_comparacion() -> ProcesoDetalle {
+        ProcesoDetalle {
+            ocid: "ocds-5wno2w-X-1".to_string(),
+            codigo_proceso: None,
+            titulo: None,
+            entidad: None,
+            entidad_ruc: None,
+            metodo: None,
+            tipo_proceso: None,
+            estado: None,
+            monto_usd: None,
+            fecha_fin: None,
+            fecha_publicacion: None,
+            fecha_preguntas_hasta: None,
+            fecha_ofertas_hasta: None,
+            fecha_respuestas_hasta: None,
+            fecha_adjudicacion_estimada: None,
+            subasta_inicio: None,
+            subasta_fin: None,
+            categoria_principal: None,
+            numero_oferentes: None,
+            proveedor_adjudicado: None,
+            proveedor_ruc: None,
+            monto_adjudicado: None,
+            fecha_adjudicacion: None,
+            presupuesto_referencial: None,
+            direccion_entidad: None,
+            provincia_entidad: None,
+            canton_entidad: None,
+            participantes: Vec::new(),
+            contratos: Vec::new(),
+            items: Vec::new(),
+            items_adjudicados: Vec::new(),
+            documentos: Vec::new(),
+        }
+    }
+
+    fn item_prueba(
+        id: &str,
+        descripcion: &str,
+        cantidad: f64,
+        precio: f64,
+    ) -> crate::sercop::ItemProceso {
+        crate::sercop::ItemProceso {
+            id: Some(id.to_string()),
+            codigo_cpc: None,
+            descripcion: Some(descripcion.to_string()),
+            cantidad: Some(cantidad),
+            precio_unitario: Some(precio),
+        }
+    }
+
+    fn contrato_prueba(
+        monto: Option<f64>,
+        items: Vec<crate::sercop::ItemProceso>,
+    ) -> crate::sercop::ContratoProceso {
+        crate::sercop::ContratoProceso {
+            id: None,
+            monto,
+            estado: None,
+            fecha_firma: None,
+            inicio: None,
+            fin: None,
+            duracion_dias: None,
+            items,
+            facturas: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn comparacion_solo_adjudicados_y_monto() {
+        let mut d = detalle_para_comparacion();
+        d.monto_usd = Some(200.0);
+        d.items_adjudicados = vec![item_prueba("X", "ARMARIO METALICO", 2.0, 90.0)];
+        d.contratos = vec![contrato_prueba(Some(190.0), vec![])];
+        let ctx = contexto_desde_detalle(&d);
+        assert!(!ctx.comparacion.is_empty(), "{:?}", ctx.comparacion);
+        assert!(
+            ctx.comparacion
+                .iter()
+                .any(|l| l.contains("Monto contrato $190")),
+            "{:?}",
+            ctx.comparacion
+        );
+        assert!(
+            ctx.comparacion
+                .iter()
+                .any(|l| l.contains("presupuesto referencial $200")),
+            "{:?}",
+            ctx.comparacion
+        );
+    }
+
+    #[test]
+    fn comparacion_con_items_del_contrato_muestra_diferencia() {
+        let mut d = detalle_para_comparacion();
+        d.items_adjudicados = vec![item_prueba("X", "ARMARIO METALICO", 2.0, 90.0)];
+        d.contratos = vec![contrato_prueba(
+            None,
+            vec![item_prueba("X", "ARMARIO METALICO", 2.0, 95.0)],
+        )];
+        let ctx = contexto_desde_detalle(&d);
+        assert!(
+            ctx.comparacion
+                .iter()
+                .any(|l| l.contains("pliego $90 x2") && l.contains("contrato $95 x2")),
+            "{:?}",
+            ctx.comparacion
+        );
+        // Sin monto explícito: suma de subtotales del contrato (95×2).
+        assert!(
+            ctx.comparacion
+                .iter()
+                .any(|l| l.contains("Monto contrato $190")),
+            "{:?}",
+            ctx.comparacion
+        );
+    }
+
+    #[test]
+    fn comparacion_sin_contrato_vacia_y_contrato_sin_datos_honesta() {
+        let d = detalle_para_comparacion();
+        assert!(contexto_desde_detalle(&d).comparacion.is_empty());
+        let mut d2 = detalle_para_comparacion();
+        d2.contratos = vec![contrato_prueba(None, vec![])];
+        let ctx = contexto_desde_detalle(&d2);
+        assert_eq!(
+            ctx.comparacion,
+            vec![
+                "Existe contrato firmado; el registro no trae montos ni ítems para comparar."
+                    .to_string()
+            ]
+        );
+    }
+
     #[test]
     fn truncar_y_extraer_no_panican_con_tildes_en_el_borde() {
         // Regresión: cortar un String por bytes en un borde multibyte entra
@@ -2888,6 +3188,80 @@ mod tests {
         assert_eq!(
             extraer_texto_bytes(b"texto plano", "txt").unwrap(),
             "texto plano"
+        );
+    }
+
+    #[test]
+    fn ushay_decodifica_base64_de_proceso_xml() {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opciones = zip::write::SimpleFileOptions::default();
+        zip.start_file("proceso.xml", opciones).unwrap();
+        let razon =
+            crate::soce::base64_codificar(b"EMPRESA PUBLICA MUNICIPAL DE SERVICIOS DE RASTRO");
+        zip.write_all(
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><proceso>\
+                 <entidad>{razon}</entidad>\
+                 <cargo>R0VSRU5URSBHRU5FUkFM</cargo>\
+                 <archivo>QU1PUiBQT1IgQ1VFTkNBIEVNVVJQTEFHLmpwZw==</archivo>\
+                 <fecha>MDEtMDEtMTU=</fecha><ruc>0160048390001</ruc></proceso>"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let texto = extraer_texto_bytes(&bytes, "ushay").unwrap();
+        assert!(
+            texto.contains("EMPRESA PUBLICA MUNICIPAL DE SERVICIOS DE RASTRO"),
+            "{texto}"
+        );
+        assert!(texto.contains("GERENTE GENERAL"), "{texto}");
+        assert!(texto.contains("AMOR POR CUENCA EMURPLAG.jpg"), "{texto}");
+        assert!(texto.contains("01-01-15"), "{texto}");
+        // El RUC (13 dígitos) no es base64 válido: queda intacto.
+        assert!(texto.contains("0160048390001"), "{texto}");
+        assert!(!texto.contains("R0VSRU5URSBHRU5FUkFM"), "{texto}");
+        assert!(
+            !texto.contains("QU1PUiBQT1IgQ1VFTkNBIEVNVVJQTEFHLmpwZw=="),
+            "{texto}"
+        );
+    }
+
+    #[test]
+    fn decodificar_tokens_no_toca_espanol_plano() {
+        // Palabras ≥8 del alfabeto base64 cuya decodificación no es
+        // UTF-8 imprimible (verificado): deben quedar verbatim.
+        let frase = "La adjudicacion y la contratacion exigen cumplimiento de las estimaciones";
+        assert_eq!(decodificar_tokens_base64(frase), frase);
+    }
+
+    #[test]
+    fn resumen_basico_ignora_basura_base64() {
+        let texto = "== proceso.xml == MS4xNi4w \
+            OTIzNjE2NjdhODYxNTMzOWYzYzkyOTRjNjQ4ODMwNTc= MA== MQ== \
+            QU1PUiBQT1IgQ1VFTkNBIEVNVVJQTEFHLmpwZw== R0VSRU5URSBHRU5FUkFM. \
+            La garantía de fiel cumplimiento será equivalente al diez por ciento (10%) \
+            del monto total del contrato. \
+            El plazo de entrega es de treinta días calendario desde la firma.";
+        let analisis = resumen_basico(texto);
+        assert!(
+            !analisis.resumen.split_whitespace().any(token_parece_basura),
+            "{}",
+            analisis.resumen
+        );
+        assert!(!analisis.resumen.contains("=="), "{}", analisis.resumen);
+        assert!(
+            analisis.resumen.to_lowercase().contains("garantía"),
+            "{}",
+            analisis.resumen
+        );
+        assert!(
+            analisis
+                .puntos_clave
+                .iter()
+                .any(|s| s.to_lowercase().contains("garantía")),
+            "{:?}",
+            analisis.puntos_clave
         );
     }
 

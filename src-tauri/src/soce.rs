@@ -2248,7 +2248,7 @@ pub struct VistaPrevia {
 /// Codifica en base64 estándar (alfabeto `A–Za–z0–9+/` con relleno `=`).
 /// Implementación mínima propia: el crate no tiene dependencia `base64`
 /// directa y esta ronda no agrega dependencias.
-fn base64_codificar(bytes: &[u8]) -> String {
+pub(crate) fn base64_codificar(bytes: &[u8]) -> String {
     const ALFABETO: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut salida = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -2270,6 +2270,46 @@ fn base64_codificar(bytes: &[u8]) -> String {
         });
     }
     salida
+}
+
+/// Decodifica base64 estándar estricto (inverso de [`base64_codificar`]):
+/// longitud múltiplo de 4, alfabeto `A–Za–z0–9+/` y relleno `=` solo al
+/// final (máx. 2). Cualquier otra forma ⇒ `None`.
+pub(crate) fn base64_decodificar(texto: &str) -> Option<Vec<u8>> {
+    fn valor(b: u8) -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = texto.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad > 2 || bytes[..bytes.len() - pad].iter().any(|&b| b == b'=') {
+        return None;
+    }
+    let mut salida = Vec::with_capacity(bytes.len() / 4 * 3);
+    for quantum in bytes.chunks(4) {
+        let mut vals = [0u32; 4];
+        for (i, &b) in quantum.iter().enumerate() {
+            vals[i] = if b == b'=' { 0 } else { valor(b)? };
+        }
+        let n = (vals[0] << 18) | (vals[1] << 12) | (vals[2] << 6) | vals[3];
+        salida.push((n >> 16) as u8);
+        if quantum[2] != b'=' {
+            salida.push((n >> 8) as u8);
+        }
+        if quantum[3] != b'=' {
+            salida.push(n as u8);
+        }
+    }
+    Some(salida)
 }
 
 /// MIME de imagen por números mágicos (PNG/JPEG/GIF/WebP), si aplica.
@@ -3740,6 +3780,15 @@ mod tests {
         assert_eq!(base64_codificar(b"fo"), "Zm8=");
         assert_eq!(base64_codificar(b"foo"), "Zm9v");
         assert_eq!(base64_codificar(b"\xff\x00\xfe"), "/wD+");
+        assert_eq!(base64_decodificar("Zg=="), Some(b"f".to_vec()));
+        assert_eq!(base64_decodificar("Zm8="), Some(b"fo".to_vec()));
+        assert_eq!(base64_decodificar("Zm9v"), Some(b"foo".to_vec()));
+        assert_eq!(base64_decodificar("/wD+"), Some(vec![0xff, 0x00, 0xfe]));
+        assert_eq!(base64_decodificar(""), None);
+        assert_eq!(base64_decodificar("Zg="), None);
+        assert_eq!(base64_decodificar("Z==="), None);
+        assert_eq!(base64_decodificar("Zm=v"), None);
+        assert_eq!(base64_decodificar("Zm9!"), None);
     }
 
     #[tokio::test]
