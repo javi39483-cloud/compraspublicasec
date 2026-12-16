@@ -10,6 +10,7 @@ import {
   etiquetaTipoProceso,
   formatearFecha,
   formatearFechaHora,
+  formatearFechaHoraCorta,
   formatearTamano,
   formatearUSD,
 } from "../lib/format";
@@ -58,6 +59,37 @@ describe("formatearFechaHora", () => {
   it("inválida o ausente → —", () => {
     expect(formatearFechaHora(null)).toBe("—");
     expect(formatearFechaHora("basura")).toBe("—");
+  });
+});
+
+describe("formatearFechaHoraCorta", () => {
+  it("formatea `d mmm aaaa, hh:mm` en hora local (construido desde componentes locales)", () => {
+    // Determinista en cualquier zona horaria: el ISO se construye de la
+    // misma hora local que se espera ver de vuelta.
+    const iso = new Date(2026, 11, 10, 20, 0, 0).toISOString();
+    expect(formatearFechaHoraCorta(iso)).toBe("10 dic 2026, 20:00");
+  });
+
+  it("con offset -05:00 formatea la hora LOCAL del instante (sin asumir la zona)", () => {
+    // La expectativa se deriva de la conversión local independiente en el
+    // test (no se asume que la máquina esté en UTC-5).
+    const MESES = ["ene","feb","mar","abr","may","jun","jul","ago","sep","oct","nov","dic"];
+    const d = new Date("2026-12-10T20:00:00-05:00");
+    const pad = (n: number): string => String(n).padStart(2, "0");
+    const esperado = `${d.getDate()} ${MESES[d.getMonth()]} ${d.getFullYear()}, ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    expect(formatearFechaHoraCorta("2026-12-10T20:00:00-05:00")).toBe(esperado);
+  });
+
+  it("rellena hora/minuto a 2 dígitos y no rellena el día", () => {
+    const medianoche = new Date(2026, 0, 5, 0, 5, 0).toISOString();
+    expect(formatearFechaHoraCorta(medianoche)).toBe("5 ene 2026, 00:05");
+  });
+
+  it("inválida o ausente → —", () => {
+    expect(formatearFechaHoraCorta(null)).toBe("—");
+    expect(formatearFechaHoraCorta(undefined)).toBe("—");
+    expect(formatearFechaHoraCorta("")).toBe("—");
+    expect(formatearFechaHoraCorta("no-es-fecha")).toBe("—");
   });
 });
 

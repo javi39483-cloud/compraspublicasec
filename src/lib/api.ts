@@ -450,6 +450,27 @@ export function urlProcesoEnPortal(ocid: string): string {
   return `${PORTAL_BASE}/ocds/${encodeURIComponent(ocid)}`;
 }
 
+/**
+ * URLs públicas del SOCE (portal de contratación) por código corto de
+ * proceso (p. ej. `SIE-HGLPS-2026-020-2038476`): la coma final va DENTRO
+ * del valor codificado (`%2C`), tal como las verifica el portal oficial.
+ * Esas páginas pueden pedir sesión SOCE allí; no son llamadas al backend
+ * de terceros.
+ */
+export function urlSercopTab(codigo: string): string {
+  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=${encodeURIComponent(`${codigo},`)}`;
+}
+
+/** Datos del pliego de un proceso en el SOCE. */
+export function urlSercopInfo(codigo: string): string {
+  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=${encodeURIComponent(`${codigo},`)}`;
+}
+
+/** Preguntas y respuestas de un proceso en el SOCE. */
+export function urlSercopPreguntas(codigo: string): string {
+  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/pregunta.cpe?id=${encodeURIComponent(`${codigo},`)}&pagina=1`;
+}
+
 function esUrlPermitida(url: string): boolean {
   let parsed: URL;
   try {

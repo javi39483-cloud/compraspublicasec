@@ -220,6 +220,33 @@ export function formatearFechaHora(iso: string | null | undefined): string {
   return `${dosDigitos(d.getDate())}/${dosDigitos(d.getMonth() + 1)}/${d.getFullYear()} ${dosDigitos(d.getHours())}:${dosDigitos(d.getMinutes())}`;
 }
 
+const MESES_CORTOS = [
+  "ene",
+  "feb",
+  "mar",
+  "abr",
+  "may",
+  "jun",
+  "jul",
+  "ago",
+  "sep",
+  "oct",
+  "nov",
+  "dic",
+] as const;
+
+/**
+ * ISO → `d mmm aaaa, hh:mm` en hora local (p. ej. `10 dic 2026, 20:00`).
+ * Día sin relleno; hora/minuto con relleno a 2 dígitos. Inválido → `"—"`.
+ */
+export function formatearFechaHoraCorta(
+  iso: string | null | undefined,
+): string {
+  const d = fechaValida(iso);
+  if (d === null) return "—";
+  return `${d.getDate()} ${MESES_CORTOS[d.getMonth()]} ${d.getFullYear()}, ${dosDigitos(d.getHours())}:${dosDigitos(d.getMinutes())}`;
+}
+
 /**
  * Cuenta regresiva en días calendario (local):
  * futuro >1 `Cierra en N días`, 1 `Cierra mañana`, 0 `Cierra hoy`;

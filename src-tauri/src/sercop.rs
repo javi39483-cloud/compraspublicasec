@@ -30,7 +30,11 @@
 //!   `tender.enquiryPeriod.endDate` (estos dos últimos ausentes en la
 //!   muestra ⇒ `fecha_fin = None`; hoy `fecha_ofertas_hasta`/
 //!   `fecha_preguntas_hasta` guardan cada fecha por separado y
-//!   `fecha_fin` conserva el respaldo histórico). El detalle extendido
+//!   `fecha_fin` conserva el respaldo histórico). El cronograma suma
+//!   `enquiryPeriod.maxExtentDate` (`fecha_respuestas_hasta`),
+//!   `awardPeriod.endDate` (`fecha_adjudicacion_estimada`) y
+//!   `auctions.period.{startDate,endDate}` (`subasta_inicio`/`fin`;
+//!   `auctions` como objeto o array tolerantes). El detalle extendido
 //!   (publicación, categoría, oferentes, adjudicación, dirección de la
 //!   entidad, participantes y contratos) sale de `date`,
 //!   `tender.{mainProcurementCategory,numberOfTenderers}`, `awards[]`,
@@ -188,6 +192,19 @@ pub struct ProcesoDetalle {
     /// Hasta cuándo se reciben ofertas (`tender.tenderPeriod.endDate`).
     #[serde(default)]
     pub fecha_ofertas_hasta: Option<String>,
+    /// Hasta cuándo se responden preguntas (`enquiryPeriod.maxExtentDate`).
+    #[serde(default)]
+    pub fecha_respuestas_hasta: Option<String>,
+    /// Adjudicación estimada (`tender.awardPeriod.endDate`).
+    #[serde(default)]
+    pub fecha_adjudicacion_estimada: Option<String>,
+    /// Inicio de la puja/subasta (`auctions.period.startDate`; objeto o
+    /// primer elemento con periodo si viene como array).
+    #[serde(default)]
+    pub subasta_inicio: Option<String>,
+    /// Fin de la puja/subasta (`auctions.period.endDate`).
+    #[serde(default)]
+    pub subasta_fin: Option<String>,
     /// Categoría principal OCDS cruda (`tender.mainProcurementCategory`:
     /// goods/works/services); la UI traduce.
     #[serde(default)]
@@ -1103,6 +1120,28 @@ fn contratos_desde(release: &Value) -> Vec<ContratoProceso> {
     salida
 }
 
+/// Periodo de la puja/subasta desde `auctions`: en la muestra viva de
+/// SIE viene como OBJETO `{period{startDate,endDate},...}`; otras formas
+/// lo traen como array, en cuyo caso se toma el primer elemento con
+/// `period` (y si ninguno lo trae, el primero). Sin `auctions` ⇒ ambos None.
+fn subasta_desde(release: &Value) -> (Option<String>, Option<String>) {
+    let auctions = match release.get("auctions") {
+        Some(v @ Value::Object(_)) => Some(v),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .find(|a| a.get("period").is_some())
+            .or_else(|| arr.first()),
+        _ => None,
+    };
+    let Some(auctions) = auctions else {
+        return (None, None);
+    };
+    (
+        texto_en(auctions, &["period", "startDate"]),
+        texto_en(auctions, &["period", "endDate"]),
+    )
+}
+
 fn texto_recortado(valor: Option<&Value>) -> Option<String> {
     texto(valor)
         .map(|s| s.trim().to_string())
@@ -1219,6 +1258,10 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
 
     let fecha_ofertas_hasta = tender.and_then(|t| texto_en(t, &["tenderPeriod", "endDate"]));
     let fecha_preguntas_hasta = tender.and_then(|t| texto_en(t, &["enquiryPeriod", "endDate"]));
+    let fecha_respuestas_hasta =
+        tender.and_then(|t| texto_en(t, &["enquiryPeriod", "maxExtentDate"]));
+    let fecha_adjudicacion_estimada = tender.and_then(|t| texto_en(t, &["awardPeriod", "endDate"]));
+    let (subasta_inicio, subasta_fin) = subasta_desde(release);
     let numero_oferentes = tender
         .and_then(|t| numero_no_negativo(t.get("numberOfTenderers")))
         .filter(|n| *n <= u64::MAX as f64)
@@ -1254,6 +1297,10 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
         fecha_publicacion: texto(release.get("date")),
         fecha_preguntas_hasta,
         fecha_ofertas_hasta,
+        fecha_respuestas_hasta,
+        fecha_adjudicacion_estimada,
+        subasta_inicio,
+        subasta_fin,
         categoria_principal: tender.and_then(|t| texto_recortado(t.get("mainProcurementCategory"))),
         numero_oferentes,
         proveedor_adjudicado,
@@ -1786,6 +1833,11 @@ mod tests {
         );
         assert_eq!(d.fecha_preguntas_hasta, None);
         assert_eq!(d.fecha_ofertas_hasta, None);
+        // El registro de catálogo no trae periodos de cronograma ni subasta.
+        assert_eq!(d.fecha_respuestas_hasta, None);
+        assert_eq!(d.fecha_adjudicacion_estimada, None);
+        assert_eq!(d.subasta_inicio, None);
+        assert_eq!(d.subasta_fin, None);
         assert_eq!(d.categoria_principal, None);
         assert_eq!(d.numero_oferentes, None);
         assert_eq!(d.presupuesto_referencial, None);
@@ -1977,6 +2029,106 @@ mod tests {
         assert_eq!(c.inicio.as_deref(), Some("2026-02-23T00:00:00-05:00"));
         assert_eq!(c.fin.as_deref(), Some("2027-02-18T00:00:00-05:00"));
         assert_eq!(c.duracion_dias, Some(360));
+    }
+
+    #[test]
+    fn parsear_detalle_cronograma_con_auctions_objeto_y_array() {
+        // Forma objeto (muestra viva SIE-HGLPS-2026-020-2038476): el
+        // cronograma completo sale de los periodos del tender y de
+        // `auctions.period`.
+        let valor_objeto = serde_json::json!({
+            "releases": [{
+                "ocid": "ocds-5wno2w-SIE-HGLPS-2026-020-2038476",
+                "date": "2026-12-01T08:00:00-05:00",
+                "tender": {
+                    "id": "SIE-HGLPS-2026-020-2038476",
+                    "enquiryPeriod": {
+                        "startDate": "2026-12-01T08:00:00-05:00",
+                        "endDate": "2026-12-03T10:00:00-05:00",
+                        "maxExtentDate": "2026-12-05T10:00:00-05:00"
+                    },
+                    "tenderPeriod": {
+                        "startDate": "2026-12-01T08:00:00-05:00",
+                        "endDate": "2026-12-08T10:00:00-05:00"
+                    },
+                    "awardPeriod": {
+                        "startDate": "2026-12-09T08:00:00-05:00",
+                        "endDate": "2026-12-15T17:00:00-05:00"
+                    }
+                },
+                "auctions": {
+                    "period": {
+                        "startDate": "2026-12-10T09:00:00-05:00",
+                        "endDate": "2026-12-10T09:30:00-05:00"
+                    },
+                    "status": "successful"
+                }
+            }]
+        });
+        let d = parsear_detalle(&valor_objeto.to_string(), "ocds-5wno2w-X").unwrap();
+        assert_eq!(
+            d.fecha_publicacion.as_deref(),
+            Some("2026-12-01T08:00:00-05:00")
+        );
+        assert_eq!(
+            d.fecha_preguntas_hasta.as_deref(),
+            Some("2026-12-03T10:00:00-05:00")
+        );
+        assert_eq!(
+            d.fecha_respuestas_hasta.as_deref(),
+            Some("2026-12-05T10:00:00-05:00")
+        );
+        assert_eq!(
+            d.fecha_ofertas_hasta.as_deref(),
+            Some("2026-12-08T10:00:00-05:00")
+        );
+        assert_eq!(d.fecha_fin, d.fecha_ofertas_hasta);
+        assert_eq!(
+            d.fecha_adjudicacion_estimada.as_deref(),
+            Some("2026-12-15T17:00:00-05:00")
+        );
+        assert_eq!(
+            d.subasta_inicio.as_deref(),
+            Some("2026-12-10T09:00:00-05:00")
+        );
+        assert_eq!(d.subasta_fin.as_deref(), Some("2026-12-10T09:30:00-05:00"));
+
+        // Forma array (captura viva local): se toma el primer elemento
+        // CON `period`; sin maxExtentDate ni awardPeriod ⇒ None.
+        let valor_array = serde_json::json!({
+            "releases": [{
+                "ocid": "ocds-5wno2w-SIE-Y-2",
+                "date": "2026-01-05T10:00:00-05:00",
+                "tender": {
+                    "id": "SIE-Y-2",
+                    "enquiryPeriod": {"endDate": "2026-01-07T10:00:00-05:00"},
+                    "tenderPeriod": {"endDate": "2026-01-20T10:00:00-05:00"}
+                },
+                "auctions": [
+                    {"id": "sin-periodo"},
+                    {"period": {
+                        "startDate": "2026-01-21T13:15:00-05:00",
+                        "endDate": "2026-01-21T13:30:00-05:00"
+                    }}
+                ]
+            }]
+        });
+        let d2 = parsear_detalle(&valor_array.to_string(), "ocds-5wno2w-Y").unwrap();
+        assert_eq!(
+            d2.fecha_preguntas_hasta.as_deref(),
+            Some("2026-01-07T10:00:00-05:00")
+        );
+        assert_eq!(d2.fecha_respuestas_hasta, None);
+        assert_eq!(
+            d2.fecha_ofertas_hasta.as_deref(),
+            Some("2026-01-20T10:00:00-05:00")
+        );
+        assert_eq!(d2.fecha_adjudicacion_estimada, None);
+        assert_eq!(
+            d2.subasta_inicio.as_deref(),
+            Some("2026-01-21T13:15:00-05:00")
+        );
+        assert_eq!(d2.subasta_fin.as_deref(), Some("2026-01-21T13:30:00-05:00"));
     }
 
     #[tokio::test]

@@ -126,6 +126,14 @@ export interface ProcesoDetalle {
   fecha_preguntas_hasta: string | null;
   /** Hasta cuándo se reciben ofertas (`tenderPeriod.endDate`). */
   fecha_ofertas_hasta: string | null;
+  /** Hasta cuándo se responden preguntas (`enquiryPeriod.maxExtentDate`). */
+  fecha_respuestas_hasta: string | null;
+  /** Adjudicación estimada (`awardPeriod.endDate`). */
+  fecha_adjudicacion_estimada: string | null;
+  /** Inicio de la puja/subasta (`auctions.period.startDate`). */
+  subasta_inicio: string | null;
+  /** Fin de la puja/subasta (`auctions.period.endDate`). */
+  subasta_fin: string | null;
   /** Categoría principal OCDS cruda (`goods`/`works`/`services`). */
   categoria_principal: string | null;
   numero_oferentes: number | null;

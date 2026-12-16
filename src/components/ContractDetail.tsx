@@ -5,10 +5,12 @@ import {
   createCard,
   getProcess,
   urlProcesoEnPortal,
+  urlSercopInfo,
+  urlSercopPreguntas,
+  urlSercopTab,
 } from "../lib/api";
 import {
   codigoProcesoVisible,
-  cuentaRegresiva,
   etiquetaCategoria,
   etiquetaEstadoContrato,
   etiquetaMetodo,
@@ -16,6 +18,7 @@ import {
   etiquetaTipoProceso,
   formatearFecha,
   formatearFechaHora,
+  formatearFechaHoraCorta,
   formatearUSD,
 } from "../lib/format";
 import type {
@@ -58,7 +61,7 @@ function ubicacion(
 
 /**
  * Ficha completa de un proceso: página a ancho completo que reemplaza a
- * la lista (datos del proceso, fechas clave, ítems, adjudicación,
+ * la lista (datos del proceso, cronograma, ítems, adjudicación,
  * participantes, contratos y documentos). La carga/guarda/portal sigue
  * el mismo contrato que el panel anterior.
  */
@@ -177,6 +180,24 @@ export function ContractDetail({
     }
   }
 
+  // Enlaces directos al SOCE (www.compraspublicas.gob.ec): comparten el
+  // mismo guarda en vuelo (`abriendoPortal`) y el banner `errorEnlace`
+  // del botón del portal de datos abiertos.
+  async function abrirEnlaceSercop(url: string): Promise<void> {
+    if (abriendoPortal) return;
+    setAbriendoPortal(true);
+    try {
+      await abrirEnlace(url);
+      setErrorEnlace(null);
+    } catch {
+      setErrorEnlace(
+        "No se pudo abrir el enlace en SERCOP. Ábrelo desde tu navegador.",
+      );
+    } finally {
+      setAbriendoPortal(false);
+    }
+  }
+
   async function abrirDocumento(url: string): Promise<void> {
     if (abriendoDocUrl !== null) return;
     setAbriendoDocUrl(url);
@@ -192,9 +213,10 @@ export function ContractDetail({
     }
   }
 
-  const fechaOfertas = detalle?.fecha_ofertas_hasta ?? detalle?.fecha_fin ?? null;
-  const regresiva =
-    fechaOfertas != null ? cuentaRegresiva(fechaOfertas, Date.now()) : null;
+  // Código corto para las URLs públicas del SOCE (detalle o el visible
+  // derivado del OCID mientras el detalle aún no llega).
+  const codigoSercop =
+    detalle?.codigo_proceso ?? codigoProcesoVisible(proceso.ocid);
   const montoPrincipal =
     detalle?.monto_adjudicado ?? detalle?.monto_usd ?? proceso.monto_usd;
   const estadoCrudo =
@@ -285,52 +307,55 @@ export function ContractDetail({
       : []),
   ];
 
-  const firmaPrimerContrato = detalle?.contratos?.[0]?.fecha_firma ?? null;
-  const camposFechas: Campo[] = [
-    ...(detalle?.fecha_publicacion != null &&
-    detalle.fecha_publicacion !== ""
-      ? [
-          {
-            etiqueta: "Publicación",
-            valor: formatearFechaHora(detalle.fecha_publicacion),
-          },
-        ]
-      : []),
-    ...(detalle?.fecha_preguntas_hasta != null &&
-    detalle.fecha_preguntas_hasta !== ""
-      ? [
-          {
-            etiqueta: "Preguntas hasta",
-            valor: formatearFechaHora(detalle.fecha_preguntas_hasta),
-          },
-        ]
-      : []),
-    ...(fechaOfertas != null && fechaOfertas !== ""
-      ? [
-          {
-            etiqueta: "Ofertas hasta",
-            valor: `${formatearFechaHora(fechaOfertas)}${regresiva ? ` · ${regresiva}` : ""}`,
-          },
-        ]
-      : []),
-    ...(detalle?.fecha_adjudicacion != null &&
-    detalle.fecha_adjudicacion !== ""
-      ? [
-          {
-            etiqueta: "Adjudicación",
-            valor: formatearFechaHora(detalle.fecha_adjudicacion),
-          },
-        ]
-      : []),
-    ...(firmaPrimerContrato != null && firmaPrimerContrato !== ""
-      ? [
-          {
-            etiqueta: "Firma de contrato",
-            valor: formatearFechaHora(firmaPrimerContrato),
-          },
-        ]
-      : []),
+  // Cronograma: hitos del registro oficial en orden, solo los presentes
+  // con fecha legible, ordenados por instante (orden estable). «Límite
+  // entrega ofertas» usa SOLO `fecha_ofertas_hasta` (nunca el respaldo
+  // `fecha_fin`, que podría ser la fecha de preguntas).
+  const hitosCrudos: { etiqueta: string; iso: string | null | undefined }[] = [
+    { etiqueta: "Publicación", iso: detalle?.fecha_publicacion },
+    { etiqueta: "Límite preguntas", iso: detalle?.fecha_preguntas_hasta },
+    { etiqueta: "Límite respuestas", iso: detalle?.fecha_respuestas_hasta },
+    { etiqueta: "Límite entrega ofertas", iso: detalle?.fecha_ofertas_hasta },
+    { etiqueta: "Inicio puja", iso: detalle?.subasta_inicio },
+    { etiqueta: "Final puja", iso: detalle?.subasta_fin },
+    {
+      etiqueta: "Adjudicación estimada",
+      iso: detalle?.fecha_adjudicacion_estimada,
+    },
+    { etiqueta: "Adjudicación", iso: detalle?.fecha_adjudicacion },
+    {
+      etiqueta: "Firma de contrato",
+      iso: detalle?.contratos?.[0]?.fecha_firma,
+    },
   ];
+  const cronograma = hitosCrudos
+    .filter(
+      (h): h is { etiqueta: string; iso: string } =>
+        h.iso != null && h.iso !== "",
+    )
+    .map((h) => ({ ...h, ts: new Date(h.iso).getTime() }))
+    .filter((h) => !Number.isNaN(h.ts))
+    .sort((a, b) => a.ts - b.ts);
+  const ahoraMs = Date.now();
+  const indiceProximoHito = cronograma.findIndex((h) => h.ts > ahoraMs);
+
+  // Reporte de precios (mini-línea): solo si hay monto adjudicado y TODOS
+  // los ítems traen cantidad y precio unitario, con total referencial > 0.
+  const reportePrecios: string | null = ((): string | null => {
+    if (detalle?.monto_adjudicado == null || detalle.items.length === 0) {
+      return null;
+    }
+    let totalReferencial = 0;
+    for (const item of detalle.items) {
+      if (item.cantidad == null || item.precio_unitario == null) return null;
+      totalReferencial += item.cantidad * item.precio_unitario;
+    }
+    if (!(totalReferencial > 0)) return null;
+    const adjudicado = detalle.monto_adjudicado;
+    const pct = ((adjudicado - totalReferencial) / totalReferencial) * 100;
+    const pctTexto = `${pct >= 0 ? "+" : "-"}${Math.abs(pct).toFixed(1)}%`;
+    return `Precio referencial total: ${formatearUSD(totalReferencial)} · Adjudicado: ${formatearUSD(adjudicado)} · Diferencia: ${pctTexto}`;
+  })();
 
   const camposAdjudicacion: Campo[] = [
     ...(detalle?.proveedor_adjudicado != null &&
@@ -440,6 +465,14 @@ export function ContractDetail({
           </button>
           <button
             type="button"
+            disabled={abriendoPortal}
+            onClick={() => void abrirEnlaceSercop(urlSercopTab(codigoSercop))}
+            className={CLASE_BOTON_SECUNDARIO}
+          >
+            Ver en SERCOP
+          </button>
+          <button
+            type="button"
             disabled={guardando || yaGuardado || detalle === null}
             onClick={() => void guardarEnPipeline()}
             className="rounded-md bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
@@ -512,19 +545,73 @@ export function ContractDetail({
                   </div>
                 ))}
               </dl>
+              <button
+                type="button"
+                disabled={abriendoPortal}
+                onClick={() =>
+                  void abrirEnlaceSercop(urlSercopInfo(codigoSercop))
+                }
+                className={`${CLASE_BOTON_SECUNDARIO} mt-3`}
+              >
+                Ver datos del pliego en SERCOP
+              </button>
             </section>
 
-            {camposFechas.length > 0 ? (
-              <section aria-label="Fechas clave">
-                <h3 className={CLASE_TITULO_SECCION}>Fechas clave</h3>
-                <dl className="mt-3 grid gap-x-6 gap-y-3 sm:grid-cols-2">
-                  {camposFechas.map((campo) => (
-                    <div key={campo.etiqueta}>
-                      <dt className={CLASE_ETIQUETA_CAMPO}>{campo.etiqueta}</dt>
-                      <dd className={CLASE_VALOR_CAMPO}>{campo.valor}</dd>
-                    </div>
-                  ))}
-                </dl>
+            {cronograma.length > 0 ? (
+              <section aria-label="Cronograma">
+                <h3 className={CLASE_TITULO_SECCION}>Cronograma</h3>
+                <ol className="mt-3 flex flex-col">
+                  {cronograma.map((hito, i) => {
+                    const esPasado = hito.ts <= ahoraMs;
+                    const esProximo = i === indiceProximoHito;
+                    return (
+                      <li
+                        key={`${hito.etiqueta}-${i}`}
+                        className="flex items-center gap-3 py-1.5"
+                      >
+                        <span
+                          aria-hidden="true"
+                          className={
+                            esPasado
+                              ? "flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-600 text-[10px] font-bold text-white"
+                              : esProximo
+                                ? "flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 border-emerald-600 bg-white ring-2 ring-emerald-200"
+                                : "flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-slate-300 bg-white"
+                          }
+                        >
+                          {esPasado ? "✓" : ""}
+                        </span>
+                        <span className="w-40 shrink-0 font-mono text-xs text-slate-600">
+                          {formatearFechaHoraCorta(hito.iso)}
+                        </span>
+                        <span
+                          className={
+                            esProximo
+                              ? "text-sm font-semibold text-slate-900"
+                              : "text-sm text-slate-700"
+                          }
+                        >
+                          {hito.etiqueta}
+                        </span>
+                        {esProximo ? (
+                          <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs font-medium text-emerald-800">
+                            Próximo hito
+                          </span>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ol>
+                <button
+                  type="button"
+                  disabled={abriendoPortal}
+                  onClick={() =>
+                    void abrirEnlaceSercop(urlSercopPreguntas(codigoSercop))
+                  }
+                  className={`${CLASE_BOTON_SECUNDARIO} mt-3`}
+                >
+                  Ir a preguntas y respuestas (SOCE)
+                </button>
               </section>
             ) : null}
 
@@ -596,6 +683,11 @@ export function ContractDetail({
                     </div>
                   ))}
                 </dl>
+                {reportePrecios !== null ? (
+                  <p className="mt-3 text-sm text-slate-700">
+                    {reportePrecios}
+                  </p>
+                ) : null}
               </section>
             ) : null}
 

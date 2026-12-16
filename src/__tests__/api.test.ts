@@ -53,6 +53,9 @@ import {
   seleccionarDestinoRespaldo,
   setCpcSettings,
   urlProcesoEnPortal,
+  urlSercopInfo,
+  urlSercopPreguntas,
+  urlSercopTab,
 } from "../lib/api";
 
 const mockInvoke = invoke as unknown as Mock;
@@ -181,6 +184,37 @@ describe("abrirEnlace", () => {
     await expect(
       abrirEnlace(urlProcesoEnPortal("ocds-5wno2w-CE-1")),
     ).rejects.toThrow("permission denied");
+  });
+});
+
+describe("urls SOCE por código de proceso", () => {
+  const CODIGO = "SIE-HGLPS-2026-020-2038476";
+
+  it("urlSercopTab: plantilla exacta con la coma codificada (%2C) al final", () => {
+    expect(urlSercopTab(CODIGO)).toBe(
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=SIE-HGLPS-2026-020-2038476%2C",
+    );
+  });
+
+  it("urlSercopInfo: plantilla exacta de datos del pliego con %2C", () => {
+    expect(urlSercopInfo(CODIGO)).toBe(
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=SIE-HGLPS-2026-020-2038476%2C",
+    );
+  });
+
+  it("urlSercopPreguntas: plantilla exacta de preguntas con %2C y pagina=1", () => {
+    expect(urlSercopPreguntas(CODIGO)).toBe(
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/pregunta.cpe?id=SIE-HGLPS-2026-020-2038476%2C&pagina=1",
+    );
+  });
+
+  it("abrirEnlace acepta las URLs www.compraspublicas.gob.ec del SOCE", async () => {
+    mockOpenUrl.mockResolvedValue(undefined);
+
+    await abrirEnlace(urlSercopTab(CODIGO));
+
+    expect(mockOpenUrl).toHaveBeenCalledTimes(1);
+    expect(mockOpenUrl).toHaveBeenCalledWith(urlSercopTab(CODIGO));
   });
 });
 
