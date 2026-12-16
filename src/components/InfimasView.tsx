@@ -1407,6 +1407,10 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                     onChange={(e) => setTexto(e.currentTarget.value)}
                     className={claseInput}
                   />
+                  <p className="mt-1 text-xs text-slate-500">
+                    Con o sin tildes da igual: «vehiculos» también encuentra
+                    «VEHÍCULOS».
+                  </p>
                 </div>
                 <button
                   type="submit"

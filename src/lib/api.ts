@@ -543,19 +543,26 @@ function segmentoNumerico(codigo: string): string | null {
 }
 
 /**
- * Regla de confianza del ID numérico SOCE: el último segmento del código
- * NO siempre es el ID global de solicompra (verificado en vivo: un sufijo
- * corto como `21126` abrió un proceso ajeno de 2009). Solo con ≥6 dígitos
- * se construye la URL SOCE; si no, se cae a la búsqueda de datos abiertos
- * por el código completo (el servidor incrusta la búsqueda) en vez de
- * arriesgar un enlace al proceso equivocado.
+ * Regla de confianza del ID numérico SOCE para ENLACES directos al portal
+ * (acceso público sin sesión, como al abrir el resultado de Google): el
+ * último segmento del código NO siempre es el ID global de solicompra
+ * (verificado en vivo: `21126` abre un CNT 2009 ajeno y `2728` de HPDA
+ * abre un SRI 2008), pero el usuario pide acceso directo por código y el
+ * portal no ofrece búsqueda pública por código. Compromiso: con sufijo
+ * de ≥4 dígitos (alineado con el recorte de exhibición) se construye la
+ * URL SOCE directa; los `CE-…` nunca (sin pestañas SOCE) y sin sufijo o
+ * con <4 se cae a la búsqueda de datos abiertos por el código completo.
+ * Riesgo residual conocido: un sufijo de 4-5 dígitos que no sea el ID
+ * global puede aterrizar en otro proceso; las secciones dentro de la app
+ * están protegidas por la guarda de pertenencia del backend.
  */
 function urlSoceConConfianza(
   codigo: string,
   plantillaSoce: (idNumerico: string) => string,
 ): string {
   const id = segmentoNumerico(codigo);
-  if (id === null || id.length < 6) {
+  const esCatalogo = codigo.trim().toLowerCase().startsWith("ce-");
+  if (esCatalogo || id === null || id.length < 4) {
     return `${PORTAL_BASE}/busqueda?search=${encodeURIComponent(codigo)}`;
   }
   return plantillaSoce(id);
@@ -567,8 +574,9 @@ function urlSoceConConfianza(
  * con la coma final DENTRO del valor codificado (`%2C`), tal como las
  * verifica el portal oficial (con el código completo la pestaña de
  * documentos devuelve solo el encabezado; con el numérico responde
- * públicamente). Con sufijo numérico de <6 dígitos o sin él, caen a la
- * búsqueda de datos abiertos (ver {@link urlSoceConConfianza}). No son
+ * públicamente). Con sufijo numérico de <4 dígitos, sin él o en códigos
+ * `CE-…`, caen a la búsqueda de datos abiertos (ver
+ * {@link urlSoceConConfianza}). No son
  * llamadas al backend de terceros.
  */
 export function urlSercopTab(codigo: string): string {

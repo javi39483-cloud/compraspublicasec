@@ -426,6 +426,174 @@ pub(crate) fn clave_busqueda(p: &SearchParams) -> String {
     )
 }
 
+/// Quita las tildes (áéíóúü→aeiouu, ñ→n; mayúsculas igual) carácter a
+/// carácter. Sin dependencia nueva: los índices del SERCOP son sensibles
+/// a tildes (verificado en vivo: «VEHICULOS» y «VEHÍCULOS» dan totales
+/// distintos), así que la búsqueda se fusiona por variantes.
+pub(crate) fn sin_tildes(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'á' => 'a',
+            'é' => 'e',
+            'í' => 'i',
+            'ó' => 'o',
+            'ú' | 'ü' => 'u',
+            'Á' => 'A',
+            'É' => 'E',
+            'Í' => 'I',
+            'Ó' => 'O',
+            'Ú' | 'Ü' => 'U',
+            'ñ' => 'n',
+            'Ñ' => 'N',
+            otro => otro,
+        })
+        .collect()
+}
+
+/// Diccionario término sin tilde (minúsculas) → término acentuado
+/// (minúsculas) para palabras frecuentes de contratación pública
+/// española. Solo palabras que genuinamente llevan tilde.
+const DICCIONARIO_TILDES: &[(&str, &str)] = &[
+    ("vehiculos", "vehículos"),
+    ("vehiculo", "vehículo"),
+    ("construccion", "construcción"),
+    ("adquisicion", "adquisición"),
+    ("contratacion", "contratación"),
+    ("consultoria", "consultoría"),
+    ("auditoria", "auditoría"),
+    ("instalacion", "instalación"),
+    ("publico", "público"),
+    ("publica", "pública"),
+    ("publicos", "públicos"),
+    ("publicas", "públicas"),
+    ("medico", "médico"),
+    ("medica", "médica"),
+    ("electrico", "eléctrico"),
+    ("electrica", "eléctrica"),
+    ("electronico", "electrónico"),
+    ("electronica", "electrónica"),
+    ("tecnica", "técnica"),
+    ("tecnico", "técnico"),
+    ("tecnicas", "técnicas"),
+    ("tecnicos", "técnicos"),
+    ("educacion", "educación"),
+    ("informacion", "información"),
+    ("comunicacion", "comunicación"),
+    ("investigacion", "investigación"),
+    ("administracion", "administración"),
+    ("reparacion", "reparación"),
+    ("renovacion", "renovación"),
+    ("ampliacion", "ampliación"),
+    ("perforacion", "perforación"),
+    ("excavacion", "excavación"),
+    ("demolicion", "demolición"),
+    ("senalizacion", "señalización"),
+    ("pavimentacion", "pavimentación"),
+    ("numero", "número"),
+    ("codigo", "código"),
+    ("articulo", "artículo"),
+    ("credito", "crédito"),
+    ("area", "área"),
+    ("dia", "día"),
+    ("dias", "días"),
+    ("pais", "país"),
+    ("camara", "cámara"),
+    ("helicoptero", "helicóptero"),
+    ("avion", "avión"),
+    ("diseno", "diseño"),
+    ("campana", "campaña"),
+    ("logistica", "logística"),
+    ("quimico", "químico"),
+    ("biologico", "biológico"),
+    ("farmaceutico", "farmacéutico"),
+    ("higienico", "higiénico"),
+    ("termico", "térmico"),
+    ("mecanico", "mecánico"),
+    ("plastico", "plástico"),
+    ("domestico", "doméstico"),
+    ("telefonico", "telefónico"),
+    ("optico", "óptico"),
+    ("geografico", "geográfico"),
+    ("historico", "histórico"),
+    ("juridico", "jurídico"),
+    ("atmosferico", "atmosférico"),
+    ("sismico", "sísmico"),
+    ("volcanico", "volcánico"),
+    ("maritimo", "marítimo"),
+    ("aeronautico", "aeronáutico"),
+    ("agricola", "agrícola"),
+    ("energetico", "energético"),
+    ("eolico", "eólico"),
+    ("hidraulico", "hidráulico"),
+    ("neumatico", "neumático"),
+    ("ergonomico", "ergonómico"),
+    ("sintetico", "sintético"),
+    ("analgesico", "analgésico"),
+    ("antibiotico", "antibiótico"),
+    ("antiseptico", "antiséptico"),
+    ("diagnostico", "diagnóstico"),
+    ("pronostico", "pronóstico"),
+];
+
+/// Agrega las tildes del diccionario token a token (separación por
+/// espacios; los tokens no reconocidos quedan intactos). Preserva el
+/// patrón de caso del token: TODO MAYÚSCULAS → acentuado en mayúsculas;
+/// Inicial Mayúscula → acentuado capitalizado; resto en minúsculas.
+pub(crate) fn con_tildes_diccionario(termino: &str) -> String {
+    termino
+        .split_whitespace()
+        .map(|token| {
+            let clave = sin_tildes(token).to_lowercase();
+            let Some(acentuado) = DICCIONARIO_TILDES
+                .iter()
+                .find(|(k, _)| *k == clave)
+                .map(|(_, v)| *v)
+            else {
+                return token.to_string();
+            };
+            let es_mayusculas = token.chars().any(|c| c.is_alphabetic())
+                && token
+                    .chars()
+                    .filter(|c| c.is_alphabetic())
+                    .all(|c| c.is_uppercase());
+            if es_mayusculas {
+                acentuado.to_uppercase()
+            } else if token.chars().next().is_some_and(|c| c.is_uppercase()) {
+                let mut chars = acentuado.chars();
+                match chars.next() {
+                    Some(primero) => primero.to_uppercase().collect::<String>() + chars.as_str(),
+                    None => String::new(),
+                }
+            } else {
+                acentuado.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Variantes de búsqueda de un término (recortado): [original, con
+/// tildes del diccionario, sin tildes], deduplicadas conservando ese
+/// orden. Cada variante solo entra si difiere de la original (y la
+/// tercera, además, de la segunda). Término vacío ⇒ lista vacía (el
+/// llamador trata vacío como «una sola búsqueda sin término»).
+pub(crate) fn variantes_busqueda(termino: &str) -> Vec<String> {
+    let original = termino.trim();
+    if original.is_empty() {
+        return Vec::new();
+    }
+    let mut variantes = vec![original.to_string()];
+    let con_tildes = con_tildes_diccionario(original);
+    if con_tildes != original {
+        variantes.push(con_tildes);
+    }
+    let sin = sin_tildes(original);
+    if sin != original && !variantes.contains(&sin) {
+        variantes.push(sin);
+    }
+    variantes
+}
+
 /// Clave de caché de un detalle.
 pub(crate) fn clave_record(ocid: &str) -> String {
     format!("record:{ocid}")
@@ -556,10 +724,101 @@ impl SercopClient {
         })
     }
 
-    /// Busca procesos. Sirve caché fresca sin consultar la red; ante fallo
-    /// tras reintentos devuelve la caché obsoleta si existe
-    /// (`desde_cache = true`, `obsoleto = true`).
+    /// Busca procesos fusionando variantes de tilde del término (el
+    /// servidor oficial es sensible a tildes: «VEHICULOS» pierde los
+    /// registros «VEHÍCULOS» y viceversa — verificado en vivo). Con una
+    /// sola variante (sin término o sin diferencia) el comportamiento es
+    /// exactamente el de [`SercopClient::search_una_variante`].
+    ///
+    /// Con varias: se pide la MISMA página por variante (secuencial,
+    /// reutilizando caché/reintentos por variante), se concatenan los
+    /// ítems en orden de variante deduplicando por OCID (gana la primera
+    /// aparición) y NO se truncan a page-size. Si una variante falla tras
+    /// reintentos y al menos otra tuvo éxito, se continúa con las
+    /// exitosas; si todas fallan, se propaga el primer error. El total
+    /// fusionado es APROXIMADO: suma de totales por variante menos los
+    /// duplicados vistos en ESTA página (los duplicados en otras páginas
+    /// no se descuentan); `paginas = ceil(total / page_size)` con el
+    /// page-size derivado de la primera página exitosa (o 10 por defecto).
     pub async fn search(&self, p: &SearchParams) -> Result<SearchOutcome, ErrorSercop> {
+        let termino = p.search.as_deref().unwrap_or("").trim();
+        let variantes = variantes_busqueda(termino);
+        if variantes.len() <= 1 {
+            return self.search_una_variante(p).await;
+        }
+        let pagina_pedida = p.page.unwrap_or(1);
+        let mut exitosos: Vec<SearchOutcome> = Vec::new();
+        let mut primer_error: Option<ErrorSercop> = None;
+        for variante in &variantes {
+            let mut p_var = p.clone();
+            p_var.search = Some(variante.clone());
+            match self.search_una_variante(&p_var).await {
+                Ok(outcome) => exitosos.push(outcome),
+                Err(e) => {
+                    if primer_error.is_none() {
+                        primer_error = Some(e);
+                    }
+                }
+            }
+        }
+        let Some(primero) = exitosos.first() else {
+            return Err(primer_error.expect("sin éxitos debe haber error"));
+        };
+        let mut vistos: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut procesos: Vec<ProcesoResumen> = Vec::new();
+        let mut total_suma: u64 = 0;
+        let mut todos_totales: Option<u64> = Some(0);
+        for outcome in &exitosos {
+            match outcome.pagina.total {
+                Some(t) => total_suma += t,
+                None => todos_totales = None,
+            }
+            for proc in &outcome.pagina.procesos {
+                if vistos.insert(proc.ocid.clone()) {
+                    procesos.push(proc.clone());
+                }
+            }
+        }
+        let tamano_pagina: u32 = {
+            let derivado = match (primero.pagina.total, primero.pagina.paginas) {
+                (Some(total), Some(paginas)) if paginas > 0 => {
+                    ((total + paginas as u64 - 1) / paginas as u64) as u32
+                }
+                _ => primero.pagina.procesos.len() as u32,
+            };
+            if derivado > 0 { derivado } else { 10 }
+        };
+        let total_fusionado = todos_totales.map(|_| {
+            let antes = exitosos
+                .iter()
+                .map(|o| o.pagina.procesos.len() as u64)
+                .sum::<u64>();
+            total_suma.saturating_sub(antes - procesos.len() as u64)
+        });
+        let paginas_fusionadas =
+            total_fusionado.map(|t| ((t + tamano_pagina as u64 - 1) / tamano_pagina as u64) as u32);
+        let desde_cache = exitosos.iter().all(|o| o.desde_cache);
+        Ok(SearchOutcome {
+            pagina: ProcesoPagina {
+                procesos,
+                pagina: pagina_pedida,
+                total: total_fusionado,
+                paginas: paginas_fusionadas,
+            },
+            desde_cache,
+            obsoleto: exitosos.iter().any(|o| o.obsoleto),
+            guardada_en: if desde_cache {
+                exitosos.iter().find_map(|o| o.guardada_en.clone())
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Busca procesos con UN término tal cual. Sirve caché fresca sin
+    /// consultar la red; ante fallo tras reintentos devuelve la caché
+    /// obsoleta si existe (`desde_cache = true`, `obsoleto = true`).
+    async fn search_una_variante(&self, p: &SearchParams) -> Result<SearchOutcome, ErrorSercop> {
         let clave = clave_busqueda(p);
         let pagina_pedida = p.page.unwrap_or(1);
 
@@ -1498,6 +1757,157 @@ mod tests {
             "search:2026:1:0::0::0::0::0:"
         );
         assert_eq!(clave_record(OCID), format!("record:{OCID}"));
+    }
+
+    #[test]
+    fn variantes_busqueda_tildes_casos_y_dedupe() {
+        // Sin tilde escrita: original + versión del diccionario.
+        assert_eq!(
+            variantes_busqueda("VEHICULOS"),
+            vec!["VEHICULOS".to_string(), "VEHÍCULOS".to_string()]
+        );
+        assert_eq!(
+            variantes_busqueda("vehiculos"),
+            vec!["vehiculos".to_string(), "vehículos".to_string()]
+        );
+        // Con tilde escrita: original + versión sin tildes.
+        assert_eq!(
+            variantes_busqueda("vehículos"),
+            vec!["vehículos".to_string(), "vehiculos".to_string()]
+        );
+        // Con la tilde MAL puesta: el diccionario repara y sin-tildes
+        // conserva la vía sin tilde (así se encuentra en ambos sentidos).
+        let mal = variantes_busqueda("VEHICULÓS");
+        assert!(mal.contains(&"VEHICULOS".to_string()), "{mal:?}");
+        assert!(mal.contains(&"VEHÍCULOS".to_string()), "{mal:?}");
+        // Multi-palabra: solo cambian los tokens del diccionario.
+        assert_eq!(
+            variantes_busqueda("adquisicion de vehiculos"),
+            vec![
+                "adquisicion de vehiculos".to_string(),
+                "adquisición de vehículos".to_string()
+            ]
+        );
+        // Capitalización conservada por token.
+        assert_eq!(
+            variantes_busqueda("Adquisicion de Vehiculos"),
+            vec![
+                "Adquisicion de Vehiculos".to_string(),
+                "Adquisición de Vehículos".to_string()
+            ]
+        );
+        // Sin diferencia posible: una sola variante. Vacío: ninguna.
+        assert_eq!(variantes_busqueda("sunitinib").len(), 1);
+        assert!(variantes_busqueda("   ").is_empty());
+        assert!(variantes_busqueda("").is_empty());
+        // sin_tildes directo.
+        assert_eq!(sin_tildes("ÁÉÍÓÚÜ Ñandú"), "AEIOUU Nandu");
+    }
+
+    /// Cuerpo mínimo de búsqueda con los OCIDs dados (total/páginas fijos).
+    fn cuerpo_busqueda(ocids: &[&str], total: u64, paginas: u32) -> String {
+        let filas: Vec<String> = ocids
+            .iter()
+            .map(|ocid| {
+                format!(
+                    "{{\"ocid\":\"{ocid}\",\"title\":\"T {ocid}\",\"buyer\":\"B\",\"method\":\"sie\"}}"
+                )
+            })
+            .collect();
+        format!(
+            "{{\"total\":{total},\"page\":1,\"pages\":{paginas},\"data\":[{}]}}",
+            filas.join(",")
+        )
+    }
+
+    #[tokio::test]
+    async fn search_fusiona_variantes_dedupe_y_usa_cache() {
+        let server = MockServer::start().await;
+        let cuerpo_a = cuerpo_busqueda(&["ocid-a", "ocid-b", "ocid-c"], 3, 1);
+        let cuerpo_b = cuerpo_busqueda(&["ocid-b", "ocid-d", "ocid-e"], 3, 1);
+        Mock::given(method("GET"))
+            .and(path("/search_ocds"))
+            .and(query_param("search", "VEHICULOS"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(cuerpo_a.clone(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search_ocds"))
+            .and(query_param("search", "VEHÍCULOS"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(cuerpo_b.clone(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let (_dir, cache) = tienda_temp();
+        let cliente = cliente(
+            &server,
+            cache,
+            Duration::from_secs(300),
+            delays_cortos(),
+            MAX_BYTES_PROD,
+        );
+        let mut p = params_base();
+        p.search = Some("VEHICULOS".to_string());
+
+        let out = cliente.search(&p).await.unwrap();
+        let ocids: Vec<&str> = out
+            .pagina
+            .procesos
+            .iter()
+            .map(|x| x.ocid.as_str())
+            .collect();
+        // Orden de variante (original primero), `ocid-b` una sola vez.
+        assert_eq!(
+            ocids,
+            vec!["ocid-a", "ocid-b", "ocid-c", "ocid-d", "ocid-e"]
+        );
+        // Total fusionado: 3 + 3 − 1 duplicado = 5 (aproximación de página).
+        assert_eq!(out.pagina.total, Some(5));
+        assert_eq!(out.pagina.pagina, 1);
+        assert_eq!(hits(&server).await, 2, "una petición por variante");
+
+        // Segunda búsqueda idéntica: caché por variante, sin red nueva.
+        let out2 = cliente.search(&p).await.unwrap();
+        assert!(out2.desde_cache);
+        assert_eq!(out2.pagina.procesos.len(), 5);
+        assert_eq!(hits(&server).await, 2);
+    }
+
+    #[tokio::test]
+    async fn search_fusiona_aunque_una_variante_falle() {
+        let server = MockServer::start().await;
+        let cuerpo_a = cuerpo_busqueda(&["ocid-a", "ocid-b"], 2, 1);
+        Mock::given(method("GET"))
+            .and(path("/search_ocds"))
+            .and(query_param("search", "VEHICULOS"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(cuerpo_a, "application/json"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search_ocds"))
+            .and(query_param("search", "VEHÍCULOS"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        let (_dir, cache) = tienda_temp();
+        let cliente = cliente(
+            &server,
+            cache,
+            Duration::from_secs(300),
+            delays_cortos(),
+            MAX_BYTES_PROD,
+        );
+        let mut p = params_base();
+        p.search = Some("VEHICULOS".to_string());
+        let out = cliente
+            .search(&p)
+            .await
+            .expect("con una variante sana la búsqueda fusionada responde");
+        assert_eq!(out.pagina.procesos.len(), 2);
+        assert_eq!(out.pagina.total, Some(2));
     }
 
     #[test]

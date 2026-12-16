@@ -13,12 +13,15 @@ const PREFIJO_OCID_SERCOP = "ocds-5wno2w-";
  * Código visible de un OCID/código: quita el prefijo conocido del
  * publicador SERCOP (`ocds-5wno2w-`; otros prefijos genéricos quedan
  * intactos) y TAMBIÉN el segmento final `-{dígitos}` cuando ese segmento
- * es todo dígitos ASCII de longitud ≥ 6: es el ID interno de solicompra,
+ * es todo dígitos ASCII de longitud ≥ 4: es el ID interno de solicompra,
  * no parte del código del proceso que publica la entidad (p. ej.
- * `SIE-DP13S-2026-014-479937` → `SIE-DP13S-2026-014`). Con <6 dígitos el
- * segmento se conserva (`CE-20260002969199-2455`, `…-21126`, `…-001`
- * quedan intactos). Solo presentación: el código crudo y la derivación
- * SOCE no cambian. Vacío/espacios → `"—"`.
+ * `SIE-DP13S-2026-014-479937` → `SIE-DP13S-2026-014`;
+ * `SIE-HPDA-2025-026-2728` → `SIE-HPDA-2025-026`). Con <4 dígitos el
+ * segmento se conserva (`…-001` queda intacto), y los códigos `CE-…`
+ * nunca se recortan (su orden de catálogo es parte del código:
+ * `CE-20260002969199-2455` queda entero). Solo presentación: el código
+ * crudo y la derivación/enlaces SOCE no cambian (su regla de confianza
+ * sigue exigiendo ≥6 dígitos). Vacío/espacios → `"—"`.
  */
 export function codigoProcesoVisible(ocid: string): string {
   const recortado = ocid.trim();
@@ -26,17 +29,32 @@ export function codigoProcesoVisible(ocid: string): string {
   const sinPrefijo = recortado.toLowerCase().startsWith(PREFIJO_OCID_SERCOP)
     ? recortado.slice(PREFIJO_OCID_SERCOP.length)
     : recortado;
+  const esCatalogo = sinPrefijo.toLowerCase().startsWith("ce-");
   const partes = sinPrefijo.split("-");
   const ultimo = partes[partes.length - 1] ?? "";
   if (
+    !esCatalogo &&
     partes.length > 1 &&
-    ultimo.length >= 6 &&
+    ultimo.length >= 4 &&
     /^\d+$/.test(ultimo)
   ) {
     const sinSufijo = partes.slice(0, -1).join("-");
     if (sinSufijo !== "") return sinSufijo;
   }
   return sinPrefijo;
+}
+
+/**
+ * OCID sin el prefijo del publicador SERCOP, SIN recorte de exhibición:
+ * conserva el sufijo numérico completo porque es la entrada de la
+ * derivación SOCE (id numérico) y de la búsqueda por código. Para
+ * MOSTRAR el código usar {@link codigoProcesoVisible}.
+ */
+export function ocidSinPrefijoSercop(ocid: string): string {
+  const recortado = ocid.trim();
+  return recortado.toLowerCase().startsWith(PREFIJO_OCID_SERCOP)
+    ? recortado.slice(PREFIJO_OCID_SERCOP.length)
+    : recortado;
 }
 
 /**

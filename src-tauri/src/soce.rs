@@ -144,19 +144,6 @@ fn base_codigo(codigo: &str) -> String {
     limpio.to_string()
 }
 
-/// Mínimo de dígitos para CONFIAR en el segmento numérico final como ID
-/// global de solicompra del SOCE (los modernos tienen 7). Verificado en
-/// vivo: sufijos cortos como `21126` (GADCM) resuelven a OTRO proceso
-/// (CNT 2009), así que por debajo de este umbral jamás se pide nada a la
-/// red para ese código — la guarda de pertenencia es la segunda capa.
-const MIN_DIGITOS_ID_SOCE: usize = 6;
-
-/// ¿Hay segmento numérico derivable pero demasiado corto para confiar?
-/// (Sin segmento numérico NO aplica: eso sigue siendo `INVALID_CODE`.)
-fn id_numerico_no_confiable(codigo: &str) -> bool {
-    id_numerico(codigo).is_some_and(|id| id.len() < MIN_DIGITOS_ID_SOCE)
-}
-
 /// ¿El código es de catálogo electrónico? (`CE-…`, sin importar caso ni
 /// espacios extremos). Estos procesos no existen como pestañas SOCE.
 fn es_codigo_catalogo(codigo: &str) -> bool {
@@ -431,12 +418,10 @@ pub(crate) async fn documentos_soce_en(
     if es_codigo_catalogo(codigo) {
         return Ok(Vec::new());
     }
-    // Regla de confianza del ID: un sufijo numérico corto (<6 dígitos) no
-    // es el ID global de solicompra y puede abrir OTRO proceso; vacío sin
-    // tocar la red (la guarda de pertenencia cubre el resto).
-    if id_numerico_no_confiable(codigo) {
-        return Ok(Vec::new());
-    }
+    // Sin pre-gate por longitud del sufijo: el portal sirve la pestaña
+    // públicamente (verificado en vivo, sin sesión) y la guarda de
+    // pertenencia de abajo rechaza el HTML de otro proceso cuando el
+    // sufijo corto no es el ID global (p. ej. `21126` → CNT 2009).
     let id = id_numerico(codigo).ok_or_else(|| CommandError {
         codigo: "INVALID_CODE".to_string(),
         mensaje: "No se pudo obtener el código numérico del proceso.".to_string(),
@@ -762,11 +747,8 @@ pub(crate) async fn preguntas_respuestas_en(
     if es_codigo_catalogo(codigo) {
         return Ok(Vec::new());
     }
-    // Misma regla de confianza del ID que en documentos: sufijo corto
-    // (<6 dígitos) jamás se pide al SOCE (puede resolver a otro proceso).
-    if id_numerico_no_confiable(codigo) {
-        return Ok(Vec::new());
-    }
+    // Sin pre-gate por longitud (como en documentos): se pide la página
+    // pública y la guarda de pertenencia por página rechaza lo ajeno.
     let id = id_numerico(codigo).ok_or_else(|| CommandError {
         codigo: "INVALID_CODE".to_string(),
         mensaje: "No se pudo obtener el código numérico del proceso.".to_string(),
@@ -1248,9 +1230,40 @@ pub async fn buscar_necesidades(descripcion: &str) -> Result<Vec<NecesidadSoce>,
     buscar_necesidades_en(BASE_PROD, descripcion).await
 }
 
+/// Una búsqueda NCO con UN término tal cual (columna 1 si es código
+/// `NIC-…`, columna 4 en caso contrario).
+async fn buscar_necesidades_termino(
+    http: &reqwest::Client,
+    base_limpia: &str,
+    cookie: &str,
+    termino: &str,
+) -> Result<Vec<NecesidadSoce>, CommandError> {
+    let mut url = reqwest::Url::parse(&format!("{base_limpia}/NCO/NCORetornaRegistros.cpe"))
+        .map_err(|_| error_busqueda_soce())?;
+    url.query_pairs_mut().append_pair("lot", "1");
+    let es_codigo = termino
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("NIC-"));
+    let pares = params_nco(termino, if es_codigo { 1 } else { 4 }, 0, 500, 1);
+    let (cuerpo, _x_json) = post_form_cuerpo(
+        http,
+        url.as_str(),
+        &pares,
+        cookie,
+        crate::sercop::MAX_BYTES_PROD,
+    )
+    .await
+    .map_err(|_| error_busqueda_soce())?;
+    Ok(parsear_necesidades(&bytes_a_texto(cuerpo)))
+}
+
 /// Como [`buscar_necesidades`] pero con base configurable (tests).
 /// POST DataTables legado a `{base}/NCO/NCORetornaRegistros.cpe?lot=1`,
-/// con sesión cebada desde la página pública de listado.
+/// con sesión cebada desde la página pública de listado. El endpoint es
+/// sensible a tildes (verificado en vivo: «VEHICULOS» ⇒ 12 filas,
+/// «VEHÍCULOS» ⇒ 0), así que con variantes de tilde se pide una página
+/// por variante y se fusiona deduplicando por código (tope 500);
+/// si una variante falla y otra responde, se continúa con la sana.
 pub(crate) async fn buscar_necesidades_en(
     base: &str,
     descripcion: &str,
@@ -1261,23 +1274,41 @@ pub(crate) async fn buscar_necesidades_en(
     }
     let (http, base_limpia) = cliente_para_base(base, TIMEOUT_DESCARGA)?;
     let cookie = primar_sesion(&http, &format!("{base_limpia}/NCO/FrmNCOListado.cpe")).await;
-    let mut url = reqwest::Url::parse(&format!("{base_limpia}/NCO/NCORetornaRegistros.cpe"))
-        .map_err(|_| error_busqueda_soce())?;
-    url.query_pairs_mut().append_pair("lot", "1");
-    let es_codigo = desc
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case("NIC-"));
-    let pares = params_nco(desc, if es_codigo { 1 } else { 4 }, 0, 500, 1);
-    let (cuerpo, _x_json) = post_form_cuerpo(
-        &http,
-        url.as_str(),
-        &pares,
-        &cookie,
-        crate::sercop::MAX_BYTES_PROD,
-    )
-    .await
-    .map_err(|_| error_busqueda_soce())?;
-    Ok(parsear_necesidades(&bytes_a_texto(cuerpo)))
+    let variantes = crate::sercop::variantes_busqueda(desc);
+    if variantes.len() <= 1 {
+        return buscar_necesidades_termino(&http, &base_limpia, &cookie, desc).await;
+    }
+    let mut acumulado: Vec<NecesidadSoce> = Vec::new();
+    let mut vistos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut primer_error: Option<CommandError> = None;
+    for variante in &variantes {
+        match buscar_necesidades_termino(&http, &base_limpia, &cookie, variante).await {
+            Ok(filas) => {
+                for fila in filas {
+                    if vistos.insert(fila.codigo.clone()) {
+                        acumulado.push(fila);
+                        if acumulado.len() >= 500 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if primer_error.is_none() {
+                    primer_error = Some(e);
+                }
+            }
+        }
+        if acumulado.len() >= 500 {
+            break;
+        }
+    }
+    if acumulado.is_empty() {
+        if let Some(e) = primer_error {
+            return Err(e);
+        }
+    }
+    Ok(acumulado)
 }
 
 /// Una fila IC desde su objeto JSON (claves cortas del endpoint).
@@ -1358,27 +1389,20 @@ pub async fn buscar_infimas_soce(
     buscar_infimas_soce_en(BASE_PROD, consulta).await
 }
 
-/// Como [`buscar_infimas_soce`] pero con base configurable (tests).
-/// POST a `{base}/servicio/interfazWeb.php` (`__class=TcomInfima`,
-/// `__action=buscarInfimaxEntidad`, mismos campos serializados del
-/// formulario público), con sesión cebada desde el formulario IC. El
-/// resultado viaja en el header `X-JSON` (Prototype); si no viniera, se
-/// usa el cuerpo como respaldo.
-pub(crate) async fn buscar_infimas_soce_en(
-    base: &str,
+/// Una búsqueda IC con UN objeto tal cual: pagina de 20 en 20 hasta
+/// agotar resultados o el tope dado (500 por variante en el llamador).
+async fn buscar_infimas_una_variante(
+    http: &reqwest::Client,
+    url: &str,
+    cookie: &str,
     consulta: &BusquedaInfimaSoce,
+    tope: usize,
 ) -> Result<Vec<InfimaSoce>, CommandError> {
     let factura = consulta.factura.as_deref().unwrap_or("").trim();
     let cpc = consulta.cpc.as_deref().unwrap_or("").trim();
     let objeto = consulta.objeto.as_deref().unwrap_or("").trim();
-    if factura.is_empty() && cpc.is_empty() && objeto.is_empty() {
-        return Ok(Vec::new());
-    }
     let tipo_compra = consulta.tipo_compra.as_deref().unwrap_or("").trim();
-    let (http, base_limpia) = cliente_para_base(base, TIMEOUT_DESCARGA)?;
-    let cookie = primar_sesion(&http, &format!("{base_limpia}/IC/buscarInfima.cpe")).await;
     let (f_inicio, f_fin) = ventana_fechas_ic();
-    let url = format!("{base_limpia}/servicio/interfazWeb.php");
 
     let mut acumulado: Vec<InfimaSoce> = Vec::new();
     let mut offset = 0usize;
@@ -1403,7 +1427,7 @@ pub(crate) async fn buscar_infimas_soce_en(
             ("trx".to_string(), String::new()),
         ];
         let (cuerpo, x_json) =
-            post_form_cuerpo(&http, &url, &pares, &cookie, crate::sercop::MAX_BYTES_PROD)
+            post_form_cuerpo(http, url, &pares, cookie, crate::sercop::MAX_BYTES_PROD)
                 .await
                 .map_err(|_| error_busqueda_soce())?;
         let payload = match &x_json {
@@ -1413,15 +1437,91 @@ pub(crate) async fn buscar_infimas_soce_en(
         let pagina = parsear_infimas_soce(&payload);
         let es_ultima = pagina.len() < 20;
         for fila in pagina {
-            if acumulado.len() >= 500 {
+            if acumulado.len() >= tope {
                 break;
             }
             acumulado.push(fila);
         }
-        if es_ultima || acumulado.len() >= 500 {
+        if es_ultima || acumulado.len() >= tope {
             break;
         }
         offset += 20;
+    }
+    Ok(acumulado)
+}
+
+/// Como [`buscar_infimas_soce`] pero con base configurable (tests).
+/// POST a `{base}/servicio/interfazWeb.php` (`__class=TcomInfima`,
+/// `__action=buscarInfimaxEntidad`, mismos campos serializados del
+/// formulario público), con sesión cebada desde el formulario IC. El
+/// resultado viaja en el header `X-JSON` (Prototype); si no viniera, se
+/// usa el cuerpo como respaldo.
+///
+/// El buscador IC es sensible a tildes (verificado en vivo: conteos
+/// distintos para «VEHICULOS» y «VEHÍCULOS»), así que si el objeto tiene
+/// variantes de tilde se pagina por cada una y se fusiona deduplicando
+/// por factura+CPC+fecha+objeto (tope global 500); si una variante falla
+/// y otra responde, se continúa con la sana.
+pub(crate) async fn buscar_infimas_soce_en(
+    base: &str,
+    consulta: &BusquedaInfimaSoce,
+) -> Result<Vec<InfimaSoce>, CommandError> {
+    let factura = consulta.factura.as_deref().unwrap_or("").trim();
+    let cpc = consulta.cpc.as_deref().unwrap_or("").trim();
+    let objeto = consulta.objeto.as_deref().unwrap_or("").trim();
+    if factura.is_empty() && cpc.is_empty() && objeto.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (http, base_limpia) = cliente_para_base(base, TIMEOUT_DESCARGA)?;
+    let cookie = primar_sesion(&http, &format!("{base_limpia}/IC/buscarInfima.cpe")).await;
+    let url = format!("{base_limpia}/servicio/interfazWeb.php");
+
+    let variantes = if objeto.is_empty() {
+        vec![String::new()]
+    } else {
+        crate::sercop::variantes_busqueda(objeto)
+    };
+    if variantes.len() <= 1 {
+        return buscar_infimas_una_variante(&http, &url, &cookie, consulta, 500).await;
+    }
+    let mut acumulado: Vec<InfimaSoce> = Vec::new();
+    let mut vistos: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut primer_error: Option<CommandError> = None;
+    for variante in &variantes {
+        let mut consulta_v = consulta.clone();
+        consulta_v.objeto = Some(variante.clone());
+        match buscar_infimas_una_variante(&http, &url, &cookie, &consulta_v, 500).await {
+            Ok(filas) => {
+                for fila in filas {
+                    let clave = format!(
+                        "{}|{}|{}|{}",
+                        fila.numero_factura.as_deref().unwrap_or(""),
+                        fila.cpc.as_deref().unwrap_or(""),
+                        fila.fecha_factura.as_deref().unwrap_or(""),
+                        fila.objeto_compra.as_deref().unwrap_or("")
+                    );
+                    if vistos.insert(clave) {
+                        acumulado.push(fila);
+                        if acumulado.len() >= 500 {
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if primer_error.is_none() {
+                    primer_error = Some(e);
+                }
+            }
+        }
+        if acumulado.len() >= 500 {
+            break;
+        }
+    }
+    if acumulado.is_empty() {
+        if let Some(e) = primer_error {
+            return Err(e);
+        }
     }
     Ok(acumulado)
 }
@@ -1937,24 +2037,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn documentos_y_preguntas_id_corto_no_piden() {
+    async fn documentos_y_preguntas_sufijo_corto_fetch_y_guarda() {
         let server = MockServer::start().await;
-        // Sufijo de 5 dígitos (caso vivo GADCM 21126): no es el ID global
-        // de solicompra; jamás se pide nada a la red, lista vacía sin error.
+        // Sin pre-gate por longitud: el sufijo corto SÍ se pide al portal
+        // (público, verificado en vivo), y la guarda de pertenencia
+        // rechaza el HTML de otro proceso (aquí el fixture es de HGLPS y
+        // el código pedido es GADCM: vacío sin error, con petición hecha).
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/tab.php"))
+            .and(query_param("id", "21126,"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(FIXTURE.to_string(), "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/PC/pregunta.cpe"))
+            .and(query_param("id", "21126,"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    "{}{}",
+                    encabezado_html("SIE-CNT-005-2009-001"),
+                    entrada_pregunta_html(
+                        "Pregunta ajena",
+                        "Respuesta ajena",
+                        "2009-02-28 10:03:32"
+                    )
+                ),
+                "text/html; charset=utf-8",
+            ))
+            .mount(&server)
+            .await;
         let docs = documentos_soce_en(&server.uri(), "SIE-GADCM-2025-005-21126")
             .await
-            .expect("ID corto devuelve vacío, no error");
+            .expect("la guarda devuelve vacío, no error");
         assert!(docs.is_empty(), "{docs:?}");
         let entradas = preguntas_respuestas_en(&server.uri(), "SIE-GADCM-2025-005-21126")
             .await
-            .expect("ID corto devuelve vacío, no error");
+            .expect("la guarda devuelve vacío, no error");
         assert!(entradas.is_empty(), "{entradas:?}");
         let peticiones = server.received_requests().await.expect("peticiones");
-        assert!(peticiones.is_empty(), "ID corto no debió salir a la red");
-        assert!(id_numerico_no_confiable("SIE-GADCM-2025-005-21126"));
-        assert!(id_numerico_no_confiable("CE-20260002969199-2455"));
-        assert!(!id_numerico_no_confiable("SIE-HGLPS-2026-020-2038476"));
-        assert!(!id_numerico_no_confiable("SIE-ABC"));
+        assert_eq!(peticiones.len(), 2, "con sufijo corto sí hubo peticiones");
+    }
+
+    #[tokio::test]
+    async fn documentos_y_preguntas_sufijo_corto_acepta_base_en_html() {
+        let server = MockServer::start().await;
+        // Sufijo de 4 dígitos cuyo HTML SÍ contiene la base pedida: la
+        // guarda pasa y el contenido se parsea (caso HPDA si su sufijo
+        // fuera el id real).
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/tab.php"))
+            .and(query_param("id", "2728,"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(FIXTURE.to_string(), "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/PC/pregunta.cpe"))
+            .and(query_param("id", "2728,"))
+            .and(query_param("pagina", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    "{}{}",
+                    encabezado_html("SIE-HGLPS-2026-020"),
+                    entrada_pregunta_html(
+                        "Pregunta de sufijo corto",
+                        "Respuesta corta",
+                        "2026-01-03 09:00:00"
+                    )
+                ),
+                "text/html; charset=utf-8",
+            ))
+            .mount(&server)
+            .await;
+        let docs = documentos_soce_en(&server.uri(), "SIE-HGLPS-2026-020-2728")
+            .await
+            .expect("base contenida: documentos válidos");
+        assert!(docs.len() >= 2, "{docs:?}");
+        let entradas = preguntas_respuestas_en(&server.uri(), "SIE-HGLPS-2026-020-2728")
+            .await
+            .expect("base contenida: preguntas válidas");
+        assert_eq!(entradas.len(), 1, "{entradas:?}");
+        assert!(entradas[0].pregunta.contains("sufijo corto"));
     }
 
     #[tokio::test]
@@ -2272,6 +2440,117 @@ mod tests {
         assert!(cuerpo.contains("__action=buscarInfimaxEntidad"), "{cuerpo}");
         assert!(cuerpo.contains("txtObsInfima=LIMPIEZA"), "{cuerpo}");
         assert!(cuerpo.contains("__class=TcomInfima"), "{cuerpo}");
+    }
+
+    #[tokio::test]
+    async fn buscar_necesidades_fusiona_variantes_de_tilde() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/NCO/FrmNCOListado.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        let fila = |codigo: &str| {
+            format!(
+                "{{\"codigo_contratacion\":\"{codigo}\",\"objeto_contratacion\":\"VEHICULOS Varios\",\"provincia\":\"GUAYAS - DAULE\"}}"
+            )
+        };
+        let cuerpo_a = format!(
+            "{{\"iTotalRecords\":\"10\",\"iTotalDisplayRecords\":\"2\",\"data\":[{},{}]}}",
+            fila("NIC-A"),
+            fila("NIC-B")
+        );
+        let cuerpo_b = format!(
+            "{{\"iTotalRecords\":\"10\",\"iTotalDisplayRecords\":\"2\",\"data\":[{},{}]}}",
+            fila("NIC-B"),
+            fila("NIC-C")
+        );
+        Mock::given(method("POST"))
+            .and(path("/NCO/NCORetornaRegistros.cpe"))
+            .and(wiremock::matchers::body_string_contains(
+                "sSearch_4=VEHICULOS",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(cuerpo_a, "application/json"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/NCO/NCORetornaRegistros.cpe"))
+            .and(wiremock::matchers::body_string_contains(
+                "sSearch_4=VEH%C3%8DCULOS",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(cuerpo_b, "application/json"))
+            .mount(&server)
+            .await;
+
+        let filas = buscar_necesidades_en(&server.uri(), "VEHICULOS")
+            .await
+            .expect("la fusión por variantes debe responder");
+        let codigos: Vec<&str> = filas.iter().map(|f| f.codigo.as_str()).collect();
+        assert_eq!(codigos, vec!["NIC-A", "NIC-B", "NIC-C"], "{filas:?}");
+    }
+
+    #[tokio::test]
+    async fn buscar_infimas_fusiona_variantes_de_tilde() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/IC/buscarInfima.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        let fila = |n: &str, co: &str| {
+            format!(
+                "{{\"nu\":1,\"n\":\"{n}\",\"f\":\"2026-12-01\",\"c\":\"85330.00.1\",\"d\":\"SERVICIO\",\"r\":\"PROV\",\"co\":\"{co}\",\"ca\":\"1\",\"t\":\"10\",\"ct\":\"Otros Servicios\"}}"
+            )
+        };
+        let cuerpo_a = format!(
+            "[{},{}]",
+            fila("F1", "VEHICULOS UNO"),
+            fila("F2", "VEHICULOS DOS")
+        );
+        let cuerpo_b = format!(
+            "[{},{}]",
+            fila("F1", "VEHICULOS UNO"),
+            fila("F3", "VEHICULOS TRES")
+        );
+        Mock::given(method("POST"))
+            .and(path("/servicio/interfazWeb.php"))
+            .and(wiremock::matchers::body_string_contains(
+                "txtObsInfima=VEHICULOS",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("\r\n", "text/html; charset=utf-8")
+                    .append_header("X-JSON", format!("({cuerpo_a})")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/servicio/interfazWeb.php"))
+            .and(wiremock::matchers::body_string_contains(
+                "txtObsInfima=VEH%C3%8DCULOS",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("\r\n", "text/html; charset=utf-8")
+                    .append_header("X-JSON", format!("({cuerpo_b})")),
+            )
+            .mount(&server)
+            .await;
+
+        let consulta = BusquedaInfimaSoce {
+            factura: None,
+            cpc: None,
+            objeto: Some("VEHICULOS".to_string()),
+            tipo_compra: None,
+        };
+        let filas = buscar_infimas_soce_en(&server.uri(), &consulta)
+            .await
+            .expect("la fusión IC por variantes debe responder");
+        let codigos: Vec<&str> = filas
+            .iter()
+            .filter_map(|f| f.numero_factura.as_deref())
+            .collect();
+        assert_eq!(codigos, vec!["F1", "F2", "F3"], "{filas:?}");
     }
 
     #[tokio::test]

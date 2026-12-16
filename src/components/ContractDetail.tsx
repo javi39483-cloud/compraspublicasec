@@ -16,6 +16,7 @@ import {
 import { compararPrecios, paginarEntradas } from "../lib/searchFilters";
 import {
   codigoProcesoVisible,
+  ocidSinPrefijoSercop,
   esCatalogoElectronico,
   etiquetaCategoria,
   etiquetaEstadoContrato,
@@ -184,7 +185,7 @@ export function ContractDetail({
   // ignoran respuestas rezagadas si cambia el proceso/selección.
   useEffect(() => {
     if (detalle === null) return;
-    const codigo = detalle.codigo_proceso ?? codigoProcesoVisible(proceso.ocid);
+    const codigo = detalle.codigo_proceso ?? ocidSinPrefijoSercop(proceso.ocid);
     // Catálogo electrónico: jamás se piden anexos al SOCE (no existen
     // como pestaña); la sección Documentos muestra el aviso textual.
     if (
@@ -226,7 +227,7 @@ export function ContractDetail({
   // páginas tokenizadas del SOCE y aquí solo se pagina de 5 en 5.
   useEffect(() => {
     if (detalle === null) return;
-    const codigo = detalle.codigo_proceso ?? codigoProcesoVisible(proceso.ocid);
+    const codigo = detalle.codigo_proceso ?? ocidSinPrefijoSercop(proceso.ocid);
     // Catálogo electrónico: no hay preguntas en el SOCE para estos códigos.
     if (
       esCatalogoElectronico(
@@ -354,7 +355,7 @@ export function ContractDetail({
   // Código corto para las URLs públicas del SOCE (detalle o el visible
   // derivado del OCID mientras el detalle aún no llega).
   const codigoSercop =
-    detalle?.codigo_proceso ?? codigoProcesoVisible(proceso.ocid);
+    detalle?.codigo_proceso ?? ocidSinPrefijoSercop(proceso.ocid);
   // Catálogo electrónico (`CE-…`): no tiene procesos/pestañas en el SOCE;
   // su ficha se reduce a los datos abiertos (sin botones SOCE, sin
   // cronograma de puja/preguntas ni documentos anexos del portal).
@@ -929,8 +930,10 @@ export function ContractDetail({
               ) : preguntas !== null && preguntas.length === 0 ? (
                 <>
                   <p className="mt-2 text-sm text-slate-600">
-                    Este proceso no tiene preguntas registradas en el SOCE
-                    todavía.
+                    No se pudieron verificar preguntas para este código
+                    en el SOCE todavía (puede que el proceso no tenga
+                    ninguna o que el código no se haya podido contrastar
+                    en el portal). Ábrelas con el botón.
                   </p>
                   <button
                     type="button"
@@ -1497,9 +1500,10 @@ export function ContractDetail({
                 ) : docsSorce !== null && docsSorce.length === 0 ? (
                   <>
                     <p className="mt-2 text-sm text-slate-600">
-                      El SOCE no muestra documentos anexos públicos para
-                      este proceso. Los anexos (pliegos, términos) pueden
-                      requerir sesión SOCE: usa los botones.
+                      No se pudieron verificar documentos anexos públicos
+                      para este código en el SOCE (el portal puede no
+                      exponerlos con este código o requerir sesión). Usa
+                      los botones para abrirlos o buscar el proceso.
                     </p>
                     {botonesSoce}
                   </>

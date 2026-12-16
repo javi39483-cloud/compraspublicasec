@@ -408,25 +408,30 @@ describe("urls SOCE por código de proceso", () => {
     expect(idNumericoSonce(" SIE-ABC ")).toBe("SIE-ABC");
   });
 
-  it("sufijo numérico <6 dígitos o ausente ⇒ fallback a búsqueda de datos abiertos (sin URL SOCE)", () => {
+  it("sufijo de 4-5 dígitos ⇒ URL SOCE directa; CE-…, <4 dígitos o ausente ⇒ fallback a datos abiertos", () => {
     const busqueda = (codigo: string) =>
       `${PORTAL_BASE}/busqueda?search=${encodeURIComponent(codigo)}`;
-    // Caso vivo: el sufijo 21126 abrió un proceso ajeno en el SOCE.
-    expect(urlSercopTab("SIE-GADCM-2025-005-21126")).toBe(
-      busqueda("SIE-GADCM-2025-005-21126"),
+    // Acceso directo al portal por código (sin sesión), como al abrir el
+    // resultado de un buscador: 2728 (4) y 21126 (5) arman la plantilla.
+    expect(urlSercopTab("SIE-HPDA-2025-026-2728")).toBe(
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=2728%2C",
+    );
+    expect(urlSercopPreguntas("SIE-HPDA-2025-026-2728")).toContain(
+      "pregunta.cpe?id=2728%2C&pagina=1",
     );
     expect(urlSercopInfo("SIE-GADCM-2025-005-21126")).toBe(
-      busqueda("SIE-GADCM-2025-005-21126"),
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=21126%2C",
     );
-    expect(urlSercopPreguntas("SIE-GADCM-2025-005-21126")).toBe(
-      busqueda("SIE-GADCM-2025-005-21126"),
-    );
-    // CE con sufijo de 4 dígitos y código sin sufijo confiable (020 = 3).
+    // CE-… nunca va al SOCE (sin pestañas), aunque el sufijo tenga 4 dígitos.
     expect(urlSercopTab("CE-20260002969199-2455")).toBe(
       busqueda("CE-20260002969199-2455"),
     );
+    // Sin sufijo confiable (020 = 3 dígitos) o sin segmento numérico.
     expect(urlSercopTab("SIE-HGLPS-2026-020")).toBe(
       busqueda("SIE-HGLPS-2026-020"),
+    );
+    expect(urlSercopTab("SIE-X-2026-001-123")).toBe(
+      busqueda("SIE-X-2026-001-123"),
     );
     expect(urlSercopPreguntas("ABC 123")).toBe(
       `${PORTAL_BASE}/busqueda?search=ABC%20123`,

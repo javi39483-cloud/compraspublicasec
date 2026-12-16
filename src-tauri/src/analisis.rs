@@ -1001,10 +1001,12 @@ struct AnalisisParcial {
 /// Código visible de un proceso (espejo de `codigoProcesoVisible` en el
 /// frontend): quita el prefijo conocido del publicador SERCOP
 /// (`ocds-5wno2w-`, sin distinción de mayúsculas) y también el segmento
-/// final `-{dígitos}` cuando es todo dígitos ASCII de longitud ≥ 6 (el ID
+/// final `-{dígitos}` cuando es todo dígitos ASCII de longitud ≥ 4 (el ID
 /// interno de solicompra, no parte del código publicado; p. ej.
-/// `SIE-DP13S-2026-014-479937` → `SIE-DP13S-2026-014`). Con <6 dígitos el
-/// segmento se conserva. Vacío ⇒ vacío.
+/// `SIE-DP13S-2026-014-479937` → `SIE-DP13S-2026-014`,
+/// `SIE-HPDA-2025-026-2728` → `SIE-HPDA-2025-026`). Con <4 dígitos el
+/// segmento se conserva, y los códigos `CE-…` nunca se recortan (su orden
+/// de catálogo es parte del código). Vacío ⇒ vacío.
 fn codigo_visible(codigo: &str) -> String {
     let limpio = codigo.trim();
     let prefijo = "ocds-5wno2w-";
@@ -1019,10 +1021,15 @@ fn codigo_visible(codigo: &str) -> String {
         }
         _ => limpio,
     };
-    if let Some(pos) = sin_prefijo.rfind('-') {
-        let ultimo = &sin_prefijo[pos + 1..];
-        if pos > 0 && ultimo.len() >= 6 && ultimo.bytes().all(|b| b.is_ascii_digit()) {
-            return sin_prefijo[..pos].to_string();
+    let es_catalogo = sin_prefijo
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("ce-"));
+    if !es_catalogo {
+        if let Some(pos) = sin_prefijo.rfind('-') {
+            let ultimo = &sin_prefijo[pos + 1..];
+            if pos > 0 && ultimo.len() >= 4 && ultimo.bytes().all(|b| b.is_ascii_digit()) {
+                return sin_prefijo[..pos].to_string();
+            }
         }
     }
     sin_prefijo.to_string()
@@ -2028,7 +2035,7 @@ mod tests {
 
     #[test]
     fn codigo_visible_quita_sufijo_solicompra_largo() {
-        // ≥6 dígitos: se quita (con o sin prefijo ocds-).
+        // ≥4 dígitos: se quita (con o sin prefijo ocds-).
         assert_eq!(
             codigo_visible("SIE-DP13S-2026-014-479937"),
             "SIE-DP13S-2026-014"
@@ -2041,14 +2048,27 @@ mod tests {
             codigo_visible("SIE-HGLPS-2026-020-2038476"),
             "SIE-HGLPS-2026-020"
         );
-        // <6 dígitos: se conserva intacto.
+        assert_eq!(
+            codigo_visible("SIE-HPDA-2025-026-2728"),
+            "SIE-HPDA-2025-026"
+        );
+        assert_eq!(
+            codigo_visible("ocds-5wno2w-SIE-HPDA-2025-026-2728"),
+            "SIE-HPDA-2025-026"
+        );
+        // 5 dígitos también se quita ahora (antes el umbral era ≥6).
+        assert_eq!(
+            codigo_visible("SIE-GADCM-2025-005-21126"),
+            "SIE-GADCM-2025-005"
+        );
+        // CE-… nunca se recorta; <4 dígitos se conserva.
         assert_eq!(
             codigo_visible("CE-20260002969199-2455"),
             "CE-20260002969199-2455"
         );
         assert_eq!(
-            codigo_visible("SIE-GADCM-2025-005-21126"),
-            "SIE-GADCM-2025-005-21126"
+            codigo_visible("ocds-5wno2w-CE-20260002969199-2455"),
+            "CE-20260002969199-2455"
         );
         assert_eq!(
             codigo_visible("SIE-CNT-005-2009-001"),
