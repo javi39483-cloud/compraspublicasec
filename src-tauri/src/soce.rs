@@ -284,12 +284,14 @@ async fn primar_sesion(http: &reqwest::Client, url_formulario: &str) -> String {
     let Ok(respuesta) = http.get(url_formulario).send().await else {
         return String::new();
     };
+    cookies_de_headers(respuesta.headers())
+}
+
+/// Arma el header `Cookie` desde los `Set-Cookie` de una respuesta:
+/// último valor por nombre, nombres saneados, sin valores con `;`/saltos.
+fn cookies_de_headers(headers: &reqwest::header::HeaderMap) -> String {
     let mut jar: Vec<(String, String)> = Vec::new();
-    for valor in respuesta
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-    {
+    for valor in headers.get_all(reqwest::header::SET_COOKIE).iter() {
         let Ok(texto) = valor.to_str() else {
             continue;
         };
@@ -327,6 +329,285 @@ async fn primar_sesion(http: &reqwest::Client, url_formulario: &str) -> String {
     } else {
         cookie
     }
+}
+
+/// Extrae el valor de un input oculto `csrf_token` del HTML del
+/// formulario de búsqueda de procesos (si la página lo trae).
+fn csrf_de_html(html: &str) -> Option<String> {
+    let bajo = html.to_lowercase();
+    let pos = bajo.find("csrf_token")?;
+    let resto = &html[pos..];
+    let pos_valor = resto.to_lowercase().find("value=")?;
+    let tras = resto[pos_valor + "value=".len()..].trim_start();
+    let tras = tras
+        .strip_prefix('"')
+        .or_else(|| tras.strip_prefix('\''))
+        .unwrap_or(tras);
+    let fin = tras
+        .find(|c: char| c == '"' || c == '\'' || c == '>' || c.is_whitespace())
+        .unwrap_or(tras.len());
+    let valor = tras[..fin].trim();
+    if valor.is_empty() {
+        None
+    } else {
+        Some(valor.to_string())
+    }
+}
+
+/// Ceba la sesión para el buscador de procesos (PC): GET a
+/// `PC/buscarProceso.cpe?sg=1` recogiendo cookies (mismo criterio que
+/// [`primar_sesion`]) y el `csrf_token` oculto si la página lo trae.
+/// Best-effort en cookies; el cuerpo solo se lee para el csrf.
+async fn primar_sesion_pc(
+    http: &reqwest::Client,
+    url_formulario: &str,
+) -> (String, Option<String>) {
+    let Ok(respuesta) = http.get(url_formulario).send().await else {
+        return (String::new(), None);
+    };
+    let cookie = cookies_de_headers(respuesta.headers());
+    let cuerpo = leer_cuerpo(respuesta, crate::sercop::MAX_BYTES_PROD)
+        .await
+        .unwrap_or_default();
+    let csrf = csrf_de_html(&bytes_a_texto(cuerpo));
+    (cookie, csrf)
+}
+
+/// Fila mínima del buscador de procesos (PC) para resolver el token de
+/// solicompra desde el código visible. Claves cortas de la respuesta
+/// `interfazWeb.php` (`SolicitudCompra/buscarProcesoxEntidad`):
+/// `c` código visible (sin sufijo de solicompra), `i` token opaco de
+/// `idSoliCompra`, `v` versión, `g` estado en texto, `p` presupuesto.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FilaPc {
+    pub codigo: String,
+    pub token: String,
+    pub estado: Option<String>,
+    pub presupuesto: Option<f64>,
+    pub version: Option<String>,
+}
+
+/// Parsea las filas PC desde el payload `X-JSON` (JSON envuelto en
+/// paréntesis externos, que se retiran UNA sola vez) o desde el cuerpo
+/// como respaldo. Acepta el arreglo directo y, por tolerancia, un objeto
+/// con `data`/`aaData`. Filas sin código o sin token se saltan; el token
+/// queda verbatim pero sin la coma final de las URLs del portal.
+pub fn parsear_filas_pc(payload: &str) -> Vec<FilaPc> {
+    let limpio = payload
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
+    let Ok(valor) = serde_json::from_str::<serde_json::Value>(limpio) else {
+        return Vec::new();
+    };
+    let filas: Option<&Vec<serde_json::Value>> = match &valor {
+        serde_json::Value::Array(arr) => Some(arr),
+        _ => valor
+            .get("data")
+            .or_else(|| valor.get("aaData"))
+            .and_then(|v| v.as_array()),
+    };
+    let Some(filas) = filas else {
+        return Vec::new();
+    };
+    let mut salida: Vec<FilaPc> = Vec::new();
+    for fila in filas {
+        let (Some(codigo), Some(token_crudo)) =
+            (texto_campo_json(fila, "c"), texto_campo_json(fila, "i"))
+        else {
+            continue;
+        };
+        let token = token_crudo.trim().trim_end_matches(',').trim().to_string();
+        if token.is_empty() {
+            continue;
+        }
+        salida.push(FilaPc {
+            codigo,
+            token,
+            estado: texto_campo_json(fila, "g"),
+            presupuesto: numero_campo_json(fila, "p"),
+            version: texto_campo_json(fila, "v"),
+        });
+        if salida.len() >= 500 {
+            break;
+        }
+    }
+    salida
+}
+
+/// Caché en proceso código-visible → token resuelto (acotada: al superar
+/// 256 entradas se limpia entera antes de insertar).
+fn cache_tokens_pc() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn token_en_cache(visible: &str) -> Option<String> {
+    let clave = visible.trim().to_uppercase();
+    cache_tokens_pc().lock().ok()?.get(&clave).cloned()
+}
+
+fn guardar_token_cache(visible: &str, token: &str) {
+    let clave = visible.trim().to_uppercase();
+    if let Ok(mut mapa) = cache_tokens_pc().lock() {
+        if mapa.len() > 256 {
+            mapa.clear();
+        }
+        mapa.insert(clave, token.to_string());
+    }
+}
+
+/// Ventana amplia del buscador PC para códigos (los repos usan ~1 año;
+/// aquí ~3 años para no perder procesos cerrados antiguos — el portal
+/// acepta rangos mayores que su límite de UI de 6 meses).
+fn ventana_fechas_pc() -> (String, String) {
+    let hoy = chrono::Utc::now().date_naive();
+    let inicio = hoy - chrono::TimeDelta::days(1095);
+    (
+        inicio.format("%Y-%m-%d").to_string(),
+        hoy.format("%Y-%m-%d").to_string(),
+    )
+}
+
+/// POST al buscador PC por código exacto con UN tipo de compra dado;
+/// devuelve las filas parseadas. El `count` previo (como hace la página)
+/// es best-effort: si falla no se aborta, mandan las filas.
+async fn buscar_filas_pc_codigo(
+    http: &reqwest::Client,
+    base_limpia: &str,
+    cookie: &str,
+    csrf: Option<&str>,
+    codigo_visible: &str,
+    tipo_compra: &str,
+) -> Result<Vec<FilaPc>, CommandError> {
+    let (f_inicio, f_fin) = ventana_fechas_pc();
+    let url = format!("{base_limpia}/servicio/interfazWeb.php");
+    let pares_base = |accion: &str| -> Vec<(String, String)> {
+        let mut pares: Vec<(String, String)> = vec![
+            ("__class".to_string(), "SolicitudCompra".to_string()),
+            ("__action".to_string(), accion.to_string()),
+            ("txtPalabrasClaves".to_string(), String::new()),
+            ("txtEntidadContratante".to_string(), String::new()),
+            ("cmbEntidad".to_string(), String::new()),
+            ("txtCodigoTipoCompra".to_string(), tipo_compra.to_string()),
+            ("txtCodigoProceso".to_string(), codigo_visible.to_string()),
+            ("f_inicio".to_string(), f_inicio.clone()),
+            ("f_fin".to_string(), f_fin.clone()),
+            ("estado".to_string(), String::new()),
+            ("trx".to_string(), String::new()),
+            ("count".to_string(), String::new()),
+            ("paginaActual".to_string(), "0".to_string()),
+        ];
+        if let Some(csrf) = csrf {
+            pares.push(("csrf_token".to_string(), csrf.to_string()));
+        }
+        pares
+    };
+    // Conteo previo best-effort (mismo orden que la página pública).
+    let _ = post_form_cuerpo(
+        http,
+        &url,
+        &pares_base("buscarProcesoxEntidadCount"),
+        cookie,
+        crate::sercop::MAX_BYTES_PROD,
+    )
+    .await;
+    let (cuerpo, x_json) = post_form_cuerpo(
+        http,
+        &url,
+        &pares_base("buscarProcesoxEntidad"),
+        cookie,
+        crate::sercop::MAX_BYTES_PROD,
+    )
+    .await
+    .map_err(|_| error_busqueda_soce())?;
+    let payload = match &x_json {
+        Some(x) if !x.trim().is_empty() => x.clone(),
+        _ => bytes_a_texto(cuerpo),
+    };
+    if payload.trim().is_empty() {
+        // Respuesta de desafío (sesión/captcha): el llamador re-ceba una vez.
+        return Err(error_busqueda_soce());
+    }
+    Ok(parsear_filas_pc(&payload))
+}
+
+/// Resuelve el token PC de un código visible con una sesión ya cebada:
+/// prueba tipo de compra `""` y, para códigos `SIE-`, también `386`
+/// (tipo numérico de Subasta Inversa en el portal; confirmado en las
+/// filas vivas `t=386`). Devuelve el token de la fila cuyo `c` coincide
+/// exacto (sin importar caso).
+async fn resolver_con_sesion(
+    http: &reqwest::Client,
+    base_limpia: &str,
+    cookie: &str,
+    csrf: Option<&str>,
+    codigo_visible: &str,
+) -> Result<Option<String>, CommandError> {
+    let mut tipos: Vec<&str> = vec![""];
+    if codigo_visible
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("SIE-"))
+    {
+        tipos.push("386");
+    }
+    for tipo in tipos {
+        let filas =
+            buscar_filas_pc_codigo(http, base_limpia, cookie, csrf, codigo_visible, tipo).await?;
+        if let Some(fila) = filas
+            .iter()
+            .find(|f| f.codigo.trim().eq_ignore_ascii_case(codigo_visible))
+        {
+            return Ok(Some(fila.token.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Resuelve el token (`idSoliCompra`) de un código visible vía el
+/// buscador público de procesos del portal, con caché en proceso por
+/// código visible. Re-ceba la sesión y reintenta una vez ante
+/// vacío/desafío. Errores genéricos del SOCE.
+pub(crate) async fn resolver_token_con(
+    http: &reqwest::Client,
+    base_limpia: &str,
+    codigo_visible: &str,
+) -> Result<Option<String>, CommandError> {
+    let visible = base_codigo(codigo_visible);
+    if let Some(token) = token_en_cache(&visible) {
+        return Ok(Some(token));
+    }
+    let mut ultimo_error: Option<CommandError> = None;
+    for _intento in 0..2 {
+        let (cookie, csrf) =
+            primar_sesion_pc(http, &format!("{base_limpia}/PC/buscarProceso.cpe?sg=1")).await;
+        match resolver_con_sesion(http, base_limpia, &cookie, csrf.as_deref(), &visible).await {
+            Ok(Some(token)) => {
+                guardar_token_cache(&visible, &token);
+                return Ok(Some(token));
+            }
+            Ok(None) => ultimo_error = None,
+            Err(e) => ultimo_error = Some(e),
+        }
+    }
+    match ultimo_error {
+        Some(e) => Err(e),
+        None => Ok(None),
+    }
+}
+
+/// Como [`resolver_token_con`] construyendo el cliente desde `base`.
+// Variante testeable del resolver (el flujo productivo usa `_con` con el
+// cliente ya construido para compartir sesión entre candidatos).
+#[allow(dead_code)]
+pub(crate) async fn resolver_token_en(
+    base: &str,
+    codigo_visible: &str,
+) -> Result<Option<String>, CommandError> {
+    let (http, base_limpia) = cliente_para_base(base, TIMEOUT_DESCARGA)?;
+    resolver_token_con(&http, &base_limpia, codigo_visible).await
 }
 
 fn error_busqueda_soce() -> CommandError {
@@ -435,10 +716,35 @@ pub(crate) async fn documentos_soce_en(
     let solo_https = url_base.scheme() == "https";
     let http = construir_cliente(&host, solo_https, TIMEOUT_HTTP)?;
 
+    // Candidato 1: el sufijo numérico derivado (histórico). Si la guarda
+    // de pertenencia pasa, ese resultado manda (aunque la lista sea
+    // vacía: proceso sin anexos). Candidato 2: el token verdadero del
+    // buscador PC resuelto por código visible, cuando el sufijo no
+    // pertenece a este proceso (p. ej. `2728` de HPDA abre SRI 2008).
+    if let Some(docs) = documentos_con_token(&http, base_limpia, &id, codigo).await? {
+        return Ok(docs);
+    }
+    if let Ok(Some(token)) = resolver_token_con(&http, base_limpia, codigo).await {
+        if token != id {
+            if let Some(docs) = documentos_con_token(&http, base_limpia, &token, codigo).await? {
+                return Ok(docs);
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Documentos anexos con UN token dado: `Some(lista)` si el HTML supera
+/// la guarda de pertenencia (aunque la lista sea vacía), `None` si el
+/// HTML es de otro proceso.
+async fn documentos_con_token(
+    http: &reqwest::Client,
+    base_limpia: &str,
+    token: &str,
+    codigo: &str,
+) -> Result<Option<Vec<DocumentoSorce>>, CommandError> {
     let url = format!("{base_limpia}/ProcesoContratacion/tab.php");
-    let id_con_coma = format!("{id},");
-    // La query se arma a mano sobre la URL ya construida para reutilizar
-    // `fetch_html` (mismo tope y errores que las demás páginas SOCE).
+    let id_con_coma = format!("{token},");
     let url_completa = {
         let mut u = reqwest::Url::parse(&url).map_err(|_| error_generico())?;
         u.query_pairs_mut()
@@ -446,14 +752,11 @@ pub(crate) async fn documentos_soce_en(
             .append_pair("id", &id_con_coma);
         u.to_string()
     };
-    let html = fetch_html(&http, &url_completa).await?;
-    // Guarda de pertenencia: el ID derivado puede resolver a OTRO proceso;
-    // sus documentos jamás se muestran (lista vacía, sin error: el frontend
-    // guía a abrir la pestaña con sesión en el SOCE).
+    let html = fetch_html(http, &url_completa).await?;
     if !html_pertenece_a(&html, codigo) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    Ok(parsear_documentos_soce(&html))
+    Ok(Some(parsear_documentos_soce(&html)))
 }
 
 /// Parsea la pestaña pública «Documentos Anexos» del SOCE. Ver el detalle
@@ -762,20 +1065,44 @@ pub(crate) async fn preguntas_respuestas_en(
     let solo_https = url_base.scheme() == "https";
     let http = construir_cliente(&host, solo_https, TIMEOUT_HTTP)?;
 
+    // Candidatos en orden: sufijo numérico derivado y, si su primera
+    // página no pertenece al proceso, el token verdadero del buscador PC.
+    if let Some(lista) = preguntas_con_token(&http, base_limpia, &id, codigo).await? {
+        return Ok(lista);
+    }
+    if let Ok(Some(token)) = resolver_token_con(&http, base_limpia, codigo).await {
+        if token != id {
+            if let Some(lista) = preguntas_con_token(&http, base_limpia, &token, codigo).await? {
+                return Ok(lista);
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Preguntas con UN token dado: `Some(lista)` si la primera página supera
+/// la guarda de pertenencia (vacía si el portal dice que no hay ninguna),
+/// `None` si la primera página es de otro proceso.
+async fn preguntas_con_token(
+    http: &reqwest::Client,
+    base_limpia: &str,
+    token: &str,
+    codigo: &str,
+) -> Result<Option<Vec<PreguntaRespuesta>>, CommandError> {
     let url_pagina1 = {
         let mut u = reqwest::Url::parse(&format!("{base_limpia}/PC/pregunta.cpe"))
             .map_err(|_| error_generico())?;
         u.query_pairs_mut()
-            .append_pair("id", &format!("{id},"))
+            .append_pair("id", &format!("{token},"))
             .append_pair("pagina", "1");
         u.to_string()
     };
-    let html1 = fetch_html(&http, &url_pagina1).await?;
+    let html1 = fetch_html(http, &url_pagina1).await?;
     if !html_pertenece_a(&html1, codigo) {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     if html1.contains("No se han realizado preguntas") {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let mut acumulado = parsear_preguntas(&html1);
     let mut paginas_fetcheadas = 1usize;
@@ -794,7 +1121,7 @@ pub(crate) async fn preguntas_respuestas_en(
         let Some(url_efectiva) = reescribir_a_base(base_limpia, &url_absoluta) else {
             continue;
         };
-        let html = match fetch_html(&http, &url_efectiva).await {
+        let html = match fetch_html(http, &url_efectiva).await {
             Ok(h) => h,
             Err(_) => break,
         };
@@ -809,7 +1136,281 @@ pub(crate) async fn preguntas_respuestas_en(
             acumulado.push(entrada);
         }
     }
-    Ok(acumulado)
+    Ok(Some(acumulado))
+}
+
+/// Producto de la pestaña 3 («Detalle: Bienes / Servicios») del portal:
+/// una fila de datos bajo su encabezado de lote. Espejo del tipo TS
+/// `ProductoSoce`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProductoSoce {
+    pub lote: Option<String>,
+    pub cpc: Option<String>,
+    pub descripcion: Option<String>,
+    pub cantidad: Option<f64>,
+    pub unidad: Option<String>,
+    pub precio_unitario: Option<f64>,
+    pub subtotal: Option<f64>,
+}
+
+/// Ficha mínima de la pestaña 1 («Descripción del Proceso»): estado y
+/// presupuesto referencial. Espejo del tipo TS `FichaSoce`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FichaSoce {
+    pub estado: Option<String>,
+    pub presupuesto_referencial: Option<f64>,
+}
+
+/// Número de un texto del portal (`USD 172,076.70` → 172076.70):
+/// quita símbolo de moneda, espacios y comas de miles.
+fn numero_texto_soce(texto: &str) -> Option<f64> {
+    let limpio: String = texto
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    if limpio.is_empty() || limpio == "-" || limpio == "." {
+        return None;
+    }
+    limpio
+        .parse::<f64>()
+        .ok()
+        .filter(|x| x.is_finite() && *x >= 0.0)
+}
+
+/// Itera los segmentos `<tr>…</tr>` de un fragmento HTML (minúsculas para
+/// buscar, cortes sobre el original).
+fn segmentos_filas_html(html: &str) -> Vec<String> {
+    let bajo = html.to_lowercase();
+    let mut salida: Vec<String> = Vec::new();
+    let mut desde = 0usize;
+    while let Some(rel) = bajo[desde..].find("<tr") {
+        let ini = desde + rel;
+        let fin = bajo[ini..]
+            .find("</tr>")
+            .map(|p| ini + p)
+            .unwrap_or(html.len());
+        salida.push(html[ini..fin].to_string());
+        desde = fin.max(ini + 1);
+    }
+    salida
+}
+
+/// Parsea la pestaña 3 del portal. Encabezados de lote
+/// («Lote 1 - Cpc: 85330 /…») fijan lote/CPC de lote contextuales; las
+/// filas de datos traen 6 celdas [código, descripción, cantidad, unidad,
+/// precio unitario, subtotal] y se reconocen por su primera celda
+/// numérica (se salta el encabezado de columnas y SUB.TOTAL/TOTAL).
+pub fn parsear_productos_tab3(html: &str) -> Vec<ProductoSoce> {
+    let mut salida: Vec<ProductoSoce> = Vec::new();
+    let mut lote_actual: Option<String> = None;
+    for fila in segmentos_filas_html(html) {
+        let celdas = celdas_de_fila(&fila);
+        if celdas.is_empty() {
+            continue;
+        }
+        let primera_baja = celdas[0].to_lowercase();
+        if primera_baja.contains("lote") && primera_baja.contains("cpc:") {
+            let etiqueta = celdas[0]
+                .split(" - ")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            lote_actual = if etiqueta.is_empty() {
+                None
+            } else {
+                Some(etiqueta.split_whitespace().collect::<Vec<_>>().join(" "))
+            };
+            continue;
+        }
+        if celdas.len() >= 6 {
+            let cpc = celdas[0].trim();
+            let es_codigo = !cpc.is_empty()
+                && cpc.len() >= 4
+                && cpc.chars().all(|c| c.is_ascii_digit() || c == '.');
+            if es_codigo {
+                salida.push(ProductoSoce {
+                    lote: lote_actual.clone(),
+                    cpc: Some(cpc.to_string()),
+                    descripcion: texto_opcional_html(&celdas[1]),
+                    cantidad: numero_texto_soce(&celdas[2]),
+                    unidad: texto_opcional_html(&celdas[3]),
+                    precio_unitario: numero_texto_soce(&celdas[4]),
+                    subtotal: numero_texto_soce(&celdas[5]),
+                });
+                if salida.len() >= 500 {
+                    break;
+                }
+            }
+        }
+    }
+    salida
+}
+
+/// Parsea la pestaña 1: pares etiqueta/valor (`<th>`/`<td>`) de «Estado
+/// del Proceso» y «Presupuesto Referencial …» (primera aparición).
+pub fn parsear_ficha_tab1(html: &str) -> FichaSoce {
+    let mut ficha = FichaSoce {
+        estado: None,
+        presupuesto_referencial: None,
+    };
+    for fila in segmentos_filas_html(html) {
+        let celdas = celdas_de_fila(&fila);
+        if celdas.len() < 2 {
+            continue;
+        }
+        let etiqueta = crate::sercop::sin_tildes(&celdas[0]).to_lowercase();
+        if ficha.estado.is_none() && etiqueta.contains("estado del proceso") {
+            ficha.estado = texto_opcional_html(&celdas[1]);
+        }
+        if ficha.presupuesto_referencial.is_none() && etiqueta.contains("presupuesto referencial") {
+            ficha.presupuesto_referencial = numero_texto_soce(&celdas[1]);
+        }
+        if ficha.estado.is_some() && ficha.presupuesto_referencial.is_some() {
+            break;
+        }
+    }
+    ficha
+}
+
+/// Construye una URL del portal con query `id={token},` (o el par dado).
+fn url_con_id(
+    base_limpia: &str,
+    ruta: &str,
+    pares: &[(&str, String)],
+) -> Result<String, CommandError> {
+    let mut u =
+        reqwest::Url::parse(&format!("{base_limpia}{ruta}")).map_err(|_| error_generico())?;
+    {
+        let mut qp = u.query_pairs_mut();
+        for (k, v) in pares {
+            qp.append_pair(k, v);
+        }
+    }
+    Ok(u.to_string())
+}
+
+/// Trae una pestaña `tab.php?tab=N&id={token},` verificando la guarda de
+/// pertenencia: `Some(html)` solo si contiene la base del código.
+async fn fetch_tab_token(
+    http: &reqwest::Client,
+    base_limpia: &str,
+    tab: &str,
+    token: &str,
+    codigo: &str,
+) -> Result<Option<String>, CommandError> {
+    let url = url_con_id(
+        base_limpia,
+        "/ProcesoContratacion/tab.php",
+        &[("tab", tab.to_string()), ("id", format!("{token},"))],
+    )?;
+    let html = fetch_html(http, &url).await?;
+    if html_pertenece_a(&html, codigo) {
+        Ok(Some(html))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Pestaña por candidatos de token: (1) sufijo numérico derivado,
+/// (2) token verdadero del buscador PC. `None` si ninguno supera la
+/// guarda. Sin sufijo numérico ⇒ `INVALID_CODE` (misma semántica que
+/// documentos/preguntas).
+async fn fetch_tab_con_candidatos(
+    http: &reqwest::Client,
+    base_limpia: &str,
+    tab: &str,
+    codigo: &str,
+) -> Result<Option<String>, CommandError> {
+    let sufijo = id_numerico(codigo).ok_or_else(|| CommandError {
+        codigo: "INVALID_CODE".to_string(),
+        mensaje: "No se pudo obtener el código numérico del proceso.".to_string(),
+    })?;
+    if let Some(html) = fetch_tab_token(http, base_limpia, tab, &sufijo, codigo).await? {
+        return Ok(Some(html));
+    }
+    if let Ok(Some(token)) = resolver_token_con(http, base_limpia, codigo).await {
+        if token != sufijo {
+            return fetch_tab_token(http, base_limpia, tab, &token, codigo).await;
+        }
+    }
+    Ok(None)
+}
+
+/// Productos de la pestaña 3 del SOCE para un código (flujo de candidatos
+/// de token + guarda, como documentos/preguntas). CE ⇒ vacío sin red.
+pub async fn productos_soce(codigo: &str) -> Result<Vec<ProductoSoce>, CommandError> {
+    productos_soce_en(BASE_PROD, codigo).await
+}
+
+pub(crate) async fn productos_soce_en(
+    base: &str,
+    codigo: &str,
+) -> Result<Vec<ProductoSoce>, CommandError> {
+    if es_codigo_catalogo(codigo) {
+        return Ok(Vec::new());
+    }
+    // El INVALID_CODE sin sufijo lo produce `fetch_tab_con_candidatos`.
+    let (http, base_limpia) = cliente_para_base(base, TIMEOUT_HTTP)?;
+    match fetch_tab_con_candidatos(&http, &base_limpia, "3", codigo).await? {
+        Some(html) => Ok(parsear_productos_tab3(&html)),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Ficha mínima (estado/presupuesto) de la pestaña 1 del SOCE. CE ⇒ ficha
+/// vacía sin red.
+pub async fn ficha_soce(codigo: &str) -> Result<FichaSoce, CommandError> {
+    ficha_soce_en(BASE_PROD, codigo).await
+}
+
+pub(crate) async fn ficha_soce_en(base: &str, codigo: &str) -> Result<FichaSoce, CommandError> {
+    if es_codigo_catalogo(codigo) {
+        return Ok(FichaSoce {
+            estado: None,
+            presupuesto_referencial: None,
+        });
+    }
+    let (http, base_limpia) = cliente_para_base(base, TIMEOUT_HTTP)?;
+    match fetch_tab_con_candidatos(&http, &base_limpia, "1", codigo).await? {
+        Some(html) => Ok(parsear_ficha_tab1(&html)),
+        None => Ok(FichaSoce {
+            estado: None,
+            presupuesto_referencial: None,
+        }),
+    }
+}
+
+/// URL directa de la ficha del proceso en el portal (producción:
+/// `https://www.compraspublicas.gob.ec/…/PC/informacionProcesoContratacion2.cpe?idSoliCompra={token},`).
+/// Candidatos: el sufijo numérico si su ficha supera la guarda de
+/// pertenencia; si no, el token verdadero del buscador PC. Sin ninguno
+/// ⇒ error genérico del SOCE.
+pub async fn url_soce_directa(codigo: &str) -> Result<String, CommandError> {
+    url_soce_directa_en(BASE_PROD, codigo).await
+}
+
+pub(crate) async fn url_soce_directa_en(base: &str, codigo: &str) -> Result<String, CommandError> {
+    let (http, base_limpia) = cliente_para_base(base, TIMEOUT_HTTP)?;
+    let ficha = |token: &str| -> Result<String, CommandError> {
+        url_con_id(
+            &base_limpia,
+            "/PC/informacionProcesoContratacion2.cpe",
+            &[("idSoliCompra", format!("{token},"))],
+        )
+    };
+    if let Some(sufijo) = id_numerico(codigo) {
+        let url_sufijo = ficha(&sufijo)?;
+        if let Ok(html) = fetch_html(&http, &url_sufijo).await {
+            if html_pertenece_a(&html, codigo) {
+                return Ok(url_sufijo);
+            }
+        }
+    }
+    match resolver_token_con(&http, &base_limpia, codigo).await? {
+        Some(token) => ficha(&token),
+        None => Err(error_busqueda_soce()),
+    }
 }
 
 /// Descarga un archivo anexo del SOCE (producción: solo https del host
@@ -2033,7 +2634,157 @@ mod tests {
             .expect("la guarda devuelve vacío, no error");
         assert!(docs.is_empty(), "{docs:?}");
         let peticiones = server.received_requests().await.expect("peticiones");
-        assert_eq!(peticiones.len(), 1, "con ID confiable sí hubo petición");
+        assert!(
+            !peticiones.is_empty(),
+            "con ID confiable sí hubo petición (y luego el resolver, sin mock ⇒ 404)"
+        );
+    }
+
+    /// Muestra recortada de la pestaña 3 (productos) capturada en vivo.
+    const FIXTURE_TAB3: &str = include_str!("../tests/fixtures/soce_tab3_productos.html");
+
+    /// Muestra recortada de la pestaña 1 (ficha) capturada en vivo.
+    const FIXTURE_TAB1: &str = include_str!("../tests/fixtures/soce_tab1_ficha.html");
+
+    #[test]
+    fn parsea_filas_pc_y_tabs_vivas() {
+        let payload = "([{\"c\":\"SIE-HPDA-2025-026\",\"i\":\"TOKENHPDA,\",\"v\":2,\"g\":\"Finalizada\",\"p\":\"94250.000000\",\"t\":\"386\"}])";
+        let filas = parsear_filas_pc(payload);
+        assert_eq!(filas.len(), 1, "{filas:?}");
+        assert_eq!(filas[0].codigo, "SIE-HPDA-2025-026");
+        assert_eq!(filas[0].token, "TOKENHPDA");
+        assert_eq!(filas[0].estado.as_deref(), Some("Finalizada"));
+        assert_eq!(filas[0].presupuesto, Some(94250.0));
+        assert_eq!(filas[0].version.as_deref(), Some("2"));
+
+        let productos = parsear_productos_tab3(FIXTURE_TAB3);
+        assert_eq!(productos.len(), 1, "{productos:?}");
+        assert_eq!(productos[0].lote.as_deref(), Some("Lote 1"));
+        assert_eq!(productos[0].cpc.as_deref(), Some("8533001110"));
+        assert_eq!(productos[0].cantidad, Some(1.0));
+        assert_eq!(
+            productos[0].descripcion.as_deref(),
+            Some(
+                "LIMPIEZA Y DESINFECCION DE HOSPITALES DE PRIMER Y SEGUNDO NIVEL INCLUYE AREAS CRITICAS"
+            )
+        );
+        assert_eq!(productos[0].precio_unitario, Some(172076.70));
+        assert_eq!(productos[0].subtotal, Some(172076.70));
+
+        let ficha = parsear_ficha_tab1(FIXTURE_TAB1);
+        assert_eq!(
+            ficha.estado.as_deref(),
+            Some("Preguntas, Respuestas y Aclaraciones")
+        );
+        assert_eq!(ficha.presupuesto_referencial, Some(172076.70));
+    }
+
+    /// Monta el buscador PC (cebado + count + filas) para un código visible.
+    async fn montar_resolver_pc(server: &MockServer, codigo_visible: &str, token: &str) {
+        Mock::given(method("GET"))
+            .and(path("/PC/buscarProceso.cpe"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(
+                        "<input type=\"hidden\" name=\"csrf_token\" value=\"CSRFTEST\"/>",
+                    )
+                    .append_header("Set-Cookie", "mySESSIONID=test123; Path=/"),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/servicio/interfazWeb.php"))
+            .and(wiremock::matchers::body_string_contains(
+                "__action=buscarProcesoxEntidadCount",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("\r\n", "text/html")
+                    .append_header("X-JSON", "{\"count\":\"1\"}"),
+            )
+            .mount(server)
+            .await;
+        let filas = format!(
+            "[{{\"c\":\"{codigo_visible}\",\"i\":\"{token},\",\"v\":2,\"g\":\"Finalizada\",\"p\":\"100\"}}]"
+        );
+        Mock::given(method("POST"))
+            .and(path("/servicio/interfazWeb.php"))
+            .and(wiremock::matchers::body_string_contains(
+                "__action=buscarProcesoxEntidad&",
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("\r\n", "text/html")
+                    .append_header("X-JSON", format!("({filas})")),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn documentos_cae_al_token_resuelto_si_sufijo_es_ajeno() {
+        let server = MockServer::start().await;
+        // Sufijo 2728: el portal responde otro proceso (guarda lo rechaza)…
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/tab.php"))
+            .and(query_param("tab", "6"))
+            .and(query_param("id", "2728,"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                encabezado_html("SRI-NAC-B-2008-0039"),
+                "text/html; charset=utf-8",
+            ))
+            .mount(&server)
+            .await;
+        // …y el token resuelto por código visible trae la pestaña buena.
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/tab.php"))
+            .and(query_param("tab", "6"))
+            .and(query_param("id", "TOKRESUELTO1,"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(FIXTURE.to_string(), "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+        montar_resolver_pc(&server, "SIE-HGLPS-2026-020", "TOKRESUELTO1").await;
+
+        let docs = documentos_soce_en(&server.uri(), "SIE-HGLPS-2026-020-2728")
+            .await
+            .expect("el flujo con token resuelto debe responder");
+        assert!(docs.len() >= 2, "{docs:?}");
+        assert!(docs[0].nombre.contains("contratacion_pli_subinv"));
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert!(
+            peticiones
+                .iter()
+                .any(|r| r.url.path() == "/servicio/interfazWeb.php"),
+            "debió consultar el buscador PC: {:?}",
+            peticiones.iter().map(|r| r.url.path()).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn url_soce_directa_usa_token_resuelto() {
+        let server = MockServer::start().await;
+        // La ficha con el sufijo responde otro proceso (guarda falla)…
+        Mock::given(method("GET"))
+            .and(path("/PC/informacionProcesoContratacion2.cpe"))
+            .and(query_param("idSoliCompra", "9999,"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                encabezado_html("OTRO-PROCESO-2020-001"),
+                "text/html; charset=utf-8",
+            ))
+            .mount(&server)
+            .await;
+        montar_resolver_pc(&server, "SIE-HPDA-2025-026", "TOKHPDA9").await;
+
+        let url = url_soce_directa_en(&server.uri(), "SIE-HPDA-2025-026-9999")
+            .await
+            .expect("debe resolver el token y armar la ficha");
+        assert!(
+            url.contains("/PC/informacionProcesoContratacion2.cpe?idSoliCompra=TOKHPDA9%2C"),
+            "{url}"
+        );
     }
 
     #[tokio::test]
@@ -2078,7 +2829,10 @@ mod tests {
             .expect("la guarda devuelve vacío, no error");
         assert!(entradas.is_empty(), "{entradas:?}");
         let peticiones = server.received_requests().await.expect("peticiones");
-        assert_eq!(peticiones.len(), 2, "con sufijo corto sí hubo peticiones");
+        assert!(
+            peticiones.len() >= 2,
+            "con sufijo corto sí hubo peticiones (tab + intento del resolver)"
+        );
     }
 
     #[tokio::test]
@@ -2205,7 +2959,10 @@ mod tests {
             .expect("la guarda devuelve vacío, no error");
         assert!(entradas.is_empty(), "{entradas:?}");
         let peticiones = server.received_requests().await.expect("peticiones");
-        assert_eq!(peticiones.len(), 1);
+        assert!(
+            !peticiones.is_empty(),
+            "hubo petición (y luego el resolver, sin mock ⇒ vacío igual)"
+        );
     }
 
     #[tokio::test]

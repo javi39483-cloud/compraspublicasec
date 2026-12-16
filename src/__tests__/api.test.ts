@@ -29,6 +29,9 @@ import {
   attachFile,
   buscarInfimasSoce,
   buscarNecesidadesSoce,
+  fichaSoce,
+  productosSoce,
+  urlSoceDirecta,
   URL_SOCE_IC,
   URL_SOCE_NCO,
   checkAlerts,
@@ -278,6 +281,49 @@ describe("buscarNecesidadesSoce / buscarInfimasSoce (SOCE NCO e IC)", () => {
     expect(URL_SOCE_IC).toBe(
       "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/IC/buscarInfima.cpe",
     );
+  });
+});
+
+describe("urlSoceDirecta / productosSoce / fichaSoce (portal por código)", () => {
+  it("urlSoceDirecta llama a url_soce_directa con { codigo } y resuelve la URL", async () => {
+    mockInvoke.mockResolvedValue(
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=TOK%2C",
+    );
+    const url = await urlSoceDirecta("SIE-HPDA-2025-026-2728");
+    expect(url).toContain("informacionProcesoContratacion2.cpe");
+    expect(mockInvoke).toHaveBeenCalledWith("url_soce_directa", {
+      codigo: "SIE-HPDA-2025-026-2728",
+    });
+  });
+
+  it("productosSoce y fichaSoce llaman a sus comandos con { codigo }", async () => {
+    mockInvoke.mockResolvedValue([
+      {
+        lote: "Lote 1",
+        cpc: "8533001110",
+        descripcion: "LIMPIEZA DE HOSPITALES",
+        cantidad: 1,
+        unidad: "Unidad",
+        precio_unitario: 172076.7,
+        subtotal: 172076.7,
+      },
+    ]);
+    const productos = await productosSoce("SIE-HGLPS-2026-020-2038476");
+    expect(productos[0]?.cpc).toBe("8533001110");
+    expect(mockInvoke).toHaveBeenCalledWith("productos_soce", {
+      codigo: "SIE-HGLPS-2026-020-2038476",
+    });
+
+    mockInvoke.mockClear();
+    mockInvoke.mockResolvedValue({
+      estado: "Preguntas, Respuestas y Aclaraciones",
+      presupuesto_referencial: 172076.7,
+    });
+    const ficha = await fichaSoce("SIE-HGLPS-2026-020-2038476");
+    expect(ficha.estado).toBe("Preguntas, Respuestas y Aclaraciones");
+    expect(mockInvoke).toHaveBeenCalledWith("ficha_soce", {
+      codigo: "SIE-HGLPS-2026-020-2038476",
+    });
   });
 });
 

@@ -28,7 +28,8 @@ use crate::alerts::{
 use crate::analisis::{AnalisisIA, DestinoAnalisis, DocEntrada, InfoIA};
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
 use crate::soce::{
-    BusquedaInfimaSoce, DocumentoSorce, InfimaSoce, NecesidadSoce, PreguntaRespuesta,
+    BusquedaInfimaSoce, DocumentoSorce, FichaSoce, InfimaSoce, NecesidadSoce, PreguntaRespuesta,
+    ProductoSoce,
 };
 use crate::store::{Alert, Attachment, Favorite, NuevoFavorite, PipelineCard, Store, StoreError};
 
@@ -585,6 +586,36 @@ pub async fn buscar_infimas_soce(
     consulta: BusquedaInfimaSoce,
 ) -> Result<Vec<InfimaSoce>, CommandError> {
     crate::soce::buscar_infimas_soce(&consulta).await
+}
+
+/// URL directa de la ficha del proceso en el portal SOCE, resuelta por
+/// código (sufijo verificado por guarda o token del buscador PC). CE y
+/// códigos no ubicables ⇒ error genérico del SOCE.
+#[tauri::command]
+pub async fn url_soce_directa(
+    _state: State<'_, AppState>,
+    codigo: String,
+) -> Result<String, CommandError> {
+    crate::soce::url_soce_directa(&codigo).await
+}
+
+/// Productos de la pestaña 3 del SOCE para un código (mismo flujo de
+/// candidatos de token + guarda que documentos/preguntas).
+#[tauri::command]
+pub async fn productos_soce(
+    _state: State<'_, AppState>,
+    codigo: String,
+) -> Result<Vec<ProductoSoce>, CommandError> {
+    crate::soce::productos_soce(&codigo).await
+}
+
+/// Ficha mínima (estado/presupuesto) de la pestaña 1 del SOCE.
+#[tauri::command]
+pub async fn ficha_soce(
+    _state: State<'_, AppState>,
+    codigo: String,
+) -> Result<FichaSoce, CommandError> {
+    crate::soce::ficha_soce(&codigo).await
 }
 
 // ---------------------------------------------------------------------------

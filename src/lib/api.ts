@@ -30,7 +30,9 @@ import type {
   InfoIA,
   InfoLocal,
   BusquedaInfimaSoce,
+  FichaSoce,
   InfimaSoce,
+  ProductoSoce,
   NecesidadSoce,
   OutcomeRevision,
   PipelineCard,
@@ -89,6 +91,24 @@ export function buscarInfimasSoce(
   consulta: BusquedaInfimaSoce,
 ): Promise<InfimaSoce[]> {
   return invoke<InfimaSoce[]>("buscar_infimas_soce", { consulta });
+}
+
+/**
+ * URL directa de la ficha del proceso en el portal SOCE, resuelta por
+ * código en el backend (sufijo verificado o token del buscador PC).
+ */
+export function urlSoceDirecta(codigo: string): Promise<string> {
+  return invoke<string>("url_soce_directa", { codigo });
+}
+
+/** Productos de la pestaña 3 del SOCE para un código (backend resuelve el token si el sufijo no verifica). */
+export function productosSoce(codigo: string): Promise<ProductoSoce[]> {
+  return invoke<ProductoSoce[]>("productos_soce", { codigo });
+}
+
+/** Ficha mínima (estado/presupuesto) de la pestaña 1 del SOCE para un código. */
+export function fichaSoce(codigo: string): Promise<FichaSoce> {
+  return invoke<FichaSoce>("ficha_soce", { codigo });
 }
 
 /** Página pública de Necesidades de Contratación (NCO) del SOCE. */

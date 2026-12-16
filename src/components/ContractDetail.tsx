@@ -5,13 +5,16 @@ import {
   analizarPliego,
   createCard,
   documentosProceso,
+  fichaSoce,
   getProcess,
   preguntasRespuestas,
+  productosSoce,
   SOCE_INGRESO,
   urlProcesoEnPortal,
   urlSercopInfo,
   urlSercopPreguntas,
   urlSercopTab,
+  urlSoceDirecta,
 } from "../lib/api";
 import { compararPrecios, paginarEntradas } from "../lib/searchFilters";
 import {
@@ -32,7 +35,9 @@ import type {
   AnalisisIA,
   CommandError,
   DocumentoSorce,
+  FichaSoce,
   ItemProceso,
+  ProductoSoce,
   PreguntaRespuesta,
   ProcesoResumen,
   RecordOutcome,
@@ -113,6 +118,12 @@ export function ContractDetail({
   const [cargandoPreguntas, setCargandoPreguntas] = useState(false);
   const [errorPreguntas, setErrorPreguntas] = useState<string | null>(null);
   const [paginaPreguntas, setPaginaPreguntas] = useState(1);
+  // Productos (tab=3) y ficha mínima (tab=1) del portal SOCE, como
+  // respaldo cuando el registro OCDS no trae ítems/estado.
+  const [productosSorce, setProductosSorce] = useState<ProductoSoce[] | null>(
+    null,
+  );
+  const [fichaSorce, setFichaSorce] = useState<FichaSoce | null>(null);
   // Análisis del pliego completo (documentos SOCE recién descargados):
   // resultado efímero, no se persiste como análisis de un documento local.
   const [analizandoPliego, setAnalizandoPliego] = useState(false);
@@ -144,6 +155,8 @@ export function ContractDetail({
     setCargandoPreguntas(false);
     setErrorPreguntas(null);
     setPaginaPreguntas(1);
+    setProductosSorce(null);
+    setFichaSorce(null);
     setAnalizandoPliego(false);
     setAnalisisPliego(null);
     setErrorPliego(null);
@@ -267,6 +280,45 @@ export function ContractDetail({
     };
   }, [detalle, proceso.ocid]);
 
+  // Productos (tab=3) y ficha (tab=1) del SOCE: mismo disparador y
+  // guarda CE que documentos/preguntas; fallos ⇒ vacío silencioso (son
+  // respaldo de ítems/estado, nunca bloquean la ficha).
+  useEffect(() => {
+    if (detalle === null) return;
+    const codigo = detalle.codigo_proceso ?? ocidSinPrefijoSercop(proceso.ocid);
+    if (
+      esCatalogoElectronico(
+        detalle.codigo_proceso ?? proceso.ocid,
+        detalle.tipo_proceso ?? proceso.tipo_proceso,
+      )
+    ) {
+      setProductosSorce([]);
+      setFichaSorce({ estado: null, presupuesto_referencial: null });
+      return;
+    }
+    let cancelado = false;
+    setProductosSorce(null);
+    setFichaSorce(null);
+    productosSoce(codigo)
+      .then((lista) => {
+        if (!cancelado) setProductosSorce(lista);
+      })
+      .catch(() => {
+        if (!cancelado) setProductosSorce([]);
+      });
+    fichaSoce(codigo)
+      .then((ficha) => {
+        if (!cancelado) setFichaSorce(ficha);
+      })
+      .catch(() => {
+        if (!cancelado)
+          setFichaSorce({ estado: null, presupuesto_referencial: null });
+      });
+    return () => {
+      cancelado = true;
+    };
+  }, [detalle, proceso.ocid]);
+
   async function guardarEnPipeline(): Promise<void> {
     if (detalle === null) return;
     const ocidObjetivo = proceso.ocid;
@@ -327,6 +379,26 @@ export function ContractDetail({
     setAbriendoPortal(true);
     try {
       await abrirEnlace(url);
+      setErrorEnlace(null);
+    } catch {
+      setErrorEnlace(
+        "No se pudo abrir el enlace en SERCOP. Ábrelo desde tu navegador.",
+      );
+    } finally {
+      setAbriendoPortal(false);
+    }
+  }
+
+  // Abre la ficha directa del portal resuelta por código (token real),
+  // con respaldo a la URL construida por sufijo si la resolución falla.
+  async function abrirSoceDirectaConFallback(
+    urlFallback: string,
+  ): Promise<void> {
+    if (abriendoPortal) return;
+    setAbriendoPortal(true);
+    try {
+      const directa = await urlSoceDirecta(codigoSercop).catch(() => null);
+      await abrirEnlace(directa ?? urlFallback);
       setErrorEnlace(null);
     } catch {
       setErrorEnlace(
@@ -439,6 +511,11 @@ export function ContractDetail({
         ]
       : []),
     ...(estadoCrudo !== null ? [{ etiqueta: "Estado", valor: estadoCrudo }] : []),
+    ...(estadoCrudo === null &&
+    fichaSorce?.estado != null &&
+    fichaSorce.estado !== ""
+      ? [{ etiqueta: "Estado del proceso (SOCE)", valor: fichaSorce.estado }]
+      : []),
     ...(detalle?.presupuesto_referencial != null
       ? [
           {
@@ -552,10 +629,22 @@ export function ContractDetail({
     detalle.contratos[0].items.length > 0
       ? detalle.contratos[0].items
       : (detalle?.items_adjudicados ?? []);
+  // Lado pliego de la comparación: ítems del registro o, si no trae, los
+  // productos de la pestaña 3 del SOCE ya mapeados a ItemProceso.
+  const itemsPliegoComparacion: ItemProceso[] =
+    detalle !== null && detalle.items.length > 0
+      ? detalle.items
+      : (productosSorce ?? []).map((p) => ({
+          id: null,
+          codigo_cpc: p.cpc,
+          descripcion: p.descripcion,
+          cantidad: p.cantidad,
+          precio_unitario: p.precio_unitario,
+        }));
   const comparacionPrecios =
     detalle === null
       ? { filas: [], total_pliego: null, total_contrato: null }
-      : compararPrecios(detalle.items, itemsContratoComparacion);
+      : compararPrecios(itemsPliegoComparacion, itemsContratoComparacion);
   const facturasTodas = (detalle?.contratos ?? []).flatMap(
     (c) => c.facturas ?? [],
   );
@@ -732,7 +821,9 @@ export function ContractDetail({
             <button
               type="button"
               disabled={abriendoPortal}
-              onClick={() => void abrirEnlaceSercop(urlSercopTab(codigoSercop))}
+              onClick={() =>
+                void abrirSoceDirectaConFallback(urlSercopTab(codigoSercop))
+              }
               className={CLASE_BOTON_SECUNDARIO}
             >
               Ver en SERCOP
@@ -817,7 +908,9 @@ export function ContractDetail({
                   type="button"
                   disabled={abriendoPortal}
                   onClick={() =>
-                    void abrirEnlaceSercop(urlSercopInfo(codigoSercop))
+                    void abrirSoceDirectaConFallback(
+                      urlSercopInfo(codigoSercop),
+                    )
                   }
                   className={`${CLASE_BOTON_SECUNDARIO} mt-3`}
                 >
@@ -1110,6 +1203,78 @@ export function ContractDetail({
                           </td>
                           <td className="py-1.5 text-right whitespace-nowrap text-slate-700">
                             {formatearUSD(item.precio_unitario)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            ) : null}
+
+            {detalle.items.length === 0 &&
+            productosSorce !== null &&
+            productosSorce.length > 0 ? (
+              <section aria-label="Productos del proceso (SOCE)">
+                <h3 className={CLASE_TITULO_SECCION}>Ítems del proceso</h3>
+                <p className="mt-1 text-xs text-slate-500">
+                  Productos según la ficha del portal (SOCE).
+                </p>
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr>
+                        <th scope="col" className={CLASE_TH}>
+                          Descripción
+                        </th>
+                        <th scope="col" className={CLASE_TH}>
+                          CPC
+                        </th>
+                        <th
+                          scope="col"
+                          className={`${CLASE_TH} text-right`}
+                        >
+                          Cantidad
+                        </th>
+                        <th
+                          scope="col"
+                          className={`${CLASE_TH} text-right`}
+                        >
+                          Precio unitario
+                        </th>
+                        <th
+                          scope="col"
+                          className={`${CLASE_TH} pr-0 text-right`}
+                        >
+                          Subtotal
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {productosSorce.map((prod, i) => (
+                        <tr
+                          key={`${prod.cpc ?? "prod"}-${i}`}
+                          className="border-b border-slate-100 align-top"
+                        >
+                          <td className="py-1.5 pr-2 text-slate-900">
+                            {prod.descripcion ?? "—"}
+                          </td>
+                          <td className="py-1.5 pr-2 whitespace-nowrap text-slate-700">
+                            {prod.cpc ?? "—"}
+                          </td>
+                          <td className="py-1.5 pr-2 text-right whitespace-nowrap text-slate-700">
+                            {prod.cantidad === null
+                              ? "—"
+                              : prod.cantidad.toLocaleString("en-US")}
+                            {prod.unidad !== null && prod.unidad !== ""
+                              ? ` ${prod.unidad}`
+                              : ""}
+                          </td>
+                          <td className="py-1.5 pr-2 text-right whitespace-nowrap text-slate-700">
+                            {formatearUSD(prod.precio_unitario)}
+                          </td>
+                          <td className="py-1.5 text-right whitespace-nowrap text-slate-700">
+                            {formatearUSD(prod.subtotal)}
                           </td>
                         </tr>
                       ))}

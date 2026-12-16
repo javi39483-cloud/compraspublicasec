@@ -147,6 +147,23 @@ export interface InfimaSoce {
   responsable: string | null;
 }
 
+/** Producto de la pestaña 3 del SOCE, espejo de `ProductoSoce` Rust. */
+export interface ProductoSoce {
+  lote: string | null;
+  cpc: string | null;
+  descripcion: string | null;
+  cantidad: number | null;
+  unidad: string | null;
+  precio_unitario: number | null;
+  subtotal: number | null;
+}
+
+/** Ficha mínima de la pestaña 1 del SOCE, espejo de `FichaSoce` Rust. */
+export interface FichaSoce {
+  estado: string | null;
+  presupuesto_referencial: number | null;
+}
+
 /** Criterios de búsqueda IC (argumento del comando `buscar_infimas_soce`). */
 export interface BusquedaInfimaSoce {
   factura: string | null;
