@@ -58,6 +58,55 @@ export function ocidSinPrefijoSercop(ocid: string): string {
 }
 
 /**
+ * ¿El texto ES un código de proceso (sin espacios, segmentos con guiones
+ * y sufijo final numérico largo o prefijo `ocds-`)? Algunos listados
+ * traen el código completo como «título» del proceso: esos casos deben
+ * exhibirse recortados vía {@link codigoProcesoVisible}, no verbatim.
+ * Los títulos reales con espacios nunca califican.
+ */
+export function pareceCodigoProceso(texto: string): boolean {
+  const limpio = texto.trim();
+  if (limpio === "" || /\s/.test(limpio)) return false;
+  if (limpio.toLowerCase().startsWith(PREFIJO_OCID_SERCOP)) return true;
+  const partes = limpio.split("-");
+  if (partes.length < 3) return false;
+  const ultimo = partes[partes.length - 1] ?? "";
+  return ultimo.length >= 4 && /^\d+$/.test(ultimo);
+}
+
+/**
+ * Título exhibible de un proceso: si el título traído es en realidad el
+ * código (con sufijo de solicompra), se muestra recortado; si es texto
+ * real se respeta; sin título se deriva del OCID con
+ * {@link codigoProcesoVisible}.
+ */
+export function tituloProcesoVisible(
+  titulo: string | null | undefined,
+  ocid: string,
+): string {
+  const limpio = titulo?.trim() ?? "";
+  if (limpio !== "" && !pareceCodigoProceso(limpio)) return titulo as string;
+  return codigoProcesoVisible(limpio !== "" ? limpio : ocid);
+}
+
+/**
+ * ¿La URL es https del host público del SOCE (`www.compraspublicas.gob.ec`)?
+ * Solo esas URLs de documentos se pueden previsualizar/analizar desde la
+ * app; el resto se abre con el navegador.
+ */
+export function esUrlSoce(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === "https:" &&
+      u.hostname.toLowerCase() === "www.compraspublicas.gob.ec"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * ¿Es un proceso de catálogo electrónico? Verdadero si el código (recortado,
  * sin importar caso) empieza con `CE-` o si el tipo de proceso normalizado
  * (minúsculas, sin diacríticos) contiene «catalogo electronico». Nulos o

@@ -5,8 +5,11 @@ import {
   codigoProcesoVisible,
   esCatalogoElectronico,
   cuentaRegresiva,
+  esUrlSoce,
   etiquetaCategoria,
   ocidSinPrefijoSercop,
+  pareceCodigoProceso,
+  tituloProcesoVisible,
   etiquetaEstadoContrato,
   etiquetaMetodo,
   etiquetaRol,
@@ -185,6 +188,59 @@ describe("ocidSinPrefijoSercop (derivación, sin recorte de exhibición)", () =>
     expect(ocidSinPrefijoSercop("OCDS-5WNO2W-CE-20260002969199-2455")).toBe(
       "CE-20260002969199-2455",
     );
+  });
+});
+
+describe("tituloProcesoVisible / pareceCodigoProceso", () => {
+  it("un título que ES el código se muestra recortado (caso DPSB 18829)", () => {
+    expect(pareceCodigoProceso("SIE-DPSB-2026-009-18829")).toBe(true);
+    expect(
+      tituloProcesoVisible(
+        "SIE-DPSB-2026-009-18829",
+        "ocds-5wno2w-SIE-DPSB-2026-009-18829",
+      ),
+    ).toBe("SIE-DPSB-2026-009");
+    expect(
+      tituloProcesoVisible(
+        "ocds-5wno2w-SIE-DPSB-2026-009-18829",
+        "ocds-5wno2w-SIE-DPSB-2026-009-18829",
+      ),
+    ).toBe("SIE-DPSB-2026-009");
+  });
+
+  it("los títulos reales con espacios se respetan verbatim", () => {
+    expect(pareceCodigoProceso("Adquisición de equipos 2026")).toBe(false);
+    expect(
+      tituloProcesoVisible(
+        "Adquisición de equipos médicos 2026",
+        "ocds-5wno2w-SIE-X-1",
+      ),
+    ).toBe("Adquisición de equipos médicos 2026");
+  });
+
+  it("sin título se deriva del OCID recortado", () => {
+    expect(
+      tituloProcesoVisible(null, "ocds-5wno2w-SIE-HPDA-2025-026-2728"),
+    ).toBe("SIE-HPDA-2025-026");
+    expect(tituloProcesoVisible("  ", "ocds-5wno2w-CE-2026-2455")).toBe(
+      "CE-2026-2455",
+    );
+  });
+});
+
+describe("esUrlSoce", () => {
+  it("solo https del host www.compraspublicas.gob.ec", () => {
+    expect(
+      esUrlSoce(
+        "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/bajarArchivo.cpe?Archivo=X,",
+      ),
+    ).toBe(true);
+    expect(esUrlSoce("http://www.compraspublicas.gob.ec/x.pdf")).toBe(false);
+    expect(esUrlSoce("https://datosabiertos.compraspublicas.gob.ec/x")).toBe(
+      false,
+    );
+    expect(esUrlSoce("https://evil.example.com/x.pdf")).toBe(false);
+    expect(esUrlSoce("no-es-url")).toBe(false);
   });
 });
 

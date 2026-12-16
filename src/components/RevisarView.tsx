@@ -7,6 +7,7 @@ import {
   detectarIA,
   eliminarDocumentoAnalisis,
   eliminarDocumentoLegal,
+  leerIaRemota,
   listarDocumentosAnalisis,
   listarDocumentosLegales,
   seleccionarDocumentosAnalisis,
@@ -217,6 +218,7 @@ export function RevisarView({ initialCodigoProceso }: RevisarViewProps) {
         doc.id,
         modeloSel === "" ? undefined : modeloSel,
         codigoProceso.trim() || undefined,
+        leerIaRemota(),
       );
       setAnalisis(resultado);
       setAnalisisNombre(doc.nombre_original);
@@ -287,6 +289,7 @@ export function RevisarView({ initialCodigoProceso }: RevisarViewProps) {
     infoIA !== null && infoIA.modelos.includes(modeloSel)
       ? modeloSel
       : modeloPorDefecto(infoIA?.modelos ?? []);
+  const iaRemotaActual = leerIaRemota();
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -412,6 +415,12 @@ export function RevisarView({ initialCodigoProceso }: RevisarViewProps) {
               Si lo indicas, el análisis contrastará el documento con la
               entidad, montos e ítems oficiales de ese proceso.
             </p>
+            {iaRemotaActual !== null ? (
+              <p className="mt-1 text-xs text-slate-500">
+                Se usará tu API remota ({iaRemotaActual.modelo}); el campo
+                de modelo local se ignora.
+              </p>
+            ) : null}
           </div>
         </div>
       </div>

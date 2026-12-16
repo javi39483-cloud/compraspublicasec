@@ -13,6 +13,7 @@ import {
 import {
   TIPOS_DIRECTOS,
   codigoProcesoVisible,
+  tituloProcesoVisible,
   esCatalogoElectronico,
   etiquetaTipoProceso,
   formatearFecha,
@@ -792,7 +793,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
             onClick={() => setSeleccionado(p)}
             className="min-w-0 flex-1 text-left text-base font-semibold text-slate-900 hover:underline focus-visible:outline-2 focus-visible:outline-emerald-700"
           >
-            {p.titulo ?? codigoProcesoVisible(p.ocid)}
+            {tituloProcesoVisible(p.titulo, p.ocid)}
           </button>
         </div>
         {(() => {

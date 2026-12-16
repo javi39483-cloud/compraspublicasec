@@ -21,20 +21,27 @@ const ITEMS: ReadonlyArray<{ id: Vista; label: string }> = [
   { id: "ajustes", label: "Ajustes" },
 ];
 
-/** Barra lateral fija: título, navegación y nota de procedencia de datos. */
+/**
+ * Barra de navegación: lateral fija en escritorio; en pantallas <768px se
+ * vuelve barra superior compacta con navegación horizontal deslizable
+ * (una mano), sin reestructurar las vistas.
+ */
 export function Sidebar({ vista, onSelect }: SidebarProps) {
   return (
-    <aside className="flex w-60 shrink-0 flex-col bg-emerald-950 text-white">
-      <div className="border-b border-white/10 px-5 py-5">
-        <h1 className="text-lg font-semibold tracking-tight">
+    <aside className="flex shrink-0 flex-row items-center bg-emerald-950 text-white md:w-60 md:flex-col md:items-stretch">
+      <div className="shrink-0 border-b-0 px-3 py-2 md:border-b md:border-white/10 md:px-5 md:py-5">
+        <h1 className="text-sm font-semibold tracking-tight md:text-lg">
           COMPRASPUBLICASEC
         </h1>
-        <p className="mt-1 text-xs text-emerald-100/70">
+        <p className="mt-1 hidden text-xs text-emerald-100/70 md:block">
           Tablero técnico de contratación pública
         </p>
       </div>
 
-      <nav aria-label="Secciones" className="flex flex-col gap-1 px-3 py-4">
+      <nav
+        aria-label="Secciones"
+        className="flex min-w-0 flex-1 flex-row gap-1 overflow-x-auto px-2 py-2 md:flex-col md:px-3 md:py-4"
+      >
         {ITEMS.map((item) => {
           const activo = item.id === vista;
           return (
@@ -43,7 +50,7 @@ export function Sidebar({ vista, onSelect }: SidebarProps) {
               type="button"
               aria-current={activo ? "page" : undefined}
               onClick={() => onSelect(item.id)}
-              className={`rounded-md px-3 py-2 text-left text-sm font-medium transition-colors ${
+              className={`shrink-0 rounded-md px-3 py-2 text-left text-sm font-medium whitespace-nowrap transition-colors ${
                 activo
                   ? "bg-white/15 text-white"
                   : "text-emerald-50/80 hover:bg-white/5 hover:text-white"
@@ -55,7 +62,7 @@ export function Sidebar({ vista, onSelect }: SidebarProps) {
         })}
       </nav>
 
-      <p className="mt-auto px-5 py-4 text-xs leading-relaxed text-emerald-100/60">
+      <p className="mt-auto hidden px-5 py-4 text-xs leading-relaxed text-emerald-100/60 md:block">
         Datos: API abierta del SERCOP · Tus datos quedan en tu PC
       </p>
     </aside>

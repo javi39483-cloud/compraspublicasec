@@ -1,5 +1,10 @@
 import { esCatalogoElectronico } from "./format";
-import type { ItemProceso, SearchParams } from "./types";
+import type {
+  ContratoProceso,
+  FacturaProceso,
+  ItemProceso,
+  SearchParams,
+} from "./types";
 
 /** Entradas crudas del formulario de búsqueda (tal como están en los inputs). */
 export interface EntradasBusqueda {
@@ -301,6 +306,74 @@ export function coincideEstado(
   return filtro === "en_curso"
     ? ESTADOS_EN_CURSO.has(clave)
     : ESTADOS_FINALIZADOS.has(clave);
+}
+
+/** Una divergencia de precio unitario entre pliego y contrato. */
+export interface DivergenciaPrecio {
+  descripcion: string | null;
+  precioPliego: number;
+  precioContrato: number;
+}
+
+/** Resumen de contrato/facturación para la sección de comparación. */
+export interface ResumenComparacionContrato {
+  /** Filas con precio en ambos lados y valores distintos (orden del pliego). */
+  divergencias: DivergenciaPrecio[];
+  numDivergencias: number;
+  /** `contrato.monto` o, sin él, la suma de subtotales de contrato; `null` si ninguno. */
+  totalContrato: number | null;
+  /** Suma de montos de facturas con monto; `null` si ninguna. */
+  totalFacturado: number | null;
+  /** `totalFacturado / totalContrato × 100` (1 decimal); `null` si falta alguno o el contrato es 0. */
+  pctFacturado: number | null;
+}
+
+/**
+ * Resume la comparación pliego↔contrato para la ficha: divergencias de
+ * precio unitario, total contratado y porcentaje facturado. Puro.
+ */
+export function resumenComparacionContrato(
+  filas: readonly FilaComparacionPrecios[],
+  contrato: ContratoProceso | null | undefined,
+  facturas: readonly FacturaProceso[],
+): ResumenComparacionContrato {
+  const divergencias: DivergenciaPrecio[] = [];
+  for (const fila of filas) {
+    if (
+      fila.precio_pliego !== null &&
+      fila.precio_contrato !== null &&
+      fila.precio_pliego !== fila.precio_contrato
+    ) {
+      divergencias.push({
+        descripcion: fila.descripcion,
+        precioPliego: fila.precio_pliego,
+        precioContrato: fila.precio_contrato,
+      });
+    }
+  }
+  const sumaPresentes = (valores: (number | null)[]): number | null => {
+    const presentes = valores.filter((v): v is number => v !== null);
+    return presentes.length === 0
+      ? null
+      : presentes.reduce((acc, v) => acc + v, 0);
+  };
+  const totalContrato =
+    contrato?.monto ??
+    sumaPresentes(filas.map((f) => f.subtotal_contrato));
+  const totalFacturado = sumaPresentes(facturas.map((f) => f.monto));
+  const pctFacturado =
+    totalContrato !== null &&
+    totalContrato > 0 &&
+    totalFacturado !== null
+      ? Math.round((totalFacturado / totalContrato) * 1000) / 10
+      : null;
+  return {
+    divergencias,
+    numDivergencias: divergencias.length,
+    totalContrato,
+    totalFacturado,
+    pctFacturado,
+  };
 }
 
 /**

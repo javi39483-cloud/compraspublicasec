@@ -27,7 +27,7 @@ function App() {
   }
 
   return (
-    <div className="flex h-full bg-white text-slate-900">
+    <div className="flex h-full flex-col bg-white text-slate-900 md:flex-row">
       <Sidebar vista={vista} onSelect={setVista} />
       <main className="flex min-w-0 flex-1 flex-col">
         {vista === "buscar" ? (

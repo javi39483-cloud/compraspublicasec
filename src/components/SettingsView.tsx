@@ -4,7 +4,11 @@ import {
   exportBackup,
   getCpcSettings,
   getInfoLocal,
+  guardarIaRemota,
   importBackup,
+  leerIaRemota,
+  PRESETS_IA,
+  probarIaRemota,
   reiniciarApp,
   seleccionarArchivoRespaldo,
   seleccionarDestinoRespaldo,
@@ -59,6 +63,15 @@ export function SettingsView() {
   const [validadoPendiente, setValidadoPendiente] = useState(false);
   const [error, setError] = useState<CommandError | string | null>(null);
   const [aviso, setAviso] = useState<Aviso | null>(null);
+  // Configuración de IA remota (solo en este equipo).
+  const [presetIa, setPresetIa] = useState("personalizado");
+  const [iaBase, setIaBase] = useState("");
+  const [iaClave, setIaClave] = useState("");
+  const [iaModelo, setIaModelo] = useState("");
+  const [iaGuardada, setIaGuardada] = useState(false);
+  const [probandoIa, setProbandoIa] = useState(false);
+  const [avisoIa, setAvisoIa] = useState<Aviso | null>(null);
+  const [errorIa, setErrorIa] = useState<string | null>(null);
   // Guardia de un solo disparo para el efecto de montaje (StrictMode lo
   // ejecutaría dos veces en desarrollo).
   const autoRef = useRef(false);
@@ -96,6 +109,81 @@ export function SettingsView() {
     // Solo al montar: las siguientes cargas son acciones explícitas.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Carga la configuración de IA remota guardada (solo al montar).
+  useEffect(() => {
+    const guardada = leerIaRemota();
+    if (guardada !== null) {
+      setIaBase(guardada.base_url);
+      setIaClave(guardada.api_key);
+      setIaModelo(guardada.modelo);
+      setIaGuardada(true);
+    }
+  }, []);
+
+  function elegirPresetIa(id: string): void {
+    setPresetIa(id);
+    const preset = PRESETS_IA.find((p) => p.id === id);
+    if (preset !== undefined && preset.id !== "personalizado") {
+      setIaBase(preset.baseUrl);
+      setIaModelo(preset.modeloSugerido);
+    }
+  }
+
+  function configIaActual() {
+    return {
+      base_url: iaBase.trim(),
+      api_key: iaClave.trim(),
+      modelo: iaModelo.trim(),
+    };
+  }
+
+  function guardarConfigIa(): void {
+    const cfg = configIaActual();
+    if (cfg.base_url === "" || cfg.api_key === "" || cfg.modelo === "") {
+      setErrorIa("Completa la URL base, la clave y el modelo.");
+      setAvisoIa(null);
+      return;
+    }
+    guardarIaRemota(cfg);
+    setIaGuardada(true);
+    setErrorIa(null);
+    setAvisoIa({
+      tipo: "exito",
+      mensaje: "Configuración de IA remota guardada en este equipo.",
+    });
+  }
+
+  function quitarConfigIa(): void {
+    guardarIaRemota(null);
+    setIaBase("");
+    setIaClave("");
+    setIaModelo("");
+    setPresetIa("personalizado");
+    setIaGuardada(false);
+    setErrorIa(null);
+    setAvisoIa({ tipo: "info", mensaje: "Configuración de IA remota eliminada." });
+  }
+
+  async function probarConfigIa(): Promise<void> {
+    if (probandoIa) return;
+    setProbandoIa(true);
+    setErrorIa(null);
+    setAvisoIa(null);
+    try {
+      const mensaje = await probarIaRemota(configIaActual());
+      setAvisoIa({ tipo: "exito", mensaje });
+    } catch (err) {
+      setErrorIa(
+        aCommandError(
+          err,
+          "No se pudo contactar la API de IA configurada. Revisa la clave, la URL y el modelo en Ajustes.",
+        ).mensaje,
+      );
+    } finally {
+      setProbandoIa(false);
+    }
+  }
 
   async function guardarAjustes(): Promise<void> {
     // Misma validación local que «Mis CPC y alertas»: vacío, no entero o
@@ -349,6 +437,125 @@ export function SettingsView() {
             </button>
           </div>
           <p className="mt-2 text-sm text-slate-600">{ultimaTexto}</p>
+        </section>
+
+        <section
+          aria-labelledby="ia-remota-titulo"
+          className={claseTarjeta}
+        >
+          <h3 id="ia-remota-titulo" className={claseTituloTarjeta}>
+            Inteligencia artificial (API en la nube)
+          </h3>
+          <p className="mt-1 text-sm text-slate-600">
+            {iaGuardada
+              ? `Modo actual: API remota (${iaModelo.trim() || "sin modelo"}).`
+              : "Sin API remota: Ollama local / extractivo."}{" "}
+            La clave solo se guarda en este equipo (no entra al respaldo);
+            al usarla, el texto del documento sale hacia ese proveedor.
+            Sin API remota se usa Ollama local o el análisis extractivo.
+          </p>
+          {errorIa !== null ? (
+            <div className="mt-3">
+              <StateBanner tipo="error" mensaje={errorIa} />
+            </div>
+          ) : null}
+          {avisoIa !== null ? (
+            <div className="mt-3">
+              <StateBanner tipo={avisoIa.tipo} mensaje={avisoIa.mensaje} />
+            </div>
+          ) : null}
+          <div className="mt-3 grid gap-3 sm:grid-cols-2">
+            <div>
+              <label htmlFor="ia-preset" className={claseEtiqueta}>
+                Proveedor
+              </label>
+              <select
+                id="ia-preset"
+                value={presetIa}
+                disabled={probandoIa}
+                onChange={(e) => elegirPresetIa(e.currentTarget.value)}
+                className={claseInput}
+              >
+                {PRESETS_IA.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.etiqueta}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="ia-modelo" className={claseEtiqueta}>
+                Modelo
+              </label>
+              <input
+                id="ia-modelo"
+                type="text"
+                value={iaModelo}
+                disabled={probandoIa}
+                placeholder={
+                  PRESETS_IA.find((p) => p.id === presetIa)
+                    ?.modeloSugerido || "Ej.: gpt-4o-mini"
+                }
+                onChange={(e) => setIaModelo(e.currentTarget.value)}
+                className={claseInput}
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label htmlFor="ia-base" className={claseEtiqueta}>
+                URL base (compatible con OpenAI, https)
+              </label>
+              <input
+                id="ia-base"
+                type="text"
+                value={iaBase}
+                disabled={probandoIa}
+                placeholder="https://api.openai.com/v1"
+                onChange={(e) => setIaBase(e.currentTarget.value)}
+                className={claseInput}
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label htmlFor="ia-clave" className={claseEtiqueta}>
+                Clave de API
+              </label>
+              <input
+                id="ia-clave"
+                type="password"
+                autoComplete="off"
+                value={iaClave}
+                disabled={probandoIa}
+                placeholder="sk-…"
+                onChange={(e) => setIaClave(e.currentTarget.value)}
+                className={claseInput}
+              />
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={probandoIa}
+              onClick={guardarConfigIa}
+              className={claseBotonPrimario}
+            >
+              Guardar configuración
+            </button>
+            <button
+              type="button"
+              disabled={probandoIa}
+              onClick={() => void probarConfigIa()}
+              className={claseBotonSecundario}
+            >
+              {probandoIa ? "Probando…" : "Probar conexión"}
+            </button>
+            <button
+              type="button"
+              disabled={probandoIa}
+              onClick={quitarConfigIa}
+              className={claseBotonSecundario}
+            >
+              Quitar
+            </button>
+          </div>
         </section>
 
         <section aria-labelledby="respaldo-titulo" className={claseTarjeta}>

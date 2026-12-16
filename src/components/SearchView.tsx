@@ -3,6 +3,7 @@ import { aCommandError, searchProcesses } from "../lib/api";
 import {
   TIPOS_PROCESO,
   codigoProcesoVisible,
+  tituloProcesoVisible,
   esCatalogoElectronico,
   etiquetaTipoProceso,
   formatearFechaHora,
@@ -495,7 +496,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                             ) : null}
                           </td>
                           <td className="px-4 py-2.5 text-slate-900">
-                            {p.titulo ?? "—"}
+                            {tituloProcesoVisible(p.titulo, p.ocid)}
                             {(() => {
                               const prod = primerProductoCoincidente(
                                 p.productos,

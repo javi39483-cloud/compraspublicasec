@@ -351,7 +351,7 @@ export interface InfoIA {
   detalle: string;
 }
 
-/** Análisis de un documento (IA local o extractivo), espejo de `AnalisisIA` Rust. */
+/** Análisis de un documento (IA local/remota o extractivo), espejo de `AnalisisIA` Rust. */
 export interface AnalisisIA {
   resumen: string;
   puntos_clave: string[];
@@ -362,6 +362,27 @@ export interface AnalisisIA {
   generado_en: string;
   fundamento: boolean;
   con_contexto_proceso: boolean;
+  /** Requisitos mínimos/habilitantes del texto (vacío en resultados previos al campo). */
+  requisitos_minimos: string[];
+  /** Divergencias pliego↔contrato cuando hay contrato firmado en el contexto. */
+  comparacion_contrato: string[];
+}
+
+/** Vista previa de un documento del SOCE, espejo de `VistaPrevia` Rust. */
+export interface VistaPrevia {
+  nombre: string;
+  extension: string;
+  texto: string | null;
+  texto_truncado: boolean;
+  pdf_base64: string | null;
+  imagen_data_url: string | null;
+}
+
+/** Configuración de IA remota (OpenAI-compatible), espejo de `IaRemotaConfig` Rust. */
+export interface IaRemotaConfig {
+  base_url: string;
+  api_key: string;
+  modelo: string;
 }
 
 /**

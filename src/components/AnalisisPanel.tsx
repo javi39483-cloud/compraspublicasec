@@ -13,7 +13,7 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
     formatearFechaHora(analisis.generado_en),
     analisis.fundamento
       ? "Con fundamento legal local"
-      : analisis.modelo === "extractivo-local"
+      : analisis.modelo.startsWith("extractivo")
         ? "Análisis básico sin IA"
         : "Sin base legal cargada (sin citas legales)",
     ...(analisis.con_contexto_proceso
@@ -33,12 +33,20 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
       ) : null}
       <SeccionAnalisis titulo="Puntos clave" items={analisis.puntos_clave} />
       <SeccionAnalisis
+        titulo="Requisitos mínimos"
+        items={analisis.requisitos_minimos}
+      />
+      <SeccionAnalisis
         titulo="Riesgos y observaciones"
         items={analisis.riesgos}
         clase="text-amber-900"
       />
       <SeccionAnalisis titulo="Plazos" items={analisis.plazos} />
       <SeccionAnalisis titulo="Montos" items={analisis.montos} />
+      <SeccionAnalisis
+        titulo="Comparación pliego vs contrato"
+        items={analisis.comparacion_contrato}
+      />
     </>
   );
 }

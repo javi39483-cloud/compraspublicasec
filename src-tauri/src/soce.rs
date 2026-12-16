@@ -2127,6 +2127,148 @@ pub(crate) async fn buscar_infimas_soce_en(
     Ok(acumulado)
 }
 
+/// ¿La URL es https del host único del SOCE? (envoltura pública para el
+/// análisis remoto en `analisis.rs`).
+pub(crate) fn url_soce_permitida_pub(url: &str) -> bool {
+    url_soce_permitida(url)
+}
+
+/// Vista previa de un documento del portal: texto extraído acotado y/o
+/// binario en base64 para incrustar (PDF/imagen). Espejo del tipo TS
+/// `VistaPrevia`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VistaPrevia {
+    pub nombre: String,
+    pub extension: String,
+    pub texto: Option<String>,
+    pub texto_truncado: bool,
+    pub pdf_base64: Option<String>,
+    pub imagen_data_url: Option<String>,
+}
+
+/// Codifica en base64 estándar (alfabeto `A–Za–z0–9+/` con relleno `=`).
+/// Implementación mínima propia: el crate no tiene dependencia `base64`
+/// directa y esta ronda no agrega dependencias.
+fn base64_codificar(bytes: &[u8]) -> String {
+    const ALFABETO: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut salida = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        salida.push(ALFABETO[((n >> 18) & 63) as usize] as char);
+        salida.push(ALFABETO[((n >> 12) & 63) as usize] as char);
+        salida.push(if chunk.len() > 1 {
+            ALFABETO[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        salida.push(if chunk.len() > 2 {
+            ALFABETO[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    salida
+}
+
+/// MIME de imagen por números mágicos (PNG/JPEG/GIF/WebP), si aplica.
+fn mime_imagen(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+const MAX_TEXTO_VISTA_PREVIA: usize = 30_000;
+const MAX_PDF_BASE64: usize = 8 * 1024 * 1024;
+const MAX_IMAGEN_VISTA_PREVIA: usize = 5 * 1024 * 1024;
+
+/// Vista previa de un documento del portal SOCE (producción: URL debe ser
+/// https del host SOCE, misma validación que `descargar_bytes`).
+pub async fn previsualizar_documento(url: &str, nombre: &str) -> Result<VistaPrevia, CommandError> {
+    previsualizar_documento_en(HOST_BASE_PROD, url, nombre).await
+}
+
+/// Como [`previsualizar_documento`] pero con base configurable (tests).
+/// Descarga con [`descargar_en`] (tope 25 MiB), detecta el tipo por
+/// firma (PDF/imagen) o por extensión para ZIP/texto, extrae texto con
+/// el extractor en hilo de `analisis` acotado a 30 000 caracteres
+/// (`texto_truncado` = el texto extraído superaba ese tope) y devuelve
+/// el binario en base64 solo para PDF ≤8 MiB e imagen ≤5 MiB. Falla de
+/// extracción ⇒ `texto: None` (no error) salvo PDFs/imágenes, que igual
+/// se previsualizan por su binario.
+pub(crate) async fn previsualizar_documento_en(
+    base: &str,
+    url: &str,
+    nombre: &str,
+) -> Result<VistaPrevia, CommandError> {
+    if base == HOST_BASE_PROD && !url_soce_permitida(url) {
+        return Err(CommandError {
+            codigo: "INVALID_FILE_TYPE".to_string(),
+            mensaje: "URL no permitida.".to_string(),
+        });
+    }
+    let bytes = descargar_en(base, url).await?;
+    let extension = match nombre.rsplit('.').next() {
+        Some(ext) if nombre.contains('.') => ext.trim().to_ascii_lowercase(),
+        _ => String::new(),
+    };
+    let es_pdf = bytes.starts_with(b"%PDF");
+    let mime_img = mime_imagen(&bytes);
+
+    let ext_extraccion: Option<&str> = if mime_img.is_some() {
+        None
+    } else if es_pdf {
+        Some("pdf")
+    } else {
+        match extension.as_str() {
+            "docx" | "xlsx" | "ushay" => Some(extension.as_str()),
+            "zip" => Some("ushay"),
+            // txt y afines (md/csv/json/xml/…) o sin extensión conocida:
+            // intento de texto sin pérdidas vía el extractor txt.
+            _ => Some("txt"),
+        }
+    };
+    let (mut texto, mut texto_truncado) = (None, false);
+    if let Some(ext) = ext_extraccion {
+        if let Ok(extraido) = crate::analisis::extraer_texto_bytes_seguro(&bytes, ext) {
+            if !extraido.trim().is_empty() {
+                let total = extraido.chars().count();
+                texto_truncado = total > MAX_TEXTO_VISTA_PREVIA;
+                texto = Some(extraido.chars().take(MAX_TEXTO_VISTA_PREVIA).collect());
+            }
+        }
+    }
+    let pdf_base64 = if es_pdf && bytes.len() <= MAX_PDF_BASE64 {
+        Some(base64_codificar(&bytes))
+    } else {
+        None
+    };
+    let imagen_data_url = match mime_img {
+        Some(mime) if bytes.len() <= MAX_IMAGEN_VISTA_PREVIA => {
+            Some(format!("data:{mime};base64,{}", base64_codificar(&bytes)))
+        }
+        _ => None,
+    };
+    Ok(VistaPrevia {
+        nombre: nombre.to_string(),
+        extension,
+        texto,
+        texto_truncado,
+        pdf_base64,
+        imagen_data_url,
+    })
+}
+
 /// Categoría de la fila: último `<th>` de GRUPO del segmento. Se descartan
 /// los encabezados de columna («Descripción del Archivo», «Descargar
 /// Archivo») y textos vacíos.
@@ -3332,6 +3474,139 @@ mod tests {
             peticiones.is_empty(),
             "sin criterios no debió salir a la red"
         );
+    }
+
+    /// ZIP mínimo con entradas dadas (entry, bytes).
+    fn zip_bytes_test(entradas: &[(&str, &[u8])]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opciones = zip::write::SimpleFileOptions::default();
+        for (nombre, contenido) in entradas {
+            zip.start_file(*nombre, opciones).unwrap();
+            zip.write_all(contenido).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn base64_vectores_conocidos() {
+        assert_eq!(base64_codificar(b""), "");
+        assert_eq!(base64_codificar(b"f"), "Zg==");
+        assert_eq!(base64_codificar(b"fo"), "Zm8=");
+        assert_eq!(base64_codificar(b"foo"), "Zm9v");
+        assert_eq!(base64_codificar(b"\xff\x00\xfe"), "/wD+");
+    }
+
+    #[tokio::test]
+    async fn previsualizar_sniff_y_texto() {
+        let server = MockServer::start().await;
+        async fn montar(server: &MockServer, ruta: &'static str, cuerpo: Vec<u8>) {
+            Mock::given(method("GET"))
+                .and(path(ruta))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_raw(cuerpo, "application/octet-stream"),
+                )
+                .mount(server)
+                .await;
+        }
+        // PDF: binario presente aunque la extracción falle.
+        montar(&server, "/doc.pdf", b"%PDF-1.4 basura no pdf real".to_vec()).await;
+        // DOCX sintético con marcador.
+        let docx = zip_bytes_test(&[(
+            "word/document.xml",
+            b"<w:document><w:body><w:p><w:r><w:t>REQUISITO-MARCADOR-DOCX</w:t></w:r></w:p></w:body></w:document>",
+        )]);
+        montar(&server, "/doc.docx", docx).await;
+        // USHAY sintético con proceso.xml marcado.
+        let ushay = zip_bytes_test(&[(
+            "proceso.xml",
+            b"<proceso><texto>REQUISITO-MARCADOR-USHAY garantia</texto></proceso>",
+        )]);
+        montar(&server, "/doc.ushay", ushay).await;
+        // PNG por firma.
+        montar(
+            &server,
+            "/img.png",
+            vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3],
+        )
+        .await;
+        // TXT largo: truncado a 30000.
+        montar(&server, "/largo.txt", "a".repeat(31_000).into_bytes()).await;
+
+        let base = server.uri();
+        let pdf = previsualizar_documento_en(
+            &base,
+            "https://www.compraspublicas.gob.ec/doc.pdf",
+            "doc.pdf",
+        )
+        .await
+        .expect("pdf previsualiza");
+        assert!(pdf.pdf_base64.is_some(), "{pdf:?}");
+        assert_eq!(pdf.extension, "pdf");
+
+        let docx_v = previsualizar_documento_en(
+            &base,
+            "https://www.compraspublicas.gob.ec/doc.docx",
+            "doc.docx",
+        )
+        .await
+        .expect("docx previsualiza");
+        assert!(
+            docx_v
+                .texto
+                .as_deref()
+                .is_some_and(|t| t.contains("REQUISITO-MARCADOR-DOCX")),
+            "{docx_v:?}"
+        );
+
+        let ushay_v = previsualizar_documento_en(
+            &base,
+            "https://www.compraspublicas.gob.ec/doc.ushay",
+            "pliego.ushay",
+        )
+        .await
+        .expect("ushay previsualiza");
+        assert!(
+            ushay_v
+                .texto
+                .as_deref()
+                .is_some_and(|t| t.contains("REQUISITO-MARCADOR-USHAY")),
+            "{ushay_v:?}"
+        );
+
+        let img = previsualizar_documento_en(
+            &base,
+            "https://www.compraspublicas.gob.ec/img.png",
+            "img.png",
+        )
+        .await
+        .expect("imagen previsualiza");
+        assert!(
+            img.imagen_data_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,")),
+            "{img:?}"
+        );
+        assert!(img.texto.is_none());
+
+        let largo = previsualizar_documento_en(
+            &base,
+            "https://www.compraspublicas.gob.ec/largo.txt",
+            "largo.txt",
+        )
+        .await
+        .expect("txt largo previsualiza");
+        assert!(largo.texto_truncado, "{largo:?}");
+        assert_eq!(largo.texto.as_ref().unwrap().chars().count(), 30_000);
+    }
+
+    #[tokio::test]
+    async fn previsualizar_host_ajeno_rechaza_sin_red() {
+        let err = previsualizar_documento("https://evil.example.com/doc.pdf", "doc.pdf")
+            .await
+            .expect_err("host ajeno debe rechazarse");
+        assert_eq!(err.codigo, "INVALID_FILE_TYPE");
+        assert!(!err.mensaje.contains("evil.example"));
     }
 
     #[tokio::test]

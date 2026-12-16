@@ -31,8 +31,10 @@ import type {
   InfoLocal,
   BusquedaInfimaSoce,
   FichaSoce,
+  IaRemotaConfig,
   InfimaSoce,
   ProductoSoce,
+  VistaPrevia,
   NecesidadSoce,
   OutcomeRevision,
   PipelineCard,
@@ -423,11 +425,13 @@ export function analizarDocumento(
   id: string,
   modelo?: string,
   ocid?: string,
+  iaRemota?: IaRemotaConfig | null,
 ): Promise<AnalisisIA> {
   return invoke<AnalisisIA>("analizar_documento", {
     id,
     modelo: modelo ?? null,
     ocid: ocid ?? null,
+    iaRemota: iaRemota ?? null,
   });
 }
 
@@ -440,12 +444,142 @@ export function analizarDocumento(
 export function analizarPliego(
   codigo: string,
   modelo?: string,
+  iaRemota?: IaRemotaConfig | null,
 ): Promise<AnalisisIA> {
   return invoke<AnalisisIA>("analizar_pliego", {
     codigo,
     modelo: modelo ?? null,
+    iaRemota: iaRemota ?? null,
   });
 }
+
+/**
+ * Vista previa de un documento del portal SOCE (texto acotado y/o
+ * PDF/imagen en base64 para el visor). La URL debe ser del host oficial.
+ */
+export function previsualizarDocumento(
+  url: string,
+  nombre: string,
+): Promise<VistaPrevia> {
+  return invoke<VistaPrevia>("previsualizar_documento", { url, nombre });
+}
+
+/**
+ * Analiza un documento remoto del SOCE (el de la vista previa) contra el
+ * registro del proceso (`codigo`, opcional) y la base legal local.
+ * Args `url`, `nombre`, `codigo`, `modelo` e `iaRemota` (opcionales con
+ * `?? null`). No persiste el resultado.
+ */
+export function analizarDocumentoRemoto(
+  url: string,
+  nombre: string,
+  codigo?: string,
+  modelo?: string,
+  iaRemota?: IaRemotaConfig | null,
+): Promise<AnalisisIA> {
+  return invoke<AnalisisIA>("analizar_documento_remoto", {
+    url,
+    nombre,
+    codigo: codigo ?? null,
+    modelo: modelo ?? null,
+    iaRemota: iaRemota ?? null,
+  });
+}
+
+/** Prueba la conexión con el proveedor de IA remoto indicado (mensaje corto o error genérico). */
+export function probarIaRemota(config: IaRemotaConfig): Promise<string> {
+  return invoke<string>("probar_ia_remota", { config });
+}
+
+/** Almacenamiento mínimo para la configuración local de IA (inyectable en tests). */
+export interface AlmacenamientoSimple {
+  getItem(clave: string): string | null;
+  setItem(clave: string, valor: string): void;
+  removeItem(clave: string): void;
+}
+
+const CLAVES_IA = {
+  proveedor: "compraspublicasec.ia.proveedor",
+  base: "compraspublicasec.ia.base",
+  clave: "compraspublicasec.ia.clave",
+  modelo: "compraspublicasec.ia.modelo",
+} as const;
+
+function almacenPorDefecto(): AlmacenamientoSimple | null {
+  try {
+    const storage = (
+      globalThis as {
+        localStorage?: AlmacenamientoSimple;
+      }
+    ).localStorage;
+    return storage && typeof storage.getItem === "function" ? storage : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Lee la configuración de IA remota guardada en este equipo. Devuelve
+ * `null` salvo que base, clave y modelo estén todos no vacíos (tras
+ * trim). Nunca lanza: sin almacenamiento disponible ⇒ `null`.
+ */
+export function leerIaRemota(
+  almacen?: AlmacenamientoSimple | null,
+): IaRemotaConfig | null {
+  const store = almacen === undefined ? almacenPorDefecto() : almacen;
+  if (store === null) return null;
+  try {
+    const base_url = (store.getItem(CLAVES_IA.base) ?? "").trim();
+    const api_key = (store.getItem(CLAVES_IA.clave) ?? "").trim();
+    const modelo = (store.getItem(CLAVES_IA.modelo) ?? "").trim();
+    if (base_url === "" || api_key === "" || modelo === "") return null;
+    return { base_url, api_key, modelo };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Guarda (o limpia con `null`) la configuración de IA remota en este
+ * equipo. La clave solo vive en el almacenamiento local del webview:
+ * nunca entra al respaldo ZIP. Nunca lanza.
+ */
+export function guardarIaRemota(
+  cfg: IaRemotaConfig | null,
+  almacen?: AlmacenamientoSimple | null,
+): void {
+  const store = almacen === undefined ? almacenPorDefecto() : almacen;
+  if (store === null) return;
+  try {
+    if (cfg === null) {
+      store.removeItem(CLAVES_IA.proveedor);
+      store.removeItem(CLAVES_IA.base);
+      store.removeItem(CLAVES_IA.clave);
+      store.removeItem(CLAVES_IA.modelo);
+      return;
+    }
+    store.setItem(CLAVES_IA.proveedor, "personalizado");
+    store.setItem(CLAVES_IA.base, cfg.base_url.trim());
+    store.setItem(CLAVES_IA.clave, cfg.api_key.trim());
+    store.setItem(CLAVES_IA.modelo, cfg.modelo.trim());
+  } catch {
+    // Sin almacenamiento usable: la configuración simplemente no persiste.
+  }
+}
+
+/** Proveedores frecuentes de IA compatibles con OpenAI (URL base y modelo sugeridos). */
+export const PRESETS_IA: readonly {
+  id: string;
+  etiqueta: string;
+  baseUrl: string;
+  modeloSugerido: string;
+}[] = [
+  { id: "openai", etiqueta: "OpenAI", baseUrl: "https://api.openai.com/v1", modeloSugerido: "gpt-4o-mini" },
+  { id: "deepseek", etiqueta: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", modeloSugerido: "deepseek-chat" },
+  { id: "openrouter", etiqueta: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1", modeloSugerido: "openai/gpt-4o-mini" },
+  { id: "groq", etiqueta: "Groq", baseUrl: "https://api.groq.com/openai/v1", modeloSugerido: "llama-3.3-70b-versatile" },
+  { id: "personalizado", etiqueta: "Personalizado", baseUrl: "", modeloSugerido: "" },
+];
 
 /** Exporta el respaldo ZIP completo (BD + adjuntos) a `destino`. Arg `destino`. */
 export function exportBackup(destino: string): Promise<ExportOutcome> {

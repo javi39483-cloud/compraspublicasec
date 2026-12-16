@@ -6,6 +6,7 @@ import {
   createCard,
   documentosProceso,
   fichaSoce,
+  leerIaRemota,
   getProcess,
   preguntasRespuestas,
   productosSoce,
@@ -16,10 +17,16 @@ import {
   urlSercopTab,
   urlSoceDirecta,
 } from "../lib/api";
-import { compararPrecios, paginarEntradas } from "../lib/searchFilters";
+import {
+  compararPrecios,
+  paginarEntradas,
+  resumenComparacionContrato,
+} from "../lib/searchFilters";
 import {
   codigoProcesoVisible,
+  esUrlSoce,
   ocidSinPrefijoSercop,
+  tituloProcesoVisible,
   esCatalogoElectronico,
   etiquetaCategoria,
   etiquetaEstadoContrato,
@@ -43,6 +50,10 @@ import type {
   RecordOutcome,
 } from "../lib/types";
 import { AnalisisPanel } from "./AnalisisPanel";
+import {
+  VistaPreviaDocumento,
+  type DocumentoPrevisualizable,
+} from "./VistaPreviaDocumento";
 import { CLASE_BOTON_PRIMARIO, CLASE_BOTON_SECUNDARIO } from "./clases";
 import { StateBanner } from "./StateBanner";
 
@@ -123,6 +134,8 @@ export function ContractDetail({
   const [productosSorce, setProductosSorce] = useState<ProductoSoce[] | null>(
     null,
   );
+  const [docPrevio, setDocPrevio] =
+    useState<DocumentoPrevisualizable | null>(null);
   const [fichaSorce, setFichaSorce] = useState<FichaSoce | null>(null);
   // Análisis del pliego completo (documentos SOCE recién descargados):
   // resultado efímero, no se persiste como análisis de un documento local.
@@ -329,7 +342,10 @@ export function ContractDetail({
       await createCard({
         ocid: detalle.ocid,
         titulo:
-          detalle.titulo ?? proceso.titulo ?? codigoProcesoVisible(detalle.ocid),
+          tituloProcesoVisible(
+            detalle.titulo ?? proceso.titulo,
+            detalle.ocid,
+          ),
         montoUsd: detalle.monto_usd ?? proceso.monto_usd,
         columna: "interesado",
         notas: "",
@@ -445,7 +461,11 @@ export function ContractDetail({
     setAnalizandoPliego(true);
     setErrorPliego(null);
     try {
-      const resultado = await analizarPliego(codigoSercop);
+      const resultado = await analizarPliego(
+        codigoSercop,
+        undefined,
+        leerIaRemota(),
+      );
       setAnalisisPliego(resultado);
     } catch (e) {
       setAnalisisPliego(null);
@@ -658,6 +678,11 @@ export function ContractDetail({
     detalle !== null && (hayFilasComparables || facturasTodas.length > 0);
   const totalContratoLinea =
     detalle?.contratos?.[0]?.monto ?? comparacionPrecios.total_contrato;
+  const resumenContrato = resumenComparacionContrato(
+    comparacionPrecios.filas,
+    detalle?.contratos?.[0] ?? null,
+    facturasTodas,
+  );
 
   const camposAdjudicacion: Campo[] = [
     ...(detalle?.proveedor_adjudicado != null &&
@@ -756,9 +781,10 @@ export function ContractDetail({
         <div className="mt-3 flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
             <h2 className="text-2xl font-semibold break-words text-slate-900">
-              {detalle?.titulo ??
-                proceso.titulo ??
-                codigoProcesoVisible(proceso.ocid)}
+              {tituloProcesoVisible(
+                detalle?.titulo ?? proceso.titulo,
+                detalle?.ocid ?? proceso.ocid,
+              )}
             </h2>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <span
@@ -1412,6 +1438,49 @@ export function ContractDetail({
                     ))}
                   </ul>
                 ) : null}
+                {detalle.contratos?.[0] != null ? (
+                  <div className="mt-3 flex flex-col gap-1 text-sm text-slate-700">
+                    {detalle.contratos[0].fecha_firma !== null &&
+                    detalle.contratos[0].fecha_firma !== "" ? (
+                      <p>
+                        Contrato firmado{" "}
+                        {formatearFecha(detalle.contratos[0].fecha_firma)}
+                      </p>
+                    ) : null}
+                    {resumenContrato.numDivergencias > 0 ? (
+                      <>
+                        <p>
+                          Divergencias con el pliego:{" "}
+                          {resumenContrato.numDivergencias} ítem(s) con
+                          precio distinto
+                        </p>
+                        <ul className="list-disc space-y-0.5 pl-5 text-slate-600">
+                          {resumenContrato.divergencias
+                            .slice(0, 5)
+                            .map((d, i) => (
+                              <li key={`${d.descripcion ?? "item"}-${i}`}>
+                                {d.descripcion ?? "Ítem"}: pliego{" "}
+                                {formatearUSD(d.precioPliego)} → contrato{" "}
+                                {formatearUSD(d.precioContrato)}
+                              </li>
+                            ))}
+                        </ul>
+                      </>
+                    ) : (
+                      <p>
+                        Sin divergencias de precio con el pliego en los
+                        ítems comparados.
+                      </p>
+                    )}
+                    {resumenContrato.pctFacturado !== null ? (
+                      <p>
+                        Facturado: {formatearUSD(resumenContrato.totalFacturado)}{" "}
+                        de {formatearUSD(resumenContrato.totalContrato)} (
+                        {resumenContrato.pctFacturado.toFixed(1)}%)
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
               </section>
             ) : null}
 
@@ -1616,6 +1685,17 @@ export function ContractDetail({
                             {formatearFecha(doc.fecha)}
                           </span>
                         ) : null}
+                        {esUrlSoce(doc.url) ? (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDocPrevio({ nombre: doc.titulo, url: doc.url })
+                            }
+                            className="text-xs font-semibold text-emerald-800 hover:underline"
+                          >
+                            Previsualizar
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           disabled={abriendoDocUrl === doc.url}
@@ -1711,6 +1791,19 @@ export function ContractDetail({
                           </span>
                           <button
                             type="button"
+                            onClick={() =>
+                              setDocPrevio({
+                                nombre: doc.nombre,
+                                categoria: doc.categoria,
+                                url: doc.url,
+                              })
+                            }
+                            className="text-xs font-semibold text-emerald-800 hover:underline"
+                          >
+                            Previsualizar
+                          </button>
+                          <button
+                            type="button"
                             disabled={abriendoDocUrl === doc.url}
                             onClick={() => void abrirDocumento(doc.url)}
                             className="text-xs font-semibold text-emerald-800 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
@@ -1730,6 +1823,12 @@ export function ContractDetail({
           </>
         ) : null}
       </div>
+      <VistaPreviaDocumento
+        doc={docPrevio}
+        onCerrar={() => setDocPrevio(null)}
+        onDescargar={(u) => void abrirDocumento(u)}
+        codigoProceso={codigoSercop}
+      />
     </section>
   );
 }

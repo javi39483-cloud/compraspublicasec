@@ -6,7 +6,7 @@
 //! índices JSON `index.json` por destino (sin cambios de esquema SQLite).
 //! El análisis con IA es OPCIONAL y solo contra Ollama en loopback
 //! (`http://127.0.0.1:11434`); si no hay modelo local, se devuelve un
-//! resumen extractivo básico claramente etiquetado (`extractivo-local`)
+//! resumen extractivo básico claramente etiquetado (`extractivo (sin IA)`)
 //! sin ninguna cita legal inventada. Jamás se llama a servicios externos.
 //!
 //! Errores: se construyen `CommandError` genéricos en español (código +
@@ -123,6 +123,67 @@ pub struct InfoIA {
     pub detalle: String,
 }
 
+/// Configuración de un proveedor de IA remoto compatible con OpenAI
+/// (el usuario la guarda en Ajustes; vive solo en su equipo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IaRemotaConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub modelo: String,
+}
+
+fn error_ia_config() -> CommandError {
+    err(
+        "IA_CONFIG_INVALIDA",
+        "Revisa la configuración de la API de IA (URL, clave y modelo).",
+    )
+}
+
+fn error_ia_remota() -> CommandError {
+    err(
+        "IA_REMOTA_ERROR",
+        "No se pudo contactar la API de IA configurada. Revisa la clave, la URL y el modelo en Ajustes.",
+    )
+}
+
+/// Valida y normaliza una configuración remota: URL recortada sin `/`
+/// final; https obligatorio salvo http en loopback (localhost/127.0.0.1/
+/// ::1); clave y modelo no vacíos. Errores genéricos sin eco de valores.
+fn validar_ia_remota(cfg: &IaRemotaConfig) -> Result<IaRemotaConfig, CommandError> {
+    let base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
+    let api_key = cfg.api_key.trim().to_string();
+    let modelo = cfg.modelo.trim().to_string();
+    if api_key.is_empty() || modelo.is_empty() || base_url.is_empty() {
+        return Err(error_ia_config());
+    }
+    let url = reqwest::Url::parse(&base_url).map_err(|_| error_ia_config())?;
+    let host = url.host_str().unwrap_or("");
+    let es_loopback =
+        host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+    let esquema_ok = url.scheme() == "https" || (url.scheme() == "http" && es_loopback);
+    if !esquema_ok || host.is_empty() {
+        return Err(error_ia_config());
+    }
+    Ok(IaRemotaConfig {
+        base_url,
+        api_key,
+        modelo,
+    })
+}
+
+/// Cliente HTTP para la API remota: https-only salvo loopback http
+/// (ya validado), con el timeout dado.
+fn cliente_ia_remota(
+    cfg: &IaRemotaConfig,
+    timeout: Duration,
+) -> Result<reqwest::Client, CommandError> {
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    if cfg.base_url.starts_with("https://") {
+        builder = builder.https_only(true);
+    }
+    builder.build().map_err(|_| error_ia_remota())
+}
+
 /// Resultado de un análisis (con IA local o extractivo básico).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalisisIA {
@@ -131,7 +192,7 @@ pub struct AnalisisIA {
     pub riesgos: Vec<String>,
     pub plazos: Vec<String>,
     pub montos: Vec<String>,
-    /// Modelo usado (`qwen3:4b`, …) o `"extractivo-local"` sin IA.
+    /// Modelo usado (`qwen3:4b`, …) o `"extractivo (sin IA)"` sin IA.
     pub modelo: String,
     pub generado_en: String,
     /// `true` solo si el análisis con IA citó pasajes de la base legal.
@@ -143,6 +204,14 @@ pub struct AnalisisIA {
     /// deserializando (quedan en `false`).
     #[serde(default)]
     pub con_contexto_proceso: bool,
+    /// Requisitos mínimos/habilitantes exigidos en el texto (vacío si el
+    /// modelo no los reportó o son de `analisis.json` previos al campo).
+    #[serde(default)]
+    pub requisitos_minimos: Vec<String>,
+    /// Divergencias concretas pliego↔contrato cuando hay contrato firmado
+    /// en el contexto (vacío si no hay contrato o son previos al campo).
+    #[serde(default)]
+    pub comparacion_contrato: Vec<String>,
 }
 
 /// Destino de almacenamiento de un documento agregado.
@@ -355,7 +424,7 @@ fn extraer_texto_seguro(ruta: &Path, ext: &str) -> Result<String, CommandError> 
 
 /// Igual que [`extraer_texto_bytes`] pero en un hilo aparte (para los
 /// anexos recién descargados del SOCE, sin pasar por disco).
-fn extraer_texto_bytes_seguro(bytes: &[u8], ext: &str) -> Result<String, CommandError> {
+pub(crate) fn extraer_texto_bytes_seguro(bytes: &[u8], ext: &str) -> Result<String, CommandError> {
     let bytes_propio = bytes.to_vec();
     let ext_propia = ext.to_string();
     match std::thread::spawn(move || extraer_texto_bytes(&bytes_propio, &ext_propia)).join() {
@@ -824,7 +893,7 @@ fn oraciones_con(todas: &[String], claves: &[&str], max: usize) -> Vec<String> {
 }
 
 /// Resumen extractivo SIN IA: primeras líneas + oraciones por palabra
-/// clave. Siempre `modelo = "extractivo-local"` y `fundamento = false`.
+/// clave. Siempre `modelo = "extractivo (sin IA)"` y `fundamento = false`.
 pub fn resumen_basico(texto: &str) -> AnalisisIA {
     // Primeros dos párrafos NO vacíos (sin el mínimo de 40 que usa la
     // recuperación de pasajes: el resumen debe funcionar con textos cortos).
@@ -873,11 +942,46 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
         ),
         plazos: oraciones_con(&todas, &["días", "dias", "plazo"], 5),
         montos: oraciones_con(&todas, &["$", "usd", "presupuesto"], 5),
-        modelo: "extractivo-local".to_string(),
+        modelo: "extractivo (sin IA)".to_string(),
         generado_en: ahora_rfc3339(),
         fundamento: false,
         con_contexto_proceso: false,
+        requisitos_minimos: requisitos_basicos(texto),
+        comparacion_contrato: Vec::new(),
     }
+}
+
+/// Requisitos mínimos extractivos (sin IA): oraciones cuyo texto
+/// normalizado (sin tildes) menciona experiencia/patrimonio/personal/
+/// habilitantes/títulos/certificaciones/equipo/capacidad mínimos.
+/// Fragmentos recortados, sin duplicados, tope 8.
+fn requisitos_basicos(texto: &str) -> Vec<String> {
+    const MARCAS: [&str; 9] = [
+        "experiencia minim",
+        "patrimonio",
+        "personal minim",
+        "requisito habilitante",
+        "requisitos habilitantes",
+        "titulo de tercer nivel",
+        "certificad",
+        "equipo minim",
+        "capacidad minim",
+    ];
+    let mut salida: Vec<String> = Vec::new();
+    for oracion in oraciones(texto) {
+        let normalizada = crate::sercop::sin_tildes(&oracion).to_lowercase();
+        if !MARCAS.iter().any(|m| normalizada.contains(m)) {
+            continue;
+        }
+        let fragmento = truncar_en(oracion.trim(), 240);
+        if !fragmento.is_empty() && !salida.contains(&fragmento) {
+            salida.push(fragmento);
+            if salida.len() >= 8 {
+                break;
+            }
+        }
+    }
+    salida
 }
 
 // ---------------------------------------------------------------------------
@@ -996,6 +1100,20 @@ struct AnalisisParcial {
     plazos: Vec<String>,
     #[serde(default)]
     montos: Vec<String>,
+    #[serde(default)]
+    requisitos_minimos: Vec<String>,
+    #[serde(default)]
+    comparacion_contrato: Vec<String>,
+}
+
+/// Limpia una lista del modelo: recorta, descarta vacíos, tope 10.
+fn limpiar_lista_modelo(valores: Vec<String>) -> Vec<String> {
+    valores
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .collect()
 }
 
 /// Código visible de un proceso (espejo de `codigoProcesoVisible` en el
@@ -1060,6 +1178,116 @@ struct ContextoProceso {
     /// Prefijo breve (`Proceso {codigo}: … `) para anteponer al resumen
     /// extractivo cuando no hay IA.
     prefijo: String,
+    /// Divergencias pliego↔contrato calculadas del registro (vacío sin
+    /// contrato firmado o sin diferencias de precio/cantidad).
+    comparacion: Vec<String>,
+}
+
+/// Comparación pliego↔contrato desde el detalle: el primer contrato
+/// contra los ítems del pliego (`detalle.items`, preferencia tender),
+/// cruzando por `id` exacto o por clave descripción+CPC normalizada.
+/// Emite línea solo si difiere precio o cantidad; más la línea de monto
+/// total si el monto del contrato difiere >0,5% del referencial.
+fn comparacion_desde_detalle(detalle: &ProcesoDetalle) -> Vec<String> {
+    use crate::sercop::ItemProceso;
+    let Some(contrato) = detalle.contratos.first() else {
+        return Vec::new();
+    };
+    let linea_monto = match (contrato.monto, detalle.monto_usd) {
+        (Some(cm), Some(pm)) if pm > 0.0 && (cm - pm).abs() / pm > 0.005 => {
+            let pct = ((cm - pm) / pm * 1000.0).round() / 10.0;
+            Some(format!(
+                "Monto contrato ${} vs presupuesto referencial ${} ({}%)",
+                numero_contexto(cm),
+                numero_contexto(pm),
+                numero_contexto(pct)
+            ))
+        }
+        _ => None,
+    };
+    let tope_items = if linea_monto.is_some() { 9 } else { 10 };
+    let clave = |it: &ItemProceso| -> String {
+        format!(
+            "{}|{}",
+            it.descripcion
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_lowercase(),
+            it.codigo_cpc.as_deref().unwrap_or("").trim().to_lowercase()
+        )
+    };
+    let fmt_pc = |precio: Option<f64>, cant: Option<f64>| -> String {
+        format!(
+            "${} x{}",
+            precio
+                .map(numero_contexto)
+                .unwrap_or_else(|| "—".to_string()),
+            cant.map(numero_contexto).unwrap_or_else(|| "—".to_string())
+        )
+    };
+    let mut usados: Vec<bool> = vec![false; contrato.items.len()];
+    let mut lineas: Vec<String> = Vec::new();
+    for pliego in &detalle.items {
+        if lineas.len() >= tope_items {
+            break;
+        }
+        let id_pliego = pliego.id.as_deref().unwrap_or("").trim();
+        let mut hallado: Option<usize> = None;
+        if !id_pliego.is_empty() {
+            for (j, c) in contrato.items.iter().enumerate() {
+                if !usados[j] && c.id.as_deref().unwrap_or("").trim() == id_pliego {
+                    hallado = Some(j);
+                    break;
+                }
+            }
+        }
+        if hallado.is_none() {
+            let clave_pliego = clave(pliego);
+            if clave_pliego != "|" {
+                for (j, c) in contrato.items.iter().enumerate() {
+                    if !usados[j] && clave(c) == clave_pliego {
+                        hallado = Some(j);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(idx) = hallado else {
+            continue;
+        };
+        usados[idx] = true;
+        let del_contrato = &contrato.items[idx];
+        let precio_difiere = match (pliego.precio_unitario, del_contrato.precio_unitario) {
+            (Some(a), Some(b)) => a != b,
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        let cantidad_difiere = match (pliego.cantidad, del_contrato.cantidad) {
+            (Some(a), Some(b)) => a != b,
+            (Some(_), None) | (None, Some(_)) => true,
+            (None, None) => false,
+        };
+        if !precio_difiere && !cantidad_difiere {
+            continue;
+        }
+        let desc = pliego
+            .descripcion
+            .as_deref()
+            .map(|d| truncar_en(d.trim(), 60))
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "Ítem".to_string());
+        lineas.push(format!(
+            "{}: pliego {} → contrato {}",
+            desc,
+            fmt_pc(pliego.precio_unitario, pliego.cantidad),
+            fmt_pc(del_contrato.precio_unitario, del_contrato.cantidad)
+        ));
+    }
+    if let Some(lm) = linea_monto {
+        lineas.push(lm);
+    }
+    lineas
 }
 
 /// Construye el contexto del proceso desde su detalle OCDS. Líneas con
@@ -1155,7 +1383,11 @@ fn contexto_desde_detalle(detalle: &ProcesoDetalle) -> ContextoProceso {
         format!("Proceso {codigo}: {}. ", segmentos.join(" · "))
     };
 
-    ContextoProceso { resumen, prefijo }
+    ContextoProceso {
+        resumen,
+        prefijo,
+        comparacion: comparacion_desde_detalle(detalle),
+    }
 }
 
 /// Obtiene el contexto oficial del proceso si hay cliente SERCOP y un
@@ -1204,6 +1436,7 @@ async fn analizar_en(
     sercop: Option<&SercopClient>,
     ocid: Option<&str>,
     base: &str,
+    ia_remota: Option<&IaRemotaConfig>,
 ) -> Result<AnalisisIA, CommandError> {
     let texto_doc = leer_texto(app_data, DestinoAnalisis::Analisis, doc_id)?;
     if texto_doc.trim().chars().count() < MIN_TEXTO_CHARS {
@@ -1220,9 +1453,186 @@ async fn analizar_en(
     // se continúa sin contexto (nunca es motivo de error).
     let contexto = contexto_del_proceso(sercop, ocid).await;
 
-    let resultado = analizar_texto(&texto_doc, pasajes, modelo, base, contexto).await?;
+    let resultado = analizar_texto(&texto_doc, pasajes, modelo, base, contexto, ia_remota).await?;
     guardar_analisis(app_data, doc_id, &resultado)?;
     Ok(resultado)
+}
+
+/// Arma (instrucción de sistema, contenido de usuario) compartidos por
+/// Ollama y la API remota. Con contexto agrega la contrastación y la
+/// sección COMPARACIÓN PLIEGO-CONTRATO cuando hay divergencias calculadas.
+fn construir_prompt(
+    texto: &str,
+    pasajes: &[String],
+    contexto: Option<&ContextoProceso>,
+) -> (String, String) {
+    let pasajes_texto = if pasajes.is_empty() {
+        "(sin base legal cargada)".to_string()
+    } else {
+        pasajes.join("\n\n")
+    };
+    let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array), requisitos_minimos (array: requisitos mínimos o habilitantes exigidos en el pliego — experiencia, patrimonio, personal, certificaciones, equipo, plazos mínimos — solo lo que el texto diga), comparacion_contrato (array: SOLO si el contexto trae contrato firmado, divergencias concretas pliego vs contrato en precios, cantidades, montos o plazos; vacío si no hay contrato). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
+    let contenido_usuario = match contexto {
+        Some(ctx) => {
+            instruccion_sistema.push_str(
+                " Contrasta el documento contra los datos del proceso (montos, ítems, plazos) y menciónalo en riesgos si hay inconsistencias. Si hay sección COMPARACIÓN PLIEGO-CONTRATO, úsala para comparacion_contrato sin inventar divergencias nuevas.",
+            );
+            let seccion_comparacion = if ctx.comparacion.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\nCOMPARACIÓN PLIEGO-CONTRATO (registro oficial):\n{}",
+                    ctx.comparacion.join("\n")
+                )
+            };
+            format!(
+                "DOCUMENTO:\n{}\n\nDATOS DEL PROCESO (registro oficial OCDS):\n{}{}\n\nPASAJES LEGALES:\n{}",
+                truncar_en(texto, 12000),
+                ctx.resumen,
+                seccion_comparacion,
+                pasajes_texto
+            )
+        }
+        None => format!(
+            "DOCUMENTO:\n{}\n\nPASAJES LEGALES:\n{}",
+            truncar_en(texto, 12000),
+            pasajes_texto
+        ),
+    };
+    (instruccion_sistema, contenido_usuario)
+}
+
+/// Parsea el contenido textual del modelo (JSON tolerante: primer `{`…
+/// último `}`) a `AnalisisIA`. Errores con `error_respuesta_ia`.
+fn analisis_desde_contenido(
+    contenido: &str,
+    modelo: String,
+    pasajes: &[String],
+    contexto: &Option<ContextoProceso>,
+) -> Result<AnalisisIA, CommandError> {
+    let inicio = contenido.find('{').ok_or_else(error_respuesta_ia)?;
+    let fin = contenido.rfind('}').ok_or_else(error_respuesta_ia)?;
+    if fin < inicio {
+        return Err(error_respuesta_ia());
+    }
+    let fragmento = contenido.get(inicio..=fin).ok_or_else(error_respuesta_ia)?;
+    let parcial: AnalisisParcial =
+        serde_json::from_str(fragmento).map_err(|_| error_respuesta_ia())?;
+    if parcial.resumen.trim().is_empty() {
+        return Err(error_respuesta_ia());
+    }
+    let comparacion_modelo = limpiar_lista_modelo(parcial.comparacion_contrato);
+    Ok(AnalisisIA {
+        resumen: parcial.resumen,
+        puntos_clave: parcial.puntos_clave,
+        riesgos: parcial.riesgos,
+        plazos: parcial.plazos,
+        montos: parcial.montos,
+        modelo,
+        generado_en: ahora_rfc3339(),
+        fundamento: !pasajes.is_empty(),
+        con_contexto_proceso: contexto.is_some(),
+        requisitos_minimos: limpiar_lista_modelo(parcial.requisitos_minimos),
+        comparacion_contrato: if comparacion_modelo.is_empty() {
+            contexto
+                .as_ref()
+                .map(|ctx| ctx.comparacion.clone())
+                .unwrap_or_default()
+        } else {
+            comparacion_modelo
+        },
+    })
+}
+
+/// Llama al chat de un proveedor remoto compatible con OpenAI. Cualquier
+/// falla (red, HTTP, forma inesperada) ⇒ `IA_REMOTA_ERROR` genérico, sin
+/// eco de clave/URL: en modo remoto NO hay fallback extractivo silencioso.
+async fn analizar_remoto_chat(
+    cfg: &IaRemotaConfig,
+    sistema: &str,
+    usuario: &str,
+    pasajes: &[String],
+    contexto: &Option<ContextoProceso>,
+) -> Result<AnalisisIA, CommandError> {
+    let cliente = cliente_ia_remota(cfg, Duration::from_secs(90))?;
+    let cuerpo = serde_json::json!({
+        "model": cfg.modelo,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": sistema},
+            {"role": "user", "content": usuario}
+        ]
+    });
+    let cuerpo_texto = serde_json::to_string(&cuerpo).map_err(|_| error_ia_remota())?;
+    let respuesta = cliente
+        .post(format!("{}/chat/completions", cfg.base_url))
+        .bearer_auth(&cfg.api_key)
+        .header("content-type", "application/json")
+        .body(cuerpo_texto)
+        .send()
+        .await
+        .map_err(|_| error_ia_remota())?;
+    if !respuesta.status().is_success() {
+        return Err(error_ia_remota());
+    }
+    let texto_respuesta = respuesta.text().await.map_err(|_| error_ia_remota())?;
+    let valor: serde_json::Value =
+        serde_json::from_str(&texto_respuesta).map_err(|_| error_ia_remota())?;
+    let contenido = valor
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+        .ok_or_else(error_ia_remota)?;
+    analisis_desde_contenido(contenido, cfg.modelo.clone(), pasajes, contexto)
+        .map_err(|_| error_ia_remota())
+}
+
+/// Prueba la conexión con un proveedor remoto: `GET {base}/models` con la
+/// clave; ante 404 reintenta con un chat mínimo. Mensajes genéricos sin
+/// eco de la clave ni de la URL.
+pub async fn probar_ia_remota(cfg: &IaRemotaConfig) -> Result<String, CommandError> {
+    let cfg = validar_ia_remota(cfg)?;
+    let cliente = cliente_ia_remota(&cfg, Duration::from_secs(15))?;
+    let respuesta = cliente
+        .get(format!("{}/models", cfg.base_url))
+        .bearer_auth(&cfg.api_key)
+        .send()
+        .await
+        .map_err(|_| error_ia_remota())?;
+    let estado = respuesta.status();
+    if estado.is_success() {
+        let texto = respuesta.text().await.unwrap_or_default();
+        let conteo = serde_json::from_str::<serde_json::Value>(&texto)
+            .ok()
+            .and_then(|v| v.get("data").and_then(|d| d.as_array()).map(|a| a.len()));
+        return Ok(match conteo {
+            Some(n) => format!("Conexión correcta: {n} modelos disponibles."),
+            None => "Conexión correcta.".to_string(),
+        });
+    }
+    if estado.as_u16() == 404 {
+        let cuerpo = serde_json::json!({
+            "model": cfg.modelo,
+            "messages": [{"role": "user", "content": "ping"}],
+            "max_tokens": 1
+        });
+        let cuerpo_texto = serde_json::to_string(&cuerpo).map_err(|_| error_ia_remota())?;
+        let chat = cliente
+            .post(format!("{}/chat/completions", cfg.base_url))
+            .bearer_auth(&cfg.api_key)
+            .header("content-type", "application/json")
+            .body(cuerpo_texto)
+            .send()
+            .await
+            .map_err(|_| error_ia_remota())?;
+        if chat.status().is_success() {
+            return Ok("Conexión correcta por chat.".to_string());
+        }
+    }
+    Err(error_ia_remota())
 }
 
 /// Núcleo de análisis compartido (documento local y pliego completo):
@@ -1235,7 +1645,15 @@ async fn analizar_texto(
     modelo: Option<String>,
     ollama_base: &str,
     contexto: Option<ContextoProceso>,
+    ia_remota: Option<&IaRemotaConfig>,
 ) -> Result<AnalisisIA, CommandError> {
+    // Proveedor remoto configurado: manda sobre Ollama y sobre el modelo
+    // pedido; sin fallback extractivo si falla (error honesto).
+    if let Some(cfg) = ia_remota {
+        let cfg = validar_ia_remota(cfg)?;
+        let (sistema, usuario) = construir_prompt(texto, &pasajes, contexto.as_ref());
+        return analizar_remoto_chat(&cfg, &sistema, &usuario, &pasajes, &contexto).await;
+    }
     // Modelo efectivo: el pedido (sin tocar la red para detectarlo), o el
     // Qwen detectado, o el primero detectado, o ninguno ⇒ extractivo.
     let modelo_efectivo: Option<String> = match modelo {
@@ -1255,35 +1673,14 @@ async fn analizar_texto(
             let mut basico = resumen_basico(texto);
             if let Some(ctx) = &contexto {
                 basico.con_contexto_proceso = true;
+                basico.comparacion_contrato = ctx.comparacion.clone();
                 basico.resumen = truncar_en(&format!("{}{}", ctx.prefijo, basico.resumen), 1000);
             }
             basico
         }
         Some(modelo_usado) => {
-            let pasajes_texto = if pasajes.is_empty() {
-                "(sin base legal cargada)".to_string()
-            } else {
-                pasajes.join("\n\n")
-            };
-            let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
-            let contenido_usuario = match &contexto {
-                Some(ctx) => {
-                    instruccion_sistema.push_str(
-                        " Contrasta el documento contra los datos del proceso (montos, ítems, plazos) y menciónalo en riesgos si hay inconsistencias.",
-                    );
-                    format!(
-                        "DOCUMENTO:\n{}\n\nDATOS DEL PROCESO (registro oficial OCDS):\n{}\n\nPASAJES LEGALES:\n{}",
-                        truncar_en(texto, 12000),
-                        ctx.resumen,
-                        pasajes_texto
-                    )
-                }
-                None => format!(
-                    "DOCUMENTO:\n{}\n\nPASAJES LEGALES:\n{}",
-                    truncar_en(texto, 12000),
-                    pasajes_texto
-                ),
-            };
+            let (instruccion_sistema, contenido_usuario) =
+                construir_prompt(texto, &pasajes, contexto.as_ref());
             let cuerpo = serde_json::json!({
                 "model": modelo_usado,
                 "stream": false,
@@ -1322,30 +1719,7 @@ async fn analizar_texto(
                 .and_then(|m| m.get("content"))
                 .and_then(|c| c.as_str())
                 .ok_or_else(error_respuesta_ia)?;
-            // El modelo puede envolver el JSON en texto/markdown: se toma
-            // el primer '{'..último '}' del contenido.
-            let inicio = contenido.find('{').ok_or_else(error_respuesta_ia)?;
-            let fin = contenido.rfind('}').ok_or_else(error_respuesta_ia)?;
-            if fin < inicio {
-                return Err(error_respuesta_ia());
-            }
-            let fragmento = contenido.get(inicio..=fin).ok_or_else(error_respuesta_ia)?;
-            let parcial: AnalisisParcial =
-                serde_json::from_str(fragmento).map_err(|_| error_respuesta_ia())?;
-            if parcial.resumen.trim().is_empty() {
-                return Err(error_respuesta_ia());
-            }
-            AnalisisIA {
-                resumen: parcial.resumen,
-                puntos_clave: parcial.puntos_clave,
-                riesgos: parcial.riesgos,
-                plazos: parcial.plazos,
-                montos: parcial.montos,
-                modelo: modelo_usado,
-                generado_en: ahora_rfc3339(),
-                fundamento: !pasajes.is_empty(),
-                con_contexto_proceso: contexto.is_some(),
-            }
+            analisis_desde_contenido(contenido, modelo_usado, &pasajes, &contexto)?
         }
     };
 
@@ -1363,6 +1737,7 @@ pub async fn analizar(
     modelo: Option<&str>,
     sercop: Option<&SercopClient>,
     ocid: Option<&str>,
+    ia_remota: Option<&IaRemotaConfig>,
 ) -> Result<AnalisisIA, CommandError> {
     analizar_en(
         app_data,
@@ -1371,6 +1746,7 @@ pub async fn analizar(
         sercop,
         ocid,
         OLLAMA_BASE,
+        ia_remota,
     )
     .await
 }
@@ -1421,8 +1797,18 @@ pub async fn analizar_pliego(
     modelo: Option<&str>,
     sercop: &SercopClient,
     soce_base: &str,
+    ia_remota: Option<&IaRemotaConfig>,
 ) -> Result<AnalisisIA, CommandError> {
-    analizar_pliego_en(app_data, codigo, modelo, sercop, soce_base, OLLAMA_BASE).await
+    analizar_pliego_en(
+        app_data,
+        codigo,
+        modelo,
+        sercop,
+        soce_base,
+        OLLAMA_BASE,
+        ia_remota,
+    )
+    .await
 }
 
 /// Como [`analizar_pliego`] pero con bases configurables (tests con mock).
@@ -1437,6 +1823,7 @@ pub(crate) async fn analizar_pliego_en(
     sercop: &SercopClient,
     soce_base: &str,
     ollama_base: &str,
+    ia_remota: Option<&IaRemotaConfig>,
 ) -> Result<AnalisisIA, CommandError> {
     let docs = crate::soce::documentos_soce_en(soce_base, codigo).await?;
     let mut ordenados = docs;
@@ -1498,8 +1885,87 @@ pub(crate) async fn analizar_pliego_en(
         modelo.map(|m| m.to_string()),
         ollama_base,
         contexto,
+        ia_remota,
     )
     .await
+}
+
+/// Analiza UN documento remoto del portal SOCE (el que se está
+/// previsualizando): valida la URL, lo descarga, extrae su texto y lo
+/// analiza con el núcleo compartido contra el registro del proceso
+/// (`codigo`) y la base legal local. Sin persistir (no es documento del
+/// índice local). Producción: Ollama en loopback vía
+/// [`analizar_documento_remoto_en`].
+pub async fn analizar_documento_remoto(
+    app_data: &Path,
+    url: &str,
+    nombre: &str,
+    codigo: Option<&str>,
+    modelo: Option<&str>,
+    sercop: &SercopClient,
+    ia_remota: Option<&IaRemotaConfig>,
+) -> Result<AnalisisIA, CommandError> {
+    analizar_documento_remoto_en(
+        app_data,
+        url,
+        nombre,
+        codigo,
+        modelo,
+        sercop,
+        crate::soce::HOST_BASE_PROD,
+        OLLAMA_BASE,
+        ia_remota,
+    )
+    .await
+}
+
+/// Como [`analizar_documento_remoto`] pero con bases configurables
+/// (tests). La extensión sale del nombre (`.ushay`/`.docx`/`.pdf`/…);
+/// sin texto legible ⇒ `SIN_TEXTO` genérico.
+pub(crate) async fn analizar_documento_remoto_en(
+    app_data: &Path,
+    url: &str,
+    nombre: &str,
+    codigo: Option<&str>,
+    modelo: Option<&str>,
+    sercop: &SercopClient,
+    soce_base: &str,
+    ollama_base: &str,
+    ia_remota: Option<&IaRemotaConfig>,
+) -> Result<AnalisisIA, CommandError> {
+    // descargar_en valida sesión/host efectivos; en producción la URL
+    // debe ser https del SOCE (mismo criterio que la vista previa).
+    let es_base_prod = soce_base == crate::soce::HOST_BASE_PROD;
+    if es_base_prod && !crate::soce::url_soce_permitida_pub(url) {
+        return Err(err("INVALID_FILE_TYPE", "URL no permitida."));
+    }
+    let bytes = crate::soce::descargar_en(soce_base, url).await?;
+    let ext = extension_de_nombre(nombre);
+    let texto = extraer_texto_bytes_seguro(&bytes, &ext)?;
+    if texto.trim().chars().count() < MIN_TEXTO_CHARS {
+        return Err(error_sin_texto());
+    }
+    let contexto = contexto_del_proceso(Some(sercop), codigo).await;
+    let corpus = cargar_corpus_legal(app_data);
+    let pasajes = pasajes_relevantes(&texto, &corpus, 6, 6000);
+    analizar_texto(
+        &texto,
+        pasajes,
+        modelo.map(|m| m.to_string()),
+        ollama_base,
+        contexto,
+        ia_remota,
+    )
+    .await
+}
+
+/// Extensión en minúsculas y sin punto desde un nombre de archivo
+/// (`"pliego.USHAY"` → `"ushay"`); `""` si no trae.
+fn extension_de_nombre(nombre: &str) -> String {
+    match nombre.rsplit('.').next() {
+        Some(ext) if nombre.contains('.') => ext.trim().to_ascii_lowercase(),
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1825,7 +2291,7 @@ mod tests {
             "{:?}",
             analisis.montos
         );
-        assert_eq!(analisis.modelo, "extractivo-local");
+        assert_eq!(analisis.modelo, "extractivo (sin IA)");
         assert!(!analisis.fundamento);
     }
 
@@ -1909,7 +2375,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let analisis = analizar_en(&app_data, &id, None, None, None, &server.uri())
+        let analisis = analizar_en(&app_data, &id, None, None, None, &server.uri(), None)
             .await
             .unwrap();
         assert_eq!(analisis.modelo, "qwen3:4b");
@@ -1943,7 +2409,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
-        let err = analizar_en(&app_data, &id, None, None, None, &server.uri())
+        let err = analizar_en(&app_data, &id, None, None, None, &server.uri(), None)
             .await
             .unwrap_err();
         assert_eq!(err.codigo, "IA_ERROR");
@@ -1961,10 +2427,10 @@ mod tests {
             })))
             .mount(&server)
             .await;
-        let analisis = analizar_en(&app_data, &id, None, None, None, &server.uri())
+        let analisis = analizar_en(&app_data, &id, None, None, None, &server.uri(), None)
             .await
             .unwrap();
-        assert_eq!(analisis.modelo, "extractivo-local");
+        assert_eq!(analisis.modelo, "extractivo (sin IA)");
         assert!(!analisis.fundamento);
         assert!(!analisis.con_contexto_proceso);
         assert!(
@@ -2179,6 +2645,7 @@ mod tests {
             Some(&cliente),
             Some("SIE-TEST-001"),
             &server.uri(),
+            None,
         )
         .await
         .unwrap();
@@ -2227,6 +2694,7 @@ mod tests {
             Some(&cliente),
             Some("SIE-TEST-001"),
             &server.uri(),
+            None,
         )
         .await
         .unwrap();
@@ -2268,10 +2736,11 @@ mod tests {
             Some(&cliente),
             Some("SIE-TEST-001"),
             &server.uri(),
+            None,
         )
         .await
         .unwrap();
-        assert_eq!(analisis.modelo, "extractivo-local");
+        assert_eq!(analisis.modelo, "extractivo (sin IA)");
         assert!(analisis.con_contexto_proceso);
         assert!(!analisis.fundamento);
         assert!(
@@ -2424,6 +2893,7 @@ mod tests {
             &cliente,
             &server.uri(),
             &server.uri(),
+            None,
         )
         .await
         .unwrap();
@@ -2464,10 +2934,11 @@ mod tests {
             &cliente,
             &server.uri(),
             &server.uri(),
+            None,
         )
         .await
         .unwrap();
-        assert_eq!(analisis.modelo, "extractivo-local");
+        assert_eq!(analisis.modelo, "extractivo (sin IA)");
         assert!(analisis.con_contexto_proceso);
         assert!(!analisis.fundamento);
         assert!(
@@ -2477,5 +2948,171 @@ mod tests {
             "{}",
             analisis.resumen
         );
+    }
+
+    // --- IA remota (OpenAI-compatible) -------------------------------------
+
+    fn cfg_remota(server: &MockServer) -> IaRemotaConfig {
+        IaRemotaConfig {
+            base_url: server.uri(),
+            api_key: "sk-fake-clave".to_string(),
+            modelo: "modelo-remoto-x".to_string(),
+        }
+    }
+
+    #[test]
+    fn validar_ia_remota_reglas() {
+        let ok = |base_url: &str| IaRemotaConfig {
+            base_url: base_url.to_string(),
+            api_key: "k".to_string(),
+            modelo: "m".to_string(),
+        };
+        assert!(validar_ia_remota(&ok("https://api.example.com/v1")).is_ok());
+        assert!(validar_ia_remota(&ok("http://127.0.0.1:1234/v1")).is_ok());
+        assert!(validar_ia_remota(&ok("http://localhost:1234")).is_ok());
+        // http fuera de loopback: rechazada.
+        let err = validar_ia_remota(&ok("http://api.example.com/v1")).unwrap_err();
+        assert_eq!(err.codigo, "IA_CONFIG_INVALIDA");
+        // Clave/modelo vacíos y URL inválida: rechazados sin eco.
+        let mut sin_clave = ok("https://api.example.com/v1");
+        sin_clave.api_key = "  ".to_string();
+        assert_eq!(
+            validar_ia_remota(&sin_clave).unwrap_err().codigo,
+            "IA_CONFIG_INVALIDA"
+        );
+        let mut sin_modelo = ok("https://api.example.com/v1");
+        sin_modelo.modelo = String::new();
+        assert!(validar_ia_remota(&sin_modelo).is_err());
+        assert!(validar_ia_remota(&ok("no-es-url")).is_err());
+        // Normaliza: trim + sin barra final.
+        let normalizada = validar_ia_remota(&ok("  https://api.example.com/v1/  ")).unwrap();
+        assert_eq!(normalizada.base_url, "https://api.example.com/v1");
+    }
+
+    #[tokio::test]
+    async fn ia_remota_chat_ok_parsea_requisitos_y_comparacion() {
+        let dir = dir_temporal();
+        let (app_data, id) = sembrar_app(&dir);
+        let server = MockServer::start().await;
+        let contenido_ia = serde_json::json!({
+            "resumen": "Resumen remoto.",
+            "puntos_clave": ["Presupuesto USD 50000"],
+            "riesgos": [],
+            "plazos": [],
+            "montos": [],
+            "requisitos_minimos": ["Experiencia mínima de 3 años"],
+            "comparacion_contrato": ["Ítem X: pliego $100 → contrato $90"]
+        })
+        .to_string();
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": contenido_ia}}]
+            })))
+            .mount(&server)
+            .await;
+        let cfg = cfg_remota(&server);
+
+        let analisis = analizar_en(&app_data, &id, None, None, None, &server.uri(), Some(&cfg))
+            .await
+            .unwrap();
+        assert_eq!(analisis.modelo, "modelo-remoto-x");
+        assert_eq!(
+            analisis.requisitos_minimos,
+            vec!["Experiencia mínima de 3 años".to_string()]
+        );
+        assert_eq!(
+            analisis.comparacion_contrato,
+            vec!["Ítem X: pliego $100 → contrato $90".to_string()]
+        );
+        let recibidas = server.received_requests().await.unwrap();
+        let chat = recibidas
+            .iter()
+            .find(|r| r.url.path() == "/chat/completions")
+            .expect("debe haber POST al chat remoto");
+        let auth = chat
+            .headers
+            .get("authorization")
+            .expect("header Authorization presente");
+        assert!(auth.to_str().unwrap().starts_with("Bearer "), "{auth:?}");
+    }
+
+    #[tokio::test]
+    async fn ia_remota_401_error_sin_filtrar_clave() {
+        let dir = dir_temporal();
+        let (app_data, id) = sembrar_app(&dir);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let cfg = cfg_remota(&server);
+        let err = analizar_en(&app_data, &id, None, None, None, &server.uri(), Some(&cfg))
+            .await
+            .unwrap_err();
+        assert_eq!(err.codigo, "IA_REMOTA_ERROR");
+        assert!(
+            !err.mensaje.contains("sk-fake-clave"),
+            "el error jamás debe contener la clave: {}",
+            err.mensaje
+        );
+    }
+
+    #[tokio::test]
+    async fn probar_ia_remota_models_y_fallback_chat() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"id": "a"}, {"id": "b"}, {"id": "c"}]
+            })))
+            .mount(&server)
+            .await;
+        let cfg = cfg_remota(&server);
+        let mensaje = probar_ia_remota(&cfg).await.unwrap();
+        assert_eq!(mensaje, "Conexión correcta: 3 modelos disponibles.");
+
+        let server2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server2)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "pong"}}]
+            })))
+            .mount(&server2)
+            .await;
+        let cfg2 = cfg_remota(&server2);
+        let mensaje2 = probar_ia_remota(&cfg2).await.unwrap();
+        assert_eq!(mensaje2, "Conexión correcta por chat.");
+
+        // Config inválida (clave vacía): error de configuración sin red.
+        let mut mala = cfg_remota(&server2);
+        mala.api_key = " ".to_string();
+        let err = probar_ia_remota(&mala).await.unwrap_err();
+        assert_eq!(err.codigo, "IA_CONFIG_INVALIDA");
+    }
+
+    #[test]
+    fn requisitos_basicos_extractivos() {
+        let texto = "Objeto: limpieza hospitalaria. Se exige experiencia mínima de 3 años en limpieza hospitalaria y título de tercer nivel en administración. El patrimonio mínimo requerido es de USD 5000. Sin requisitos aquí.";
+        let reqs = requisitos_basicos(texto);
+        assert!(
+            reqs.iter()
+                .any(|r| r.to_lowercase().contains("experiencia")),
+            "{reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| r.to_lowercase().contains("patrimonio")),
+            "{reqs:?}"
+        );
+        let basico = resumen_basico(texto);
+        assert_eq!(basico.modelo, "extractivo (sin IA)");
+        assert!(!basico.requisitos_minimos.is_empty());
+        assert!(basico.comparacion_contrato.is_empty());
     }
 }

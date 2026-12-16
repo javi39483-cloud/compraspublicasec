@@ -27,8 +27,14 @@ import {
   analizarDocumento,
   analizarPliego,
   attachFile,
+  analizarDocumentoRemoto,
   buscarInfimasSoce,
   buscarNecesidadesSoce,
+  guardarIaRemota,
+  leerIaRemota,
+  PRESETS_IA,
+  previsualizarDocumento,
+  probarIaRemota,
   fichaSoce,
   productosSoce,
   urlSoceDirecta,
@@ -334,10 +340,12 @@ describe("analizarPliego", () => {
     riesgos: [],
     plazos: [],
     montos: [],
-    modelo: "extractivo-local",
+    modelo: "extractivo (sin IA)",
     generado_en: "2026-12-15T00:00:00Z",
     fundamento: false,
     con_contexto_proceso: true,
+    requisitos_minimos: [],
+    comparacion_contrato: [],
   };
 
   it("sin modelo envía null explícito; con modelo lo pasa tal cual", async () => {
@@ -349,6 +357,7 @@ describe("analizarPliego", () => {
     expect(mockInvoke).toHaveBeenCalledWith("analizar_pliego", {
       codigo: "SIE-HGLPS-2026-020-2038476",
       modelo: null,
+      iaRemota: null,
     });
 
     mockInvoke.mockClear();
@@ -356,6 +365,7 @@ describe("analizarPliego", () => {
     expect(mockInvoke).toHaveBeenCalledWith("analizar_pliego", {
       codigo: "SIE-HGLPS-2026-020-2038476",
       modelo: "qwen3:8b",
+      iaRemota: null,
     });
   });
 });
@@ -969,6 +979,8 @@ describe("IA local (detectar/analizar)", () => {
       generado_en: "2026-12-15T00:00:00Z",
       fundamento: false,
       con_contexto_proceso: false,
+      requisitos_minimos: [],
+      comparacion_contrato: [],
     };
     mockInvoke.mockResolvedValue(analisis);
 
@@ -979,6 +991,7 @@ describe("IA local (detectar/analizar)", () => {
       id: "doc-1",
       modelo: null,
       ocid: null,
+      iaRemota: null,
     });
   });
 
@@ -991,6 +1004,7 @@ describe("IA local (detectar/analizar)", () => {
       id: "doc-1",
       modelo: "qwen3:8b",
       ocid: null,
+      iaRemota: null,
     });
   });
 
@@ -1001,7 +1015,7 @@ describe("IA local (detectar/analizar)", () => {
       riesgos: [],
       plazos: [],
       montos: [],
-      modelo: "extractivo-local",
+      modelo: "extractivo (sin IA)",
       generado_en: "2026-12-15T00:00:00Z",
       fundamento: false,
       con_contexto_proceso: true,
@@ -1019,6 +1033,7 @@ describe("IA local (detectar/analizar)", () => {
       id: "doc-1",
       modelo: null,
       ocid: "SIE-GADCM-2025-005-21126",
+      iaRemota: null,
     });
 
     mockInvoke.mockClear();
@@ -1027,6 +1042,7 @@ describe("IA local (detectar/analizar)", () => {
       id: "doc-1",
       modelo: "qwen3:4b",
       ocid: "ocds-5wno2w-SIE-TEST-001",
+      iaRemota: null,
     });
   });
 });
@@ -1070,6 +1086,105 @@ describe("seleccionarDocumentosAnalisis", () => {
 
     mockDialogOpen.mockResolvedValue({ paths: ["C:\\x.pdf"] });
     await expect(seleccionarDocumentosAnalisis()).resolves.toEqual([]);
+  });
+});
+
+describe("IA remota (almacenamiento, presets y wrappers)", () => {
+  const almacenFalso = () => {
+    const datos = new Map<string, string>();
+    return {
+      getItem: (k: string) => datos.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        datos.set(k, v);
+      },
+      removeItem: (k: string) => {
+        datos.delete(k);
+      },
+      datos,
+    };
+  };
+
+  it("leer/guardar roundtrip con almacenamiento inyectado; null limpia", () => {
+    const store = almacenFalso();
+    expect(leerIaRemota(store)).toBeNull();
+    guardarIaRemota(
+      { base_url: " https://api.example.com/v1 ", api_key: " sk-x ", modelo: " m1 " },
+      store,
+    );
+    expect(leerIaRemota(store)).toEqual({
+      base_url: "https://api.example.com/v1",
+      api_key: "sk-x",
+      modelo: "m1",
+    });
+    guardarIaRemota(null, store);
+    expect(leerIaRemota(store)).toBeNull();
+  });
+
+  it("leerIaRemota exige base+clave+modelo no vacíos", () => {
+    const store = almacenFalso();
+    store.setItem("compraspublicasec.ia.base", "https://api.example.com/v1");
+    store.setItem("compraspublicasec.ia.clave", "sk-x");
+    expect(leerIaRemota(store)).toBeNull();
+    expect(leerIaRemota(null)).toBeNull();
+  });
+
+  it("PRESETS_IA trae las URLs exactas de los proveedores", () => {
+    const porId = Object.fromEntries(PRESETS_IA.map((p) => [p.id, p]));
+    expect(porId["openai"]?.baseUrl).toBe("https://api.openai.com/v1");
+    expect(porId["openai"]?.modeloSugerido).toBe("gpt-4o-mini");
+    expect(porId["deepseek"]?.baseUrl).toBe("https://api.deepseek.com/v1");
+    expect(porId["openrouter"]?.baseUrl).toBe("https://openrouter.ai/api/v1");
+    expect(porId["groq"]?.baseUrl).toBe("https://api.groq.com/openai/v1");
+    expect(porId["personalizado"]?.baseUrl).toBe("");
+  });
+
+  it("probarIaRemota y previsualizarDocumento/analizarDocumentoRemoto invocan sus comandos", async () => {
+    mockInvoke.mockResolvedValue("Conexión correcta: 3 modelos disponibles.");
+    const cfg = {
+      base_url: "https://api.example.com/v1",
+      api_key: "sk-x",
+      modelo: "m1",
+    };
+    await expect(probarIaRemota(cfg)).resolves.toContain("Conexión correcta");
+    expect(mockInvoke).toHaveBeenCalledWith("probar_ia_remota", {
+      config: cfg,
+    });
+
+    mockInvoke.mockClear();
+    mockInvoke.mockResolvedValue({
+      nombre: "pliego.pdf",
+      extension: "pdf",
+      texto: "hola",
+      texto_truncado: false,
+      pdf_base64: "JVBERi0=",
+      imagen_data_url: null,
+    });
+    const vista = await previsualizarDocumento(
+      "https://www.compraspublicas.gob.ec/x/pliego.pdf",
+      "pliego.pdf",
+    );
+    expect(vista.pdf_base64).toBe("JVBERi0=");
+    expect(mockInvoke).toHaveBeenCalledWith("previsualizar_documento", {
+      url: "https://www.compraspublicas.gob.ec/x/pliego.pdf",
+      nombre: "pliego.pdf",
+    });
+
+    mockInvoke.mockClear();
+    mockInvoke.mockResolvedValue(undefined);
+    await analizarDocumentoRemoto(
+      "https://www.compraspublicas.gob.ec/x/pliego.pdf",
+      "pliego.pdf",
+      "SIE-X-1",
+      undefined,
+      cfg,
+    );
+    expect(mockInvoke).toHaveBeenCalledWith("analizar_documento_remoto", {
+      url: "https://www.compraspublicas.gob.ec/x/pliego.pdf",
+      nombre: "pliego.pdf",
+      codigo: "SIE-X-1",
+      modelo: null,
+      iaRemota: cfg,
+    });
   });
 });
 

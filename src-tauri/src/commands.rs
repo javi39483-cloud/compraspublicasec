@@ -25,11 +25,11 @@ use tauri_plugin_opener::OpenerExt;
 use crate::alerts::{
     ConfigRevision, OutcomeRevision, SETTING_INTERVALO, SETTING_MAX_PAGINAS, SETTING_ULTIMA,
 };
-use crate::analisis::{AnalisisIA, DestinoAnalisis, DocEntrada, InfoIA};
+use crate::analisis::{AnalisisIA, DestinoAnalisis, DocEntrada, IaRemotaConfig, InfoIA};
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
 use crate::soce::{
     BusquedaInfimaSoce, DocumentoSorce, FichaSoce, InfimaSoce, NecesidadSoce, PreguntaRespuesta,
-    ProductoSoce,
+    ProductoSoce, VistaPrevia,
 };
 use crate::store::{Alert, Attachment, Favorite, NuevoFavorite, PipelineCard, Store, StoreError};
 
@@ -599,6 +599,42 @@ pub async fn url_soce_directa(
     crate::soce::url_soce_directa(&codigo).await
 }
 
+/// Vista previa de un documento del portal SOCE (URL https del host
+/// oficial): texto extraído acotado y/o PDF/imagen en base64 para el
+/// visor. No usa el store.
+#[tauri::command]
+pub async fn previsualizar_documento(
+    _state: State<'_, AppState>,
+    url: String,
+    nombre: String,
+) -> Result<VistaPrevia, CommandError> {
+    crate::soce::previsualizar_documento(&url, &nombre).await
+}
+
+/// Analiza un documento remoto del SOCE (el de la vista previa) con IA
+/// local contra el registro del proceso (`codigo`, opcional) y la base
+/// legal local. El resultado no se persiste en el índice local.
+#[tauri::command]
+pub async fn analizar_documento_remoto(
+    state: State<'_, AppState>,
+    url: String,
+    nombre: String,
+    codigo: Option<String>,
+    modelo: Option<String>,
+    ia_remota: Option<IaRemotaConfig>,
+) -> Result<AnalisisIA, CommandError> {
+    crate::analisis::analizar_documento_remoto(
+        &state.app_data,
+        &url,
+        &nombre,
+        codigo.as_deref(),
+        modelo.as_deref(),
+        &state.client,
+        ia_remota.as_ref(),
+    )
+    .await
+}
+
 /// Productos de la pestaña 3 del SOCE para un código (mismo flujo de
 /// candidatos de token + guarda que documentos/preguntas).
 #[tauri::command]
@@ -996,6 +1032,17 @@ pub async fn detectar_ia(_state: State<'_, AppState>) -> Result<InfoIA, CommandE
     Ok(crate::analisis::detectar_ia().await)
 }
 
+/// Prueba la conexión con un proveedor de IA remoto configurado
+/// (`GET /models` o chat mínimo ante 404). Errores genéricos sin eco de
+/// la clave ni de la URL.
+#[tauri::command]
+pub async fn probar_ia_remota(
+    _state: State<'_, AppState>,
+    config: IaRemotaConfig,
+) -> Result<String, CommandError> {
+    crate::analisis::probar_ia_remota(&config).await
+}
+
 /// Analiza un documento con el modelo local (o resumen básico sin IA).
 /// `modelo` omitido ⇒ se usa el Qwen detectado en Ollama. `ocid` (código
 /// corto u OCID completo) es OPCIONAL: si viene y el registro oficial se
@@ -1006,6 +1053,7 @@ pub async fn analizar_documento(
     id: String,
     modelo: Option<String>,
     ocid: Option<String>,
+    ia_remota: Option<IaRemotaConfig>,
 ) -> Result<AnalisisIA, CommandError> {
     crate::analisis::analizar(
         &state.app_data,
@@ -1013,6 +1061,7 @@ pub async fn analizar_documento(
         modelo.as_deref(),
         Some(&state.client),
         ocid.as_deref(),
+        ia_remota.as_ref(),
     )
     .await
 }
@@ -1027,6 +1076,7 @@ pub async fn analizar_pliego(
     state: State<'_, AppState>,
     codigo: String,
     modelo: Option<String>,
+    ia_remota: Option<IaRemotaConfig>,
 ) -> Result<AnalisisIA, CommandError> {
     crate::analisis::analizar_pliego(
         &state.app_data,
@@ -1034,6 +1084,7 @@ pub async fn analizar_pliego(
         modelo.as_deref(),
         &state.client,
         crate::soce::BASE_PROD,
+        ia_remota.as_ref(),
     )
     .await
 }

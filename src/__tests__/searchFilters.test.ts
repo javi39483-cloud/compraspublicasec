@@ -14,6 +14,7 @@ import {
   paginarEntradas,
   parsePaginaDestino,
   primerProductoCoincidente,
+  resumenComparacionContrato,
   tipoParaSegmentoInfimas,
   TIPO_CATALOGO_DIRECTA,
   type FiltrosInfimas,
@@ -336,6 +337,89 @@ describe("palabra clave / estado (helpers de búsqueda)", () => {
     expect(coincideEstado("successful", "finalizados")).toBe(true);
     expect(coincideEstado("En Curso", "en_curso")).toBe(true);
     expect(coincideEstado("Finalizada", "finalizados")).toBe(true);
+  });
+});
+
+describe("resumenComparacionContrato", () => {
+  const fila = (
+    descripcion: string,
+    precio_pliego: number,
+    precio_contrato: number,
+    cantidad = 1,
+  ) => ({
+    descripcion,
+    cpc: "123",
+    cantidad_pliego: cantidad,
+    precio_pliego,
+    subtotal_pliego: cantidad * precio_pliego,
+    cantidad_contrato: cantidad,
+    precio_contrato,
+    subtotal_contrato: cantidad * precio_contrato,
+    diferencia_pct: null as number | null,
+  });
+
+  it("detecta divergencias de precio y calcula % facturado", () => {
+    const filas = [fila("A", 100, 90), fila("B", 50, 50)];
+    const contrato = {
+      id: "C1",
+      monto: 1000,
+      estado: null,
+      fecha_firma: null,
+      inicio: null,
+      fin: null,
+      duracion_dias: null,
+      items: [],
+      facturas: [],
+    };
+    const facturas = [
+      { id: "F1", monto: 400, fecha: null, estado: null },
+      { id: "F2", monto: 100, fecha: null, estado: null },
+      { id: "F3", monto: null, fecha: null, estado: null },
+    ];
+    const r = resumenComparacionContrato(filas, contrato, facturas);
+    expect(r.numDivergencias).toBe(1);
+    expect(r.divergencias[0]).toEqual({
+      descripcion: "A",
+      precioPliego: 100,
+      precioContrato: 90,
+    });
+    expect(r.totalContrato).toBe(1000);
+    expect(r.totalFacturado).toBe(500);
+    expect(r.pctFacturado).toBe(50);
+  });
+
+  it("sin monto de contrato usa la suma de subtotales; sin facturas pct null", () => {
+    const filas = [fila("A", 100, 90, 2)];
+    const r = resumenComparacionContrato(filas, null, []);
+    expect(r.totalContrato).toBe(180);
+    expect(r.totalFacturado).toBeNull();
+    expect(r.pctFacturado).toBeNull();
+  });
+
+  it("pct redondea a 1 decimal y contrato en 0 da null", () => {
+    const filas = [fila("A", 10, 10)];
+    const contrato = {
+      id: null,
+      monto: 0,
+      estado: null,
+      fecha_firma: null,
+      inicio: null,
+      fin: null,
+      duracion_dias: null,
+      items: [],
+      facturas: [],
+    };
+    const r = resumenComparacionContrato(filas, contrato, [
+      { id: "F", monto: 5, fecha: null, estado: null },
+    ]);
+    expect(r.pctFacturado).toBeNull();
+
+    const r2 = resumenComparacionContrato(
+      [],
+      { ...contrato, monto: 300 },
+      [{ id: "F", monto: 100, fecha: null, estado: null }],
+    );
+    expect(r2.pctFacturado).toBe(33.3);
   });
 });
 

@@ -12,16 +12,20 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        // Instancia única: una segunda apertura solo enfoca la ventana
-        // existente (evita procesos duplicados peleando por la misma BD).
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            if let Some(ventana) = app.get_webview_window("main") {
-                let _ = ventana.show();
-                let _ = ventana.unminimize();
-                let _ = ventana.set_focus();
-            }
-        }))
+    let builder = tauri::Builder::default();
+    // Instancia única (solo escritorio; en Android no aplica y la
+    // dependencia ni se compila para ese target): una segunda apertura
+    // solo enfoca la ventana existente (evita procesos duplicados
+    // peleando por la misma BD).
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        if let Some(ventana) = app.get_webview_window("main") {
+            let _ = ventana.show();
+            let _ = ventana.unminimize();
+            let _ = ventana.set_focus();
+        }
+    }));
+    builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
@@ -72,6 +76,9 @@ pub fn run() {
             commands::url_soce_directa,
             commands::productos_soce,
             commands::ficha_soce,
+            commands::previsualizar_documento,
+            commands::analizar_documento_remoto,
+            commands::probar_ia_remota,
             commands::list_cpcs,
             commands::add_cpc,
             commands::remove_cpc,
