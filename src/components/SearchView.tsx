@@ -3,6 +3,7 @@ import { aCommandError, searchProcesses } from "../lib/api";
 import {
   TIPOS_PROCESO,
   codigoProcesoVisible,
+  esCatalogoElectronico,
   etiquetaTipoProceso,
   formatearFechaHora,
   formatearUSD,
@@ -381,6 +382,11 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                             >
                               {codigoProcesoVisible(p.ocid)}
                             </button>
+                            {esCatalogoElectronico(p.ocid, p.tipo_proceso) ? (
+                              <span className="mt-1 inline-block rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium whitespace-nowrap text-amber-900">
+                                Catálogo electrónico
+                              </span>
+                            ) : null}
                           </td>
                           <td className="px-4 py-2.5 text-slate-900">
                             {p.titulo ?? "—"}

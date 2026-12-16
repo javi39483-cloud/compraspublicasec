@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  TIPOS_DIRECTOS,
   TIPOS_PROCESO,
   codigoProcesoVisible,
+  esCatalogoElectronico,
   cuentaRegresiva,
   etiquetaCategoria,
   etiquetaEstadoContrato,
@@ -132,6 +134,31 @@ describe("codigoProcesoVisible", () => {
     expect(codigoProcesoVisible("")).toBe("—");
     expect(codigoProcesoVisible("   ")).toBe("—");
   });
+
+  it("quita el sufijo de solicompra solo con ≥6 dígitos", () => {
+    expect(codigoProcesoVisible("SIE-DP13S-2026-014-479937")).toBe(
+      "SIE-DP13S-2026-014",
+    );
+    expect(codigoProcesoVisible("SIE-HGLPS-2026-020-2038476")).toBe(
+      "SIE-HGLPS-2026-020",
+    );
+    expect(codigoProcesoVisible("ocds-5wno2w-SIE-DP13S-2026-014-479937")).toBe(
+      "SIE-DP13S-2026-014",
+    );
+    // Exactamente 6 dígitos también se quita; 5 o menos se conserva.
+    expect(codigoProcesoVisible("SIE-X-2026-001-123456")).toBe("SIE-X-2026-001");
+    expect(codigoProcesoVisible("CE-20260002969199-2455")).toBe(
+      "CE-20260002969199-2455",
+    );
+    expect(codigoProcesoVisible("SIE-GADCM-2025-005-21126")).toBe(
+      "SIE-GADCM-2025-005-21126",
+    );
+    expect(codigoProcesoVisible("SIE-CNT-005-2009-001")).toBe(
+      "SIE-CNT-005-2009-001",
+    );
+    // Un código de un solo segmento numérico no es «sufijo»: intacto.
+    expect(codigoProcesoVisible("479937")).toBe("479937");
+  });
 });
 
 describe("etiquetaMetodo", () => {
@@ -156,6 +183,37 @@ describe("etiquetaMetodo", () => {
     expect(etiquetaMetodo(null)).toBe("—");
     expect(etiquetaMetodo(undefined)).toBe("—");
     expect(etiquetaMetodo("")).toBe("—");
+  });
+});
+
+describe("esCatalogoElectronico", () => {
+  it("código CE- (cualquier caso) → verdadero", () => {
+    expect(esCatalogoElectronico("CE-20260002969199-2455")).toBe(true);
+    expect(esCatalogoElectronico("ce-1")).toBe(true);
+    expect(esCatalogoElectronico("  Ce-2026-1  ")).toBe(true);
+    expect(esCatalogoElectronico("ocds-5wno2w-CE-2026-1")).toBe(true);
+  });
+
+  it("tipo catálogo electrónico (con tilde) → verdadero", () => {
+    expect(esCatalogoElectronico("OCDS-1", "Catálogo electrónico - Compra directa")).toBe(true);
+    expect(esCatalogoElectronico(null, "catalogo electronico")).toBe(true);
+  });
+
+  it("otros códigos/tipos y nulos → falso", () => {
+    expect(esCatalogoElectronico("SIE-X")).toBe(false);
+    expect(esCatalogoElectronico("SIE-HGLPS-2026-020", "Licitación")).toBe(false);
+    expect(esCatalogoElectronico(null)).toBe(false);
+    expect(esCatalogoElectronico(undefined, undefined)).toBe(false);
+    expect(esCatalogoElectronico("")).toBe(false);
+    expect(esCatalogoElectronico("  ", "  ")).toBe(false);
+  });
+
+  it("TIPOS_DIRECTOS trae los 4 tipos de vía directa exactos, sin catálogo", () => {
+    expect(TIPOS_DIRECTOS).toHaveLength(4);
+    expect(TIPOS_DIRECTOS).toContain("Contratacion directa");
+    expect(TIPOS_DIRECTOS).toContain("Bienes y Servicios únicos");
+    expect(TIPOS_DIRECTOS.some((t) => t.includes("Catálogo"))).toBe(false);
+    for (const t of TIPOS_DIRECTOS) expect(TIPOS_PROCESO).toContain(t);
   });
 });
 

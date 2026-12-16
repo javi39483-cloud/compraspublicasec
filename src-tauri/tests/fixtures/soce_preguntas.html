@@ -1,0 +1,246 @@
+
+
+
+
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head>
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8" />
+<title>Preguntas</title>
+<link href='../css/formulario.css' rel='stylesheet' type='text/css'>
+<link href='../css/bordes.css' rel='stylesheet' type='text/css'>
+<link rel="stylesheet" type="text/css" href="../js/ddtabmenufiles/ddtabmenu.css"/>
+<link href='../css/estiloBoton.css' rel='stylesheet' type='text/css'>
+<script src="../js/lib/prototype.js" language="javascript" type="text/javascript"><!--// http://prototype.conio.net/     //--></script>
+<script language="javascript" type="text/javascript" src="../js/util/arreglos.js"></script>
+<script language="javascript" type="text/javascript" src="../js/util/presentacionjs.js"></script>
+<script language="javascript" type="text/javascript" src="../js/formulario/actividades.js"></script>
+<script language="javascript">
+    function agregar(soli)
+    {
+        //variable='';
+        if(confirm('Usted se responsabiliza de la información registrada, la veracidad y coherencia de la misma. En consecuencia, una vez que formule una pregunta, su identidad será revelada al final de este procedimiento de contratación. ¿Desea Continuar?'))
+                location.href='agregarPregunta.cpe?id='+soli;
+    }
+</script>
+<style type="text/css">
+<!--
+.Estilo4 {
+	font-size: 16px;
+	font-weight: bold;
+}
+.Estilo5 {font-size: 1px}
+-->
+</style>
+</head>
+ <body class="cuerpo" bgcolor="f5f5f8">
+ <link href="/ProcesoContratacion/app/webroot/compras/img/favicon.ico" rel="shortcut icon" type="image/x-icon" />
+<script type="text/javascript" src="/ProcesoContratacion/app/webroot/compras/js/menu.js.php?animated=Fx.Transitions.Bounce.easeOut"></script>
+<link href='/ProcesoContratacion/app/webroot/compras/css/estilos.css' rel='stylesheet' type='text/css'>
+<link href='/ProcesoContratacion/app/webroot/compras/css/estilos_print.css' rel='stylesheet' type='text/css' media="print">
+<link href='/ProcesoContratacion/app/webroot/compras/css/formulario.css' rel='stylesheet' type='text/css'>
+<link href='/ProcesoContratacion/app/webroot/compras/css/menuBotones.css' rel='stylesheet' type='text/css'>
+<link href='/ProcesoContratacion/app/webroot/compras/css/login.css' rel='stylesheet' type='text/css' />
+<link href='../css/estiloBoton.css' rel='stylesheet' type='text/css'>
+<link rel="stylesheet" href="../css/cookieconsent.min.css">
+<!--[if IE]>
+<link href='../css/estilosIE.css' rel='stylesheet' type='text/css'>
+<![endif]-->
+<script type="text/javascript" src="/ProcesoContratacion/app/webroot/compras/js/lib/prototype.js"></script>
+<script type="text/javascript" src="/ProcesoContratacion/app/webroot/compras/js/util/reloj.js"></script>
+<script type="text/javascript" src="/ProcesoContratacion/app/webroot/compras/js/lib/overlib.js"></script>
+<script type="text/javascript" src="/ProcesoContratacion/app/webroot/compras/js/util/sweetalert.min.js"></script>
+<script type="text/javascript" src="/ProcesoContratacion/app/webroot/compras/js/indexV1_2.js?1797388413">
+
+</script>
+<script language="JavaScript" type="text/javascript">
+    /*****INICIO eliminacion de sesiones caundo se cierra la ventana del navegador***************************************************************/
+    /*Navegadores probados: Internet Explorer, Firefox
+     **/
+    function HandleOnCloseWindow() {
+        //   document.location='/ProcesoContratacion/app/webroot/compras/exe/logout_exe.php?CERRAR=SI';
+    }
+    window.onbeforeunloads = HandleOnCloseWindow;
+    /*****FIN eliminacion de sesiones caundo se cierra la ventana del navegador***************************************************************/
+    function HandleOnClose() {
+        document.location = '/ProcesoContratacion/app/webroot/compras/exe/logout_exe.php';
+    }
+    function HandleOnHome(tipo) {
+        if (tipo == "Empresa") {//vERIFIACR ESTO, PUES LOS PROVEEDORES QUE NO ESTAN ACTIVADOS NO PUEDEN VER ESTA PAGINA
+            document.location = '/ProcesoContratacion/app/webroot/compras/invitaciones/ReporteInvitacionesProveedor10Recientes.php';
+        } else if (tipo == "Entidad") {
+            document.location = '/ProcesoContratacion/app/webroot/compras/Empresa/home.php';
+        }
+    }
+    Object.extend(document, {
+        isDocReady: false,
+        isDocLoaded: false,
+        ready: function (fn) {
+            Event.observe(document, "doc:ready", fn);
+        },
+        load: function (fn) {
+            Event.observe(document, "doc:loaded", fn);
+        }
+    });
+    Event.observe(document, "dom:loaded", function () {
+        Event.fire(document, "doc:ready");
+        document.isDocReady = true;
+        if (document.isDocLoaded)
+            Event.fire(document, "doc:loaded");
+    });
+    Event.observe(window, "load", function () {
+        document.isDocLoaded = true;
+        if (!document.isDocReady)
+            return;
+        Event.fire(document, "doc:loaded");
+    });
+</script>
+<style>
+    #loading {
+        position: fixed;
+        overflow-y: scroll;
+        width: 100%;
+        height: 100%;
+        top:0;
+        left:0;
+        z-index:10000;
+        background-color:RGBA(33, 33, 33,0.5); 
+        background:RGBA(33, 33, 33,0.5) url('../img/cargandolog.gif') center center no-repeat;
+    }
+</style>
+<!-- script para bloqueo de boton derecho -->
+<script language="Javascript">
+//document.oncontextmenu = function(){return false}
+</script>
+
+<div class="fondoNormal" align="center" id="contenedor" width="100%" >
+    <div id="header" >
+        <div class="main">
+            <h1><!-- <span style="color: red"> Capacitaci&oacute;n | </span>-->
+                Sistema Oficial de Contrataci&oacute;n P&uacute;blica
+            </h1>
+        </div>
+    </div>
+    <div id="top2">
+        <div class="main">
+            <ul id="fecha-hora">
+                <li><div id='divReloj' align=center></div></li>
+            </ul>
+            <ul id="user-data">
+                <li><span><a href='//www.compraspublicas.gob.ec/ProcesoContratacion/compras/' class=opciones >[ Ingresar al Sistema ]</a> </span></li>             </ul>
+        </div>
+    </div>
+    <div id="top">
+        <div class="main">
+
+<link href='/ProcesoContratacion/app/webroot/compras/css/estiloMenu2.css' rel='stylesheet' type='text/css'>
+
+				<div style="clear: both;"></div>
+								<div id="tpmenu">
+							<div class="moduletable">
+<div id="tp-mainnavwrap"><div id="tp-mainnav" class="clearfix">
+<ul class="clearfix" id="tp-cssmenu">
+</ul>
+</div></div>		</div>
+						</div>
+                                <div class="colorful"></div>
+
+
+        </div>
+    </div>
+    <div class="tituloFondoClaro" align="left"> &raquo;Preguntas </div>
+    <!--</body>-->
+        <script language ="javascript">
+            //servertimestring= '';   //Carga la hora del servidor con la que va a iniciar el reloj
+            //new showLocalTime("divReloj", 0, "larga");
+            servertimestring = new Date(2026,12-1,15,21,33,33);
+            sigueNad(servertimestring, 'divReloj');
+        </script>
+        <div class="barrita"><div class="central">
+        <!--MANTIS 5193 5917-->
+
+               <div id="alertInicial"  role="dialog" aria-live="polite" aria-label="cookieconsent" aria-describedby="cookieconsent:desc"
+             class="cc-window cc-banner cc-type-info cc-theme-classic cc-bottom cc-color-override--456145346 " style="display:none;">
+             <div class="row" style="height:auto; width:auto;  ">
+                <div class="col-sm-6" style="height:auto; width:auto; float:left;  "> 
+                <span id="cookieconsent:desc" class="cc-message "><br><br>En cumplimiento de lo dispuesto en
+            el <a href="https://www.gobiernoelectronico.gob.ec/wp-content/uploads/2019/07/Acuerdo-012-2019.pdf"
+                  class="cc-link" target="_blank"><b>Acuerdo No. 012-2019</b></a>, emitido por el Ministerio de
+            Telecomunicaciones y de la Sociedad de la Información, comunicamos nuestra política para el tratamiento de
+            datos personales. Para continuar navegando en este sitio debe aceptar los términos de la misma. <a
+                    aria-label="learn more about cookies" role="button" tabindex="0" class="cc-link"
+                    href="https://portal.compraspublicas.gob.ec/sercop/wp-content/uploads/2019/11/Politica_para_tratamiento_datos_personales.pdf"
+                    rel="noopener noreferrer nofollow" target="_blank"><b>Política para el tratamiento de datos
+                personales</b></a></span>
+                </div>
+                <div class="col-sm-2" style="height:auto; width:auto; float:left; ">
+                    <br>
+                <button onclick="ocultarAlert();" aria-label="dismiss cookie message" role="button" tabindex="0"
+                   class="cc-btn cc-dismiss">Aceptar</button>
+                </div>
+            </div>    
+
+        </div>
+
+        <script type="text/javascript">
+
+            if (localStorage.getItem("mostrarAlert") == null){
+                document.getElementById('alertInicial').style.display = "block";
+            } else {
+                document.getElementById('alertInicial').style.display = "none";
+            }
+
+            function ocultarAlert() {
+                localStorage.setItem("mostrarAlert", "1");
+                document.getElementById('alertInicial').style.display = "none";
+            }
+
+        </script>
+
+         <table width=100% border=0><tr><td><div class=buttons><a href='../PC/informacionProcesoContratacion2.cpe?idSoliCompra=MzNY8H28bMTOdPo0hGdOoAk61XkBiI_wWFVQr08_MrI,'> <img src='../img/icon-back.png' />Regresar</a></div></td></tr></table><p>
+<table  width="100%" border="0" align="center" cellpadding="0" cellspacing="2">
+  <!--<tr>     <td width="99%"><p><strong>Código de Compra: </strong> </p>
+      <p><strong>Objeto del Proceso de Contratación:</strong> </p>
+    </td>
+  </tr> -->
+    <tr><td>
+    <BR><table width="100%" border="0" cellpadding="0" cellspacing="0" bordercolor="#C1CDCD" bgcolor="#FFFFFF" align="center" ><tr><td class="bordeArriba" colspan="2"><span class= "tituloAzulPq">Informaci&oacute;n del Proceso de Contrataci&oacute;n</span></td></tr><tr><td width="29%" class="bordeArriba"><span class="textoAzul12">CÓDIGO:</span></td><td width="71%" class="cuadroIngresoBA">SIE-CNT-005-2009-001</td></tr><tr><td class="bordeArriba"><span class="textoAzul12">OBJETO DEL PROCESO:</span></td><td class="cuadroIngresoBA">ADQUISICIÓN DE CPE´S G.SHDSL PARA LA CORPORACION NACIONAL DE TELECOMUNICACIONES</td></tr><tr><td class="bordeArriba"><span class="textoAzul12">DESCRIPCIÓN:</span></td><td class="cuadroIngresoBA">ADQUISICIÓN DE CPE´S G.SHDSL PARA LA CORPORACION NACIONAL DE TELECOMUNICACIONES </td></tr><tr><td class="bordeArriba" colspan="2">&nbsp;</td></tr></table>    </td></tr>
+    <tr>    <td >&nbsp; </td>  </tr>
+  <!--<tr>
+    <td height="36" class="fondoCelesteTitulo Estilo4">Preguntas</td>
+  </tr>-->
+  
+  <tr>
+      <table width="100%" height="209" border="0" class="bordeCompleto">
+      <tr>
+          <center><span class='Estilo1'><b>1 </span></b><a href='pregunta.cpe?id=2pgwOpc7gwIQZnvhtWQgzmiB2Re9grkoEAC2Mh76MRg,&pagina=2 '>2</a> <a href='pregunta.cpe?id=Z2hzmDRAP0PBgtX7s2ABf-CMT4A-8JUteJw1KayedZg,&pagina=3 '>3</a> <a href='pregunta.cpe?id=cyB880TiwglLh4VJdh7MlA9BwrgqaIqNYUEYBrc9Mxg,&pagina=4 '>4</a> <a href='pregunta.cpe?id=hus38YPOfeqZPapWeieAfVxD4ImL1Zn7SpcAlcBjlXE,&pagina=2'> <img src='../img/flecha_derecha.png' width='22' height='22' border='0' /></a></center>        </tr>
+        <tr>
+                    <td class="cuerpo" bgcolor="#ebeff8"><p><span class="marcaRoja">Pregunta 1</span></p>
+              <p><span class="tituloAzulPq">Pregunta / Aclaraci&oacute;n :</span>
+                  ACLARACION<br>              </p>
+            <p><span class="tituloAzulPq">Respuesta / Aclaraci&oacute;n :</span>:
+              ESTIMADOS SEÑORES POR UN ERROR EN LA CARGA INICIAL NO SE ADJUNTO EL ARCHIVO DE LOS PLIEGOS, EL CUAL
+SE ANEXA A LA PRESENTE ACLARACIÓN<br>            </p>
+            <p> <span class="tituloAzulPq">Fecha Pregunta </span>:
+                2009-02-28 10:03:32<br>            </p>
+              
+            <p> <span class="tituloAzulPq">Archivo(s) Relacionado(s) :</span> </p>
+              <a href='bajarArchivo.cpe?Archivo=eLD9-T3dfUmZmYWPTf0KBOT-t1NcCHN9kF57N9qjCE4,'>Pliegos 005.pdf</a>(PLIEGOS.)    </td>
+
+          <!--        <td class="cuerpo"></td> -->
+                  </tr>
+        <tr>
+                    <td class="cuerpo" bgcolor="#FFFFF"><p><span class="marcaRoja">Pregunta 2</span></p>
+              <p><span class="tituloAzulPq">Pregunta / Aclaraci&oacute;n :</span>
+                  Solicitamos de favor proporcionar los pliegos en formato word (.doc) para poder manejar la<br>información de la misma con el objeto de poder preparar la oferta.<br>              </p>
+            <p><span class="tituloAzulPq">Respuesta / Aclaraci&oacute;n :</span>:
+              No se acepta la solicitud del oferente<br>            </p>
+            <p> <span class="tituloAzulPq">Fecha Pregunta </span>:
+                2009-03-01 04:56:10<br>            </p>
+              
+            <p> <span class="tituloAzulPq">Archivo(s) Relacionado(s) :</span> </p>
+                </td>
+
+          <!--        <td class="cuerpo"></td> -->
+                  </tr>
+        

@@ -131,6 +131,11 @@ impl ProcesoResumen {
 /// Ítem de un proceso (línea del detalle).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItemProceso {
+    /// `items[].id` OCDS si lo trae (clave de cruce pliego↔contrato).
+    /// `#[serde(default)]`: los JSON cacheados antes de este campo siguen
+    /// deserializando.
+    #[serde(default)]
+    pub id: Option<String>,
     pub codigo_cpc: Option<String>,
     pub descripcion: Option<String>,
     pub cantidad: Option<f64>,
@@ -150,6 +155,16 @@ pub struct ParticipanteProceso {
     pub canton: Option<String>,
 }
 
+/// Factura de un contrato (`contracts[].invoices[]` OCDS).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FacturaProceso {
+    pub id: Option<String>,
+    pub monto: Option<f64>,
+    pub fecha: Option<String>,
+    /// Estado OCDS crudo (`status`); la UI lo muestra tal cual.
+    pub estado: Option<String>,
+}
+
 /// Contrato de un proceso (`contracts[]` OCDS).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContratoProceso {
@@ -161,6 +176,13 @@ pub struct ContratoProceso {
     pub inicio: Option<String>,
     pub fin: Option<String>,
     pub duracion_dias: Option<i64>,
+    /// Ítems del contrato (`contracts[].items[]`), si los trae.
+    /// `#[serde(default)]` por JSON cacheados previos a este campo.
+    #[serde(default)]
+    pub items: Vec<ItemProceso>,
+    /// Facturas del contrato (`contracts[].invoices[]`).
+    #[serde(default)]
+    pub facturas: Vec<FacturaProceso>,
 }
 
 /// Detalle completo de un proceso (`record`).
@@ -250,6 +272,12 @@ pub struct ProcesoDetalle {
     #[serde(default)]
     pub contratos: Vec<ContratoProceso>,
     pub items: Vec<ItemProceso>,
+    /// Ítems adjudicados (`awards[].items[]`) SIEMPRE que existan (vacío
+    /// si no hay adjudicaciones), aunque `items` prefiera los del tender:
+    /// es el lado «comprado» de la comparación de precios.
+    /// `#[serde(default)]` por JSON cacheados previos a este campo.
+    #[serde(default)]
+    pub items_adjudicados: Vec<ItemProceso>,
     pub documentos: Vec<DocumentoProceso>,
 }
 
@@ -937,12 +965,35 @@ fn item_desde(item: &Value) -> ItemProceso {
         })
         .or_else(|| numero_no_negativo(item.get("precio_unitario")));
     ItemProceso {
+        id: texto_recortado(item.get("id")),
         codigo_cpc,
         descripcion: texto(item.get("description")).or_else(|| texto(item.get("descripcion"))),
         cantidad: numero_no_negativo(item.get("quantity"))
             .or_else(|| numero_no_negativo(item.get("cantidad"))),
         precio_unitario,
     }
+}
+
+/// Ítems de un dueño cualquiera con arreglo `items[]` (tender, cada
+/// award o cada contrato comparten el mismo parser por ítem).
+fn items_de(owner: &Value) -> Vec<ItemProceso> {
+    owner
+        .get("items")
+        .and_then(|v| v.as_array())
+        .map(|its| its.iter().map(item_desde).collect())
+        .unwrap_or_default()
+}
+
+/// Ítems adjudicados: TODOS los `awards[].items[]` (vacío si no hay
+/// adjudicaciones), sin importar la preferencia de `items_desde`.
+fn items_adjudicados_desde(release: &Value) -> Vec<ItemProceso> {
+    let mut items = Vec::new();
+    if let Some(awards) = release.get("awards").and_then(|v| v.as_array()) {
+        for award in awards {
+            items.extend(items_de(award));
+        }
+    }
+    items
 }
 
 fn items_desde(release: &Value) -> Vec<ItemProceso> {
@@ -952,21 +1003,12 @@ fn items_desde(release: &Value) -> Vec<ItemProceso> {
     // ítems se cae a los ítems de las adjudicaciones (forma del catálogo
     // electrónico en la fixture).
     if let Some(tender) = release.get("tender") {
-        if let Some(its) = tender.get("items").and_then(|v| v.as_array()) {
-            if !its.is_empty() {
-                return its.iter().map(item_desde).collect();
-            }
+        let del_tender = items_de(tender);
+        if !del_tender.is_empty() {
+            return del_tender;
         }
     }
-    let mut items = Vec::new();
-    if let Some(awards) = release.get("awards").and_then(|v| v.as_array()) {
-        for award in awards {
-            if let Some(its) = award.get("items").and_then(|v| v.as_array()) {
-                items.extend(its.iter().map(item_desde));
-            }
-        }
-    }
-    items
+    items_adjudicados_desde(release)
 }
 
 /// Roles OCDS de una entrada de `parties[]` (strings no vacíos).
@@ -1100,6 +1142,31 @@ fn participantes_desde(release: &Value) -> Vec<ParticipanteProceso> {
     salida
 }
 
+/// Facturas de un contrato (`invoices[]`): monto desde
+/// `amount.amount` (con respaldo en `amount` plano). Se conservan las
+/// entradas con monto o con id; las que no traen ninguna de las dos cosas
+/// se descartan (no aportan a la comparación ni se pueden citar).
+fn facturas_desde(contrato: &Value) -> Vec<FacturaProceso> {
+    let mut salida = Vec::new();
+    if let Some(invoices) = contrato.get("invoices").and_then(|v| v.as_array()) {
+        for f in invoices {
+            let monto = numero_en_no_negativo(f, &["amount", "amount"])
+                .or_else(|| numero_no_negativo(f.get("amount")));
+            let id = texto_recortado(f.get("id"));
+            if monto.is_none() && id.is_none() {
+                continue;
+            }
+            salida.push(FacturaProceso {
+                id,
+                monto,
+                fecha: texto_recortado(f.get("date")),
+                estado: texto_recortado(f.get("status")),
+            });
+        }
+    }
+    salida
+}
+
 /// Contratos desde `contracts[]` (montos/periodos tolerantes).
 fn contratos_desde(release: &Value) -> Vec<ContratoProceso> {
     let mut salida = Vec::new();
@@ -1114,6 +1181,8 @@ fn contratos_desde(release: &Value) -> Vec<ContratoProceso> {
                 fin: texto_en(c, &["period", "endDate"]),
                 duracion_dias: numero_en_no_negativo(c, &["period", "durationInDays"])
                     .map(|n| n as i64),
+                items: items_de(c),
+                facturas: facturas_desde(c),
             });
         }
     }
@@ -1314,6 +1383,7 @@ fn parsear_detalle(cuerpo: &str, ocid_pedido: &str) -> Result<ProcesoDetalle, Er
         participantes: participantes_desde(release),
         contratos: contratos_desde(release),
         items: items_desde(release),
+        items_adjudicados: items_adjudicados_desde(release),
         documentos: documentos_desde(release),
     })
 }
@@ -1875,6 +1945,13 @@ mod tests {
         assert_eq!(it.descripcion.as_deref(), Some("Sunitinib"));
         assert_eq!(it.cantidad, Some(1120.0));
         assert_eq!(it.precio_unitario, Some(92.61));
+        // Sin tender.items: items == items_adjudicados (fuente awards).
+        assert_eq!(d.items_adjudicados.len(), 1);
+        assert_eq!(d.items_adjudicados, d.items);
+        assert_eq!(d.items_adjudicados[0].id.as_deref(), Some("7190-PE-C"));
+        // El contrato de la fixture no trae items ni facturas.
+        assert!(d.contratos[0].items.is_empty());
+        assert!(d.contratos[0].facturas.is_empty());
         assert_eq!(hits(&server).await, 1);
 
         // Segunda llamada: caché fresca, sin nuevo hit, con guardada_en.
@@ -1909,6 +1986,7 @@ mod tests {
                     "tenderPeriod": {"startDate": "2026-01-05T10:00:00-05:00", "endDate": "2026-01-20T10:00:00-05:00"},
                     "enquiryPeriod": {"startDate": "2026-01-05T10:00:00-05:00", "endDate": "2026-01-07T10:00:00-05:00"},
                     "items": [{
+                        "id": "1",
                         "description": "Ítem del tender",
                         "quantity": 2,
                         "classification": {"id": "853400421", "scheme": "CPC"},
@@ -1920,7 +1998,7 @@ mod tests {
                         "date": "2026-01-29T10:28:11-05:00",
                         "value": {"amount": 42000},
                         "suppliers": [{"id": "EC-RUC-1204111304001-373450", "name": "PROVEEDOR UNO"}],
-                        "items": [{"description": "Ítem de adjudicación", "quantity": 9, "classification": {"id": "999"}, "unit": {"value": {"amount": 1}}}]
+                        "items": [{"id": "1", "description": "Ítem de adjudicación", "quantity": 9, "classification": {"id": "999"}, "unit": {"value": {"amount": 90}}}]
                     },
                     {
                         "value": {"amount": 8000},
@@ -1958,7 +2036,13 @@ mod tests {
                     "id": "2297830-SIE-X", "status": "terminated",
                     "value": {"amount": 42000},
                     "dateSigned": "2026-02-23T00:00:00-05:00",
-                    "period": {"startDate": "2026-02-23T00:00:00-05:00", "endDate": "2027-02-18T00:00:00-05:00", "durationInDays": 360}
+                    "period": {"startDate": "2026-02-23T00:00:00-05:00", "endDate": "2027-02-18T00:00:00-05:00", "durationInDays": 360},
+                    "items": [{"id": "1", "description": "Ítem del tender", "quantity": 2, "classification": {"id": "853400421"}, "unit": {"value": {"amount": 90}}}],
+                    "invoices": [
+                        {"id": "F1", "amount": {"amount": 180, "currency": "USD"}, "date": "2026-03-01T00:00:00-05:00", "status": "paid"},
+                        {"date": "2026-03-02T00:00:00-05:00"},
+                        {"amount": {"amount": 50}}
+                    ]
                 }]
             }]
         });
@@ -2029,6 +2113,31 @@ mod tests {
         assert_eq!(c.inicio.as_deref(), Some("2026-02-23T00:00:00-05:00"));
         assert_eq!(c.fin.as_deref(), Some("2027-02-18T00:00:00-05:00"));
         assert_eq!(c.duracion_dias, Some(360));
+
+        // Comparación de precios: ids en los tres lados y facturas.
+        assert_eq!(d.items[0].id.as_deref(), Some("1"));
+        assert_eq!(d.items_adjudicados.len(), 1);
+        assert_eq!(d.items_adjudicados[0].id.as_deref(), Some("1"));
+        assert_eq!(
+            d.items_adjudicados[0].descripcion.as_deref(),
+            Some("Ítem de adjudicación")
+        );
+        assert_eq!(d.items_adjudicados[0].precio_unitario, Some(90.0));
+        assert_eq!(c.items.len(), 1);
+        assert_eq!(c.items[0].id.as_deref(), Some("1"));
+        assert_eq!(c.items[0].cantidad, Some(2.0));
+        assert_eq!(c.items[0].precio_unitario, Some(90.0));
+        // Facturas: F1 completa y la de solo monto; la sin monto ni id se salta.
+        assert_eq!(c.facturas.len(), 2);
+        assert_eq!(c.facturas[0].id.as_deref(), Some("F1"));
+        assert_eq!(c.facturas[0].monto, Some(180.0));
+        assert_eq!(
+            c.facturas[0].fecha.as_deref(),
+            Some("2026-03-01T00:00:00-05:00")
+        );
+        assert_eq!(c.facturas[0].estado.as_deref(), Some("paid"));
+        assert_eq!(c.facturas[1].id, None);
+        assert_eq!(c.facturas[1].monto, Some(50.0));
     }
 
     #[test]

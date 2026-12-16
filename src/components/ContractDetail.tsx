@@ -2,17 +2,21 @@ import { useEffect, useRef, useState } from "react";
 import {
   aCommandError,
   abrirEnlace,
+  analizarPliego,
   createCard,
   documentosProceso,
   getProcess,
+  preguntasRespuestas,
   SOCE_INGRESO,
   urlProcesoEnPortal,
   urlSercopInfo,
   urlSercopPreguntas,
   urlSercopTab,
 } from "../lib/api";
+import { compararPrecios, paginarEntradas } from "../lib/searchFilters";
 import {
   codigoProcesoVisible,
+  esCatalogoElectronico,
   etiquetaCategoria,
   etiquetaEstadoContrato,
   etiquetaMetodo,
@@ -24,12 +28,16 @@ import {
   formatearUSD,
 } from "../lib/format";
 import type {
+  AnalisisIA,
   CommandError,
   DocumentoSorce,
+  ItemProceso,
+  PreguntaRespuesta,
   ProcesoResumen,
   RecordOutcome,
 } from "../lib/types";
-import { CLASE_BOTON_SECUNDARIO } from "./clases";
+import { AnalisisPanel } from "./AnalisisPanel";
+import { CLASE_BOTON_PRIMARIO, CLASE_BOTON_SECUNDARIO } from "./clases";
 import { StateBanner } from "./StateBanner";
 
 interface ContractDetailProps {
@@ -98,6 +106,17 @@ export function ContractDetail({
   const [docsSorce, setDocsSorce] = useState<DocumentoSorce[] | null>(null);
   const [cargandoDocsSorce, setCargandoDocsSorce] = useState(false);
   const [errorDocsSorce, setErrorDocsSorce] = useState<string | null>(null);
+  // Preguntas/respuestas públicas del SOCE (null = aún no cargadas para
+  // este proceso), paginadas de 5 en 5 en la ficha.
+  const [preguntas, setPreguntas] = useState<PreguntaRespuesta[] | null>(null);
+  const [cargandoPreguntas, setCargandoPreguntas] = useState(false);
+  const [errorPreguntas, setErrorPreguntas] = useState<string | null>(null);
+  const [paginaPreguntas, setPaginaPreguntas] = useState(1);
+  // Análisis del pliego completo (documentos SOCE recién descargados):
+  // resultado efímero, no se persiste como análisis de un documento local.
+  const [analizandoPliego, setAnalizandoPliego] = useState(false);
+  const [analisisPliego, setAnalisisPliego] = useState<AnalisisIA | null>(null);
+  const [errorPliego, setErrorPliego] = useState<CommandError | null>(null);
   const [abriendoPortal, setAbriendoPortal] = useState(false);
   const [abriendoDocUrl, setAbriendoDocUrl] = useState<string | null>(null);
   // Espejo del ocid visible, sincronizado en efecto: una continuación
@@ -120,6 +139,13 @@ export function ContractDetail({
     setDocsSorce(null);
     setCargandoDocsSorce(false);
     setErrorDocsSorce(null);
+    setPreguntas(null);
+    setCargandoPreguntas(false);
+    setErrorPreguntas(null);
+    setPaginaPreguntas(1);
+    setAnalizandoPliego(false);
+    setAnalisisPliego(null);
+    setErrorPliego(null);
     setAbriendoDocUrl(null);
     getProcess(proceso.ocid)
       .then((out) => {
@@ -144,6 +170,13 @@ export function ContractDetail({
 
   const detalle = outcome?.detalle ?? null;
   const codigoProceso = detalle?.codigo_proceso ?? null;
+  // Código TAL COMO SE MUESTRA (sin el sufijo interno de solicompra de
+  // ≥6 dígitos, vía `codigoProcesoVisible`); el código crudo sigue
+  // alimentando la derivación SOCE (`codigoSercop`) sin cambios.
+  const codigoMostrado =
+    codigoProceso !== null && codigoProceso.trim() !== ""
+      ? codigoProcesoVisible(codigoProceso)
+      : codigoProcesoVisible(proceso.ocid);
   const yaGuardado = guardados.has(proceso.ocid);
 
   // Documentos anexos públicos del SOCE: se piden con el código del
@@ -152,6 +185,19 @@ export function ContractDetail({
   useEffect(() => {
     if (detalle === null) return;
     const codigo = detalle.codigo_proceso ?? codigoProcesoVisible(proceso.ocid);
+    // Catálogo electrónico: jamás se piden anexos al SOCE (no existen
+    // como pestaña); la sección Documentos muestra el aviso textual.
+    if (
+      esCatalogoElectronico(
+        detalle.codigo_proceso ?? proceso.ocid,
+        detalle.tipo_proceso ?? proceso.tipo_proceso,
+      )
+    ) {
+      setDocsSorce([]);
+      setErrorDocsSorce(null);
+      setCargandoDocsSorce(false);
+      return;
+    }
     let cancelado = false;
     setDocsSorce(null);
     setErrorDocsSorce(null);
@@ -169,6 +215,51 @@ export function ContractDetail({
           "No se pudieron listar los documentos del SOCE ahora (puede requerir sesión). Ábrelos con el botón inferior.",
         );
         setCargandoDocsSorce(false);
+      });
+    return () => {
+      cancelado = true;
+    };
+  }, [detalle, proceso.ocid]);
+
+  // Preguntas/respuestas públicas del SOCE: mismo disparador que los
+  // documentos anexos (detalle ya cargado); el backend agrega todas las
+  // páginas tokenizadas del SOCE y aquí solo se pagina de 5 en 5.
+  useEffect(() => {
+    if (detalle === null) return;
+    const codigo = detalle.codigo_proceso ?? codigoProcesoVisible(proceso.ocid);
+    // Catálogo electrónico: no hay preguntas en el SOCE para estos códigos.
+    if (
+      esCatalogoElectronico(
+        detalle.codigo_proceso ?? proceso.ocid,
+        detalle.tipo_proceso ?? proceso.tipo_proceso,
+      )
+    ) {
+      setPreguntas([]);
+      setErrorPreguntas(null);
+      setCargandoPreguntas(false);
+      return;
+    }
+    let cancelado = false;
+    setPreguntas(null);
+    setErrorPreguntas(null);
+    setPaginaPreguntas(1);
+    setCargandoPreguntas(true);
+    preguntasRespuestas(codigo)
+      .then((lista) => {
+        if (cancelado) return;
+        setPreguntas(lista);
+        setCargandoPreguntas(false);
+      })
+      .catch((e: unknown) => {
+        if (cancelado) return;
+        setPreguntas(null);
+        setErrorPreguntas(
+          aCommandError(
+            e,
+            "No se pudieron cargar las preguntas del SOCE ahora. Ábrelas con el botón inferior.",
+          ).mensaje,
+        );
+        setCargandoPreguntas(false);
       });
     return () => {
       cancelado = true;
@@ -264,6 +355,37 @@ export function ContractDetail({
   // derivado del OCID mientras el detalle aún no llega).
   const codigoSercop =
     detalle?.codigo_proceso ?? codigoProcesoVisible(proceso.ocid);
+  // Catálogo electrónico (`CE-…`): no tiene procesos/pestañas en el SOCE;
+  // su ficha se reduce a los datos abiertos (sin botones SOCE, sin
+  // cronograma de puja/preguntas ni documentos anexos del portal).
+  const esCatalogo = esCatalogoElectronico(
+    detalle?.codigo_proceso ?? proceso.ocid,
+    detalle?.tipo_proceso ?? proceso.tipo_proceso,
+  );
+
+  // Análisis del pliego completo: el backend descarga los anexos del
+  // SOCE, extrae su texto y lo analiza contra el registro oficial y la
+  // base legal local. Sin modelo elegido ⇒ el detectado en Ollama (o el
+  // resumen extractivo si no hay IA local).
+  async function analizarPliegoCompleto(): Promise<void> {
+    if (analizandoPliego) return;
+    setAnalizandoPliego(true);
+    setErrorPliego(null);
+    try {
+      const resultado = await analizarPliego(codigoSercop);
+      setAnalisisPliego(resultado);
+    } catch (e) {
+      setAnalisisPliego(null);
+      setErrorPliego(
+        aCommandError(
+          e,
+          "No se pudo analizar el pliego completo. Inténtalo de nuevo.",
+        ),
+      );
+    } finally {
+      setAnalizandoPliego(false);
+    }
+  }
   const montoPrincipal =
     detalle?.monto_adjudicado ?? detalle?.monto_usd ?? proceso.monto_usd;
   const estadoCrudo =
@@ -280,7 +402,7 @@ export function ContractDetail({
   const camposDatos: Campo[] = [
     {
       etiqueta: "Código del proceso",
-      valor: codigoProceso ?? codigoProcesoVisible(proceso.ocid),
+      valor: codigoMostrado,
     },
     {
       etiqueta: "Entidad",
@@ -385,6 +507,20 @@ export function ContractDetail({
     .sort((a, b) => a.ts - b.ts);
   const ahoraMs = Date.now();
   const indiceProximoHito = cronograma.findIndex((h) => h.ts > ahoraMs);
+  // Catálogo electrónico: solo fechas simples de datos abiertos (sin
+  // hitos de preguntas/puja del SOCE ni chip de próximo hito).
+  const fechasCatalogo: Campo[] = (
+    [
+      { etiqueta: "Publicación", iso: detalle?.fecha_publicacion },
+      { etiqueta: "Adjudicación", iso: detalle?.fecha_adjudicacion },
+      { etiqueta: "Firma de contrato", iso: detalle?.contratos?.[0]?.fecha_firma },
+    ] as { etiqueta: string; iso: string | null | undefined }[]
+  )
+    .filter(
+      (f): f is { etiqueta: string; iso: string } =>
+        f.iso != null && f.iso !== "" && !Number.isNaN(Date.parse(f.iso)),
+    )
+    .map((f) => ({ etiqueta: f.etiqueta, valor: formatearFecha(f.iso) }));
 
   // Reporte de precios (mini-línea): solo si hay monto adjudicado y TODOS
   // los ítems traen cantidad y precio unitario, con total referencial > 0.
@@ -403,6 +539,35 @@ export function ContractDetail({
     const pctTexto = `${pct >= 0 ? "+" : "-"}${Math.abs(pct).toFixed(1)}%`;
     return `Precio referencial total: ${formatearUSD(totalReferencial)} · Adjudicado: ${formatearUSD(adjudicado)} · Diferencia: ${pctTexto}`;
   })();
+
+  // Comparación de precios pliego↔contrato/facturas (ver `compararPrecios`):
+  // el lado derecho sale de los ítems del primer contrato o, si no trae,
+  // de los adjudicados. La sección solo se muestra con alguna fila con
+  // precio en ambos lados o con facturas; al mostrarla reemplaza la
+  // mini-línea `reportePrecios` (sin duplicar totales). Aplica también a
+  // catálogo electrónico (sale de los datos del payload, no del SOCE).
+  const itemsContratoComparacion: ItemProceso[] =
+    detalle?.contratos?.[0]?.items != null &&
+    detalle.contratos[0].items.length > 0
+      ? detalle.contratos[0].items
+      : (detalle?.items_adjudicados ?? []);
+  const comparacionPrecios =
+    detalle === null
+      ? { filas: [], total_pliego: null, total_contrato: null }
+      : compararPrecios(detalle.items, itemsContratoComparacion);
+  const facturasTodas = (detalle?.contratos ?? []).flatMap(
+    (c) => c.facturas ?? [],
+  );
+  const facturasConMonto = facturasTodas.filter(
+    (f) => f.monto !== null && f.monto !== undefined,
+  );
+  const hayFilasComparables = comparacionPrecios.filas.some(
+    (f) => f.precio_pliego !== null && f.precio_contrato !== null,
+  );
+  const mostrarComparacion =
+    detalle !== null && (hayFilasComparables || facturasTodas.length > 0);
+  const totalContratoLinea =
+    detalle?.contratos?.[0]?.monto ?? comparacionPrecios.total_contrato;
 
   const camposAdjudicacion: Campo[] = [
     ...(detalle?.proveedor_adjudicado != null &&
@@ -450,6 +615,13 @@ export function ContractDetail({
         );
   const cargandoSorce =
     cargandoDocsSorce || (docsSorce === null && errorDocsSorce === null);
+  const cargandoPreguntasVista =
+    cargandoPreguntas || (preguntas === null && errorPreguntas === null);
+  const paginaPreguntasVista = paginarEntradas(
+    preguntas ?? [],
+    paginaPreguntas,
+    5,
+  );
 
   // Botones de respaldo al SOCE (sesión): ingreso al portal y pestaña
   // pública de documentos anexos del proceso.
@@ -503,7 +675,7 @@ export function ContractDetail({
                 title={detalle?.ocid ?? proceso.ocid}
                 className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700"
               >
-                {codigoProceso ?? codigoProcesoVisible(proceso.ocid)}
+                {codigoMostrado}
               </span>
               <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
                 {etiquetaTipoProceso({
@@ -519,6 +691,11 @@ export function ContractDetail({
               {estadoCrudo !== null ? (
                 <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-800">
                   {estadoCrudo}
+                </span>
+              ) : null}
+              {esCatalogo ? (
+                <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900">
+                  Catálogo electrónico
                 </span>
               ) : null}
               {outcome?.obsoleto ? (
@@ -550,14 +727,16 @@ export function ContractDetail({
           >
             Abrir proceso en el portal
           </button>
-          <button
-            type="button"
-            disabled={abriendoPortal}
-            onClick={() => void abrirEnlaceSercop(urlSercopTab(codigoSercop))}
-            className={CLASE_BOTON_SECUNDARIO}
-          >
-            Ver en SERCOP
-          </button>
+          {!esCatalogo ? (
+            <button
+              type="button"
+              disabled={abriendoPortal}
+              onClick={() => void abrirEnlaceSercop(urlSercopTab(codigoSercop))}
+              className={CLASE_BOTON_SECUNDARIO}
+            >
+              Ver en SERCOP
+            </button>
+          ) : null}
           <button
             type="button"
             disabled={guardando || yaGuardado || detalle === null}
@@ -632,19 +811,37 @@ export function ContractDetail({
                   </div>
                 ))}
               </dl>
-              <button
-                type="button"
-                disabled={abriendoPortal}
-                onClick={() =>
-                  void abrirEnlaceSercop(urlSercopInfo(codigoSercop))
-                }
-                className={`${CLASE_BOTON_SECUNDARIO} mt-3`}
-              >
-                Ver datos del pliego en SERCOP
-              </button>
+              {!esCatalogo ? (
+                <button
+                  type="button"
+                  disabled={abriendoPortal}
+                  onClick={() =>
+                    void abrirEnlaceSercop(urlSercopInfo(codigoSercop))
+                  }
+                  className={`${CLASE_BOTON_SECUNDARIO} mt-3`}
+                >
+                  Ver datos del pliego en SERCOP
+                </button>
+              ) : null}
             </section>
 
-            {cronograma.length > 0 ? (
+            {esCatalogo ? (
+              fechasCatalogo.length > 0 ? (
+                <section aria-label="Fechas">
+                  <h3 className={CLASE_TITULO_SECCION}>Fechas</h3>
+                  <dl className="mt-3 grid gap-x-6 gap-y-3 sm:grid-cols-2">
+                    {fechasCatalogo.map((campo) => (
+                      <div key={campo.etiqueta}>
+                        <dt className={CLASE_ETIQUETA_CAMPO}>
+                          {campo.etiqueta}
+                        </dt>
+                        <dd className={CLASE_VALOR_CAMPO}>{campo.valor}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </section>
+              ) : null
+            ) : cronograma.length > 0 ? (
               <section aria-label="Cronograma">
                 <h3 className={CLASE_TITULO_SECCION}>Cronograma</h3>
                 <ol className="mt-3 flex flex-col">
@@ -702,6 +899,168 @@ export function ContractDetail({
               </section>
             ) : null}
 
+            {!esCatalogo ? (
+            <section aria-label="Preguntas y respuestas">
+              <h3 className={CLASE_TITULO_SECCION}>
+                Preguntas y respuestas
+              </h3>
+              {cargandoPreguntasVista ? (
+                <p aria-busy="true" className="mt-2 text-sm text-slate-600">
+                  Cargando preguntas del SOCE…
+                </p>
+              ) : errorPreguntas !== null ? (
+                <>
+                  <p className="mt-2 text-sm text-slate-600">
+                    {errorPreguntas}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={abriendoDocUrl === urlSercopPreguntas(codigoSercop)}
+                    onClick={() =>
+                      void abrirDocumento(urlSercopPreguntas(codigoSercop))
+                    }
+                    className={`${CLASE_BOTON_SECUNDARIO} mt-2`}
+                  >
+                    {abriendoDocUrl === urlSercopPreguntas(codigoSercop)
+                      ? "Abriendo…"
+                      : "Abrir preguntas en el SOCE"}
+                  </button>
+                </>
+              ) : preguntas !== null && preguntas.length === 0 ? (
+                <>
+                  <p className="mt-2 text-sm text-slate-600">
+                    Este proceso no tiene preguntas registradas en el SOCE
+                    todavía.
+                  </p>
+                  <button
+                    type="button"
+                    disabled={abriendoDocUrl === urlSercopPreguntas(codigoSercop)}
+                    onClick={() =>
+                      void abrirDocumento(urlSercopPreguntas(codigoSercop))
+                    }
+                    className={`${CLASE_BOTON_SECUNDARIO} mt-2`}
+                  >
+                    {abriendoDocUrl === urlSercopPreguntas(codigoSercop)
+                      ? "Abriendo…"
+                      : "Abrir preguntas en el SOCE"}
+                  </button>
+                </>
+              ) : preguntas !== null ? (
+                <>
+                  <ul className="mt-3 flex flex-col gap-3">
+                    {paginaPreguntasVista.segmento.map((pr, i) => {
+                      const numero =
+                        (paginaPreguntasVista.pagina_actual - 1) * 5 + i + 1;
+                      return (
+                        <li
+                          key={`${pr.fecha_pregunta ?? "sin-fecha"}-${numero}-${pr.pregunta.slice(0, 24)}`}
+                          className="rounded-lg border border-slate-200 bg-slate-50 p-3"
+                        >
+                          <div className="flex flex-wrap items-baseline justify-between gap-2">
+                            <span className="text-sm font-semibold text-slate-900">
+                              Pregunta {numero}
+                            </span>
+                            {pr.fecha_pregunta != null &&
+                            pr.fecha_pregunta !== "" ? (
+                              <span className="text-xs text-slate-500">
+                                {formatearFechaHoraCorta(pr.fecha_pregunta)}
+                              </span>
+                            ) : null}
+                          </div>
+                          <p className="mt-1 text-sm break-words whitespace-pre-line text-slate-800">
+                            {pr.pregunta}
+                          </p>
+                          <p className="mt-3 text-xs font-semibold tracking-wide text-slate-500 uppercase">
+                            Respuesta
+                          </p>
+                          {pr.respuesta != null && pr.respuesta !== "" ? (
+                            <p className="mt-1 text-sm break-words whitespace-pre-line text-slate-800">
+                              {pr.respuesta}
+                            </p>
+                          ) : (
+                            <p className="mt-1 text-sm text-slate-500 italic">
+                              Sin respuesta todavía
+                            </p>
+                          )}
+                          {pr.fecha_respuesta != null &&
+                          pr.fecha_respuesta !== "" ? (
+                            <p className="mt-1 text-xs text-slate-500">
+                              Respondida:{" "}
+                              {formatearFechaHoraCorta(pr.fecha_respuesta)}
+                            </p>
+                          ) : null}
+                          {pr.archivos.length > 0 ? (
+                            <div className="mt-2 flex flex-wrap gap-2">
+                              {pr.archivos.map((ar) => (
+                                <span
+                                  key={`${ar.nombre}-${ar.url ?? "sin-url"}`}
+                                  className="inline-flex items-center gap-2 rounded-full bg-white px-2.5 py-1 text-xs text-slate-700 ring-1 ring-slate-200"
+                                >
+                                  <span className="max-w-64 truncate">
+                                    {ar.nombre}
+                                  </span>
+                                  {ar.url != null && ar.url !== "" ? (
+                                    <button
+                                      type="button"
+                                      disabled={abriendoDocUrl === ar.url}
+                                      onClick={() =>
+                                        void abrirDocumento(ar.url as string)
+                                      }
+                                      className="font-semibold text-emerald-800 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                                    >
+                                      {abriendoDocUrl === ar.url
+                                        ? "Abriendo…"
+                                        : "Descargar"}
+                                    </button>
+                                  ) : null}
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  {paginaPreguntasVista.total_paginas > 1 ? (
+                    <div className="mt-3 flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={paginaPreguntasVista.pagina_actual <= 1}
+                        onClick={() =>
+                          setPaginaPreguntas(
+                            paginaPreguntasVista.pagina_actual - 1,
+                          )
+                        }
+                        className={CLASE_BOTON_SECUNDARIO}
+                      >
+                        Anterior
+                      </button>
+                      <span className="text-sm text-slate-700">
+                        Página {paginaPreguntasVista.pagina_actual} de{" "}
+                        {paginaPreguntasVista.total_paginas}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={
+                          paginaPreguntasVista.pagina_actual >=
+                          paginaPreguntasVista.total_paginas
+                        }
+                        onClick={() =>
+                          setPaginaPreguntas(
+                            paginaPreguntasVista.pagina_actual + 1,
+                          )
+                        }
+                        className={CLASE_BOTON_SECUNDARIO}
+                      >
+                        Siguiente
+                      </button>
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+            </section>
+            ) : null}
+
             {detalle.items.length > 0 ? (
               <section aria-label="Ítems del proceso">
                 <h3 className={CLASE_TITULO_SECCION}>Ítems del proceso</h3>
@@ -757,6 +1116,137 @@ export function ContractDetail({
               </section>
             ) : null}
 
+            {mostrarComparacion ? (
+              <section aria-label="Comparación de precios">
+                <h3 className={CLASE_TITULO_SECCION}>
+                  Comparación de precios
+                </h3>
+                {hayFilasComparables ? (
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr>
+                          <th scope="col" className={CLASE_TH}>
+                            Ítem
+                          </th>
+                          <th
+                            scope="col"
+                            className={`${CLASE_TH} text-right`}
+                          >
+                            Pliego
+                          </th>
+                          <th
+                            scope="col"
+                            className={`${CLASE_TH} text-right`}
+                          >
+                            Contrato
+                          </th>
+                          <th
+                            scope="col"
+                            className={`${CLASE_TH} pr-0 text-right`}
+                          >
+                            Diferencia
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {comparacionPrecios.filas.map((fila, i) => {
+                          const pctTexto =
+                            fila.diferencia_pct === null
+                              ? "—"
+                              : `${fila.diferencia_pct >= 0 ? "+" : "-"}${Math.abs(fila.diferencia_pct).toFixed(1)}%`;
+                          return (
+                            <tr
+                              key={`${fila.cpc ?? "item"}-${i}`}
+                              className="border-b border-slate-100 align-top"
+                            >
+                              <td className="py-1.5 pr-2 text-slate-900">
+                                <span className="block">
+                                  {fila.descripcion ?? "—"}
+                                </span>
+                                {fila.cpc !== null && fila.cpc !== "" ? (
+                                  <span className="block text-xs text-slate-500">
+                                    CPC {fila.cpc}
+                                  </span>
+                                ) : null}
+                              </td>
+                              <td className="py-1.5 pr-2 text-right whitespace-nowrap text-slate-700">
+                                {fila.subtotal_pliego !== null ? (
+                                  <span className="block">
+                                    {formatearUSD(fila.subtotal_pliego)}
+                                  </span>
+                                ) : null}
+                                <span className="block text-xs text-slate-500">
+                                  {fila.cantidad_pliego === null
+                                    ? "—"
+                                    : fila.cantidad_pliego.toLocaleString(
+                                        "en-US",
+                                      )}{" "}
+                                  × {formatearUSD(fila.precio_pliego)}
+                                </span>
+                              </td>
+                              <td className="py-1.5 pr-2 text-right whitespace-nowrap text-slate-700">
+                                {fila.subtotal_contrato !== null ? (
+                                  <span className="block">
+                                    {formatearUSD(fila.subtotal_contrato)}
+                                  </span>
+                                ) : null}
+                                <span className="block text-xs text-slate-500">
+                                  {fila.cantidad_contrato === null
+                                    ? "—"
+                                    : fila.cantidad_contrato.toLocaleString(
+                                        "en-US",
+                                      )}{" "}
+                                  × {formatearUSD(fila.precio_contrato)}
+                                </span>
+                              </td>
+                              <td className="py-1.5 text-right whitespace-nowrap text-slate-700">
+                                {pctTexto}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : null}
+                <div className="mt-2 flex flex-col gap-1 text-sm text-slate-700">
+                  {detalle.monto_usd !== null &&
+                  detalle.monto_usd !== undefined ? (
+                    <p>
+                      Presupuesto referencial: {formatearUSD(detalle.monto_usd)}
+                    </p>
+                  ) : null}
+                  {totalContratoLinea !== null &&
+                  totalContratoLinea !== undefined ? (
+                    <p>
+                      Total contrato: {formatearUSD(totalContratoLinea)}
+                    </p>
+                  ) : null}
+                  {detalle.monto_adjudicado !== null &&
+                  detalle.monto_adjudicado !== undefined ? (
+                    <p>
+                      Total adjudicado:{" "}
+                      {formatearUSD(detalle.monto_adjudicado)}
+                    </p>
+                  ) : null}
+                </div>
+                {facturasConMonto.length > 0 ? (
+                  <ul className="mt-2 flex flex-col gap-1 text-sm text-slate-700">
+                    {facturasConMonto.map((f, i) => (
+                      <li key={`${f.id ?? "factura"}-${i}`}>
+                        Factura {f.id ?? "s/n"}: {formatearUSD(f.monto)} ·{" "}
+                        {f.fecha !== null && f.fecha !== ""
+                          ? formatearFecha(f.fecha)
+                          : "—"}{" "}
+                        · {f.estado ?? "—"}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </section>
+            ) : null}
+
             {camposAdjudicacion.length > 0 ? (
               <section aria-label="Adjudicación">
                 <h3 className={CLASE_TITULO_SECCION}>Adjudicación</h3>
@@ -770,7 +1260,7 @@ export function ContractDetail({
                     </div>
                   ))}
                 </dl>
-                {reportePrecios !== null ? (
+                {reportePrecios !== null && !mostrarComparacion ? (
                   <p className="mt-3 text-sm text-slate-700">
                     {reportePrecios}
                   </p>
@@ -893,9 +1383,43 @@ export function ContractDetail({
             ) : null}
 
             <section aria-label="Documentos del proceso">
-              <h3 className={CLASE_TITULO_SECCION}>
-                Documentos del proceso
-              </h3>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h3 className={CLASE_TITULO_SECCION}>
+                  Documentos del proceso
+                </h3>
+                {!esCatalogo ? (
+                  <button
+                    type="button"
+                    disabled={analizandoPliego}
+                    onClick={() => void analizarPliegoCompleto()}
+                    className={CLASE_BOTON_PRIMARIO}
+                  >
+                    {analizandoPliego
+                      ? "Analizando…"
+                      : "Ver requisitos y analizar el pliego completo"}
+                  </button>
+                ) : null}
+              </div>
+              {analizandoPliego ? (
+                <p role="status" className="mt-2 text-sm text-slate-600">
+                  Analizando pliego completo (documentos del SOCE + datos
+                  del proceso + base legal)… puede tardar según el modelo
+                  local.
+                </p>
+              ) : null}
+              {errorPliego !== null ? (
+                <div className="mt-2">
+                  <StateBanner tipo="error" mensaje={errorPliego.mensaje} />
+                </div>
+              ) : null}
+              {analisisPliego !== null && !analizandoPliego ? (
+                <div className="mt-3 rounded-lg border border-emerald-200 bg-white p-4 shadow-sm">
+                  <h4 className="text-base font-semibold text-slate-900">
+                    Análisis del pliego completo
+                  </h4>
+                  <AnalisisPanel analisis={analisisPliego} />
+                </div>
+              ) : null}
               {errorEnlace !== null ? (
                 <div className="mt-2">
                   <StateBanner tipo="error" mensaje={errorEnlace} />
@@ -939,6 +1463,13 @@ export function ContractDetail({
                   </ul>
               ) : null}
 
+              {esCatalogo ? (
+                <p className="mt-4 text-sm text-slate-600">
+                  El catálogo electrónico no tiene documentos anexos en el
+                  SOCE. La información del proceso está en los datos
+                  abiertos.
+                </p>
+              ) : (
               <div className="mt-4">
                 <h4 className="text-sm font-medium text-slate-700">
                   Documentos anexos (SOCE)
@@ -1025,6 +1556,7 @@ export function ContractDetail({
                   </ul>
                 ) : null}
               </div>
+              )}
             </section>
           </>
         ) : null}

@@ -29,8 +29,12 @@ import type {
   ImportOutcome,
   InfoIA,
   InfoLocal,
+  BusquedaInfimaSoce,
+  InfimaSoce,
+  NecesidadSoce,
   OutcomeRevision,
   PipelineCard,
+  PreguntaRespuesta,
   RecordOutcome,
   SearchOutcome,
   SearchParams,
@@ -65,6 +69,35 @@ export function getProcess(ocid: string): Promise<RecordOutcome> {
 export function documentosProceso(codigo: string): Promise<DocumentoSorce[]> {
   return invoke<DocumentoSorce[]>("documentos_proceso", { codigo });
 }
+
+/** Preguntas y respuestas públicas del SOCE para un código de proceso (backend agrega todas las páginas). */
+export function preguntasRespuestas(
+  codigo: string,
+): Promise<PreguntaRespuesta[]> {
+  return invoke<PreguntaRespuesta[]>("preguntas_respuestas", { codigo });
+}
+
+/** Necesidades de contratación (NIC) del listado público NCO del SOCE por descripción (backend: POST DataTables legado). */
+export function buscarNecesidadesSoce(
+  descripcion: string,
+): Promise<NecesidadSoce[]> {
+  return invoke<NecesidadSoce[]>("buscar_necesidades_soce", { descripcion });
+}
+
+/** Ínfimas cuantía del buscador público IC del SOCE por factura/CPC/objeto/tipo (backend pagina de 20 en 20, tope 500). */
+export function buscarInfimasSoce(
+  consulta: BusquedaInfimaSoce,
+): Promise<InfimaSoce[]> {
+  return invoke<InfimaSoce[]>("buscar_infimas_soce", { consulta });
+}
+
+/** Página pública de Necesidades de Contratación (NCO) del SOCE. */
+export const URL_SOCE_NCO =
+  "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/NCO/FrmNCOListado.cpe";
+
+/** Página pública de búsqueda de infima cuantía (IC) del SOCE. */
+export const URL_SOCE_IC =
+  "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/IC/buscarInfima.cpe";
 
 /** CPCs que sigue el usuario. Sin argumentos. */
 export function listCpcs(): Promise<string[]> {
@@ -378,6 +411,22 @@ export function analizarDocumento(
   });
 }
 
+/**
+ * Analiza el pliego completo del proceso: el backend descarga los
+ * documentos anexos públicos del SOCE (pliegos/TDR), extrae su texto y lo
+ * analiza con IA local contra el registro oficial y la base legal local.
+ * Args `codigo` y `modelo` (`modelo ?? null`: omitido ⇒ Qwen detectado).
+ */
+export function analizarPliego(
+  codigo: string,
+  modelo?: string,
+): Promise<AnalisisIA> {
+  return invoke<AnalisisIA>("analizar_pliego", {
+    codigo,
+    modelo: modelo ?? null,
+  });
+}
+
 /** Exporta el respaldo ZIP completo (BD + adjuntos) a `destino`. Arg `destino`. */
 export function exportBackup(destino: string): Promise<ExportOutcome> {
   return invoke<ExportOutcome>("export_backup", { destino });
@@ -482,25 +531,70 @@ export function idNumericoSonce(codigo: string): string {
 export const idNumericoSoce = idNumericoSonce;
 
 /**
+ * Segmento numérico final del código (tras el último `-`, todo dígitos) o
+ * `null` si no hay. Espejo de `id_numerico` en el backend Rust.
+ */
+function segmentoNumerico(codigo: string): string | null {
+  const limpio = codigo.trim();
+  if (limpio === "") return null;
+  const partes = limpio.split("-");
+  const ultimo = partes[partes.length - 1] ?? "";
+  return ultimo !== "" && /^\d+$/.test(ultimo) ? ultimo : null;
+}
+
+/**
+ * Regla de confianza del ID numérico SOCE: el último segmento del código
+ * NO siempre es el ID global de solicompra (verificado en vivo: un sufijo
+ * corto como `21126` abrió un proceso ajeno de 2009). Solo con ≥6 dígitos
+ * se construye la URL SOCE; si no, se cae a la búsqueda de datos abiertos
+ * por el código completo (el servidor incrusta la búsqueda) en vez de
+ * arriesgar un enlace al proceso equivocado.
+ */
+function urlSoceConConfianza(
+  codigo: string,
+  plantillaSoce: (idNumerico: string) => string,
+): string {
+  const id = segmentoNumerico(codigo);
+  if (id === null || id.length < 6) {
+    return `${PORTAL_BASE}/busqueda?search=${encodeURIComponent(codigo)}`;
+  }
+  return plantillaSoce(id);
+}
+
+/**
  * URLs públicas del SOCE (portal de contratación) por código corto de
  * proceso (p. ej. `SIE-HGLPS-2026-020-2038476`): llevan el ID NUMÉRICO
  * con la coma final DENTRO del valor codificado (`%2C`), tal como las
  * verifica el portal oficial (con el código completo la pestaña de
  * documentos devuelve solo el encabezado; con el numérico responde
- * públicamente). No son llamadas al backend de terceros.
+ * públicamente). Con sufijo numérico de <6 dígitos o sin él, caen a la
+ * búsqueda de datos abiertos (ver {@link urlSoceConConfianza}). No son
+ * llamadas al backend de terceros.
  */
 export function urlSercopTab(codigo: string): string {
-  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=${encodeURIComponent(`${idNumericoSonce(codigo)},`)}`;
+  return urlSoceConConfianza(
+    codigo,
+    (id) =>
+      `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=${encodeURIComponent(`${id},`)}`,
+  );
 }
 
-/** Datos del pliego de un proceso en el SOCE. */
+/** Datos del pliego de un proceso en el SOCE (o búsqueda de datos abiertos si el ID numérico no es confiable). */
 export function urlSercopInfo(codigo: string): string {
-  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=${encodeURIComponent(`${idNumericoSonce(codigo)},`)}`;
+  return urlSoceConConfianza(
+    codigo,
+    (id) =>
+      `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/informacionProcesoContratacion2.cpe?idSoliCompra=${encodeURIComponent(`${id},`)}`,
+  );
 }
 
-/** Preguntas y respuestas de un proceso en el SOCE. */
+/** Preguntas y respuestas de un proceso en el SOCE (o búsqueda de datos abiertos si el ID numérico no es confiable). */
 export function urlSercopPreguntas(codigo: string): string {
-  return `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/pregunta.cpe?id=${encodeURIComponent(`${idNumericoSonce(codigo)},`)}&pagina=1`;
+  return urlSoceConConfianza(
+    codigo,
+    (id) =>
+      `https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/pregunta.cpe?id=${encodeURIComponent(`${id},`)}&pagina=1`,
+  );
 }
 
 function esUrlPermitida(url: string): boolean {

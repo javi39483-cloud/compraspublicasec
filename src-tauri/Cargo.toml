@@ -1,6 +1,6 @@
 [package]
 name = "compraspublicasec"
-version = "0.3.2"
+version = "0.3.4"
 description = "COMPRASPUBLICASEC — contratos públicos del SERCOP (app de escritorio gratuita)"
 authors = ["COMPRASPUBLICASEC contributors"]
 edition = "2024"

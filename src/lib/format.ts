@@ -10,17 +10,52 @@ function dosDigitos(n: number): string {
 const PREFIJO_OCID_SERCOP = "ocds-5wno2w-";
 
 /**
- * Código visible de un OCID: quita SOLO el prefijo conocido del publicador
- * SERCOP (`ocds-5wno2w-`); otros prefijos genéricos quedan intactos.
- * Vacío/espacios → `"—"`.
+ * Código visible de un OCID/código: quita el prefijo conocido del
+ * publicador SERCOP (`ocds-5wno2w-`; otros prefijos genéricos quedan
+ * intactos) y TAMBIÉN el segmento final `-{dígitos}` cuando ese segmento
+ * es todo dígitos ASCII de longitud ≥ 6: es el ID interno de solicompra,
+ * no parte del código del proceso que publica la entidad (p. ej.
+ * `SIE-DP13S-2026-014-479937` → `SIE-DP13S-2026-014`). Con <6 dígitos el
+ * segmento se conserva (`CE-20260002969199-2455`, `…-21126`, `…-001`
+ * quedan intactos). Solo presentación: el código crudo y la derivación
+ * SOCE no cambian. Vacío/espacios → `"—"`.
  */
 export function codigoProcesoVisible(ocid: string): string {
   const recortado = ocid.trim();
   if (recortado === "") return "—";
-  if (recortado.toLowerCase().startsWith(PREFIJO_OCID_SERCOP)) {
-    return recortado.slice(PREFIJO_OCID_SERCOP.length);
+  const sinPrefijo = recortado.toLowerCase().startsWith(PREFIJO_OCID_SERCOP)
+    ? recortado.slice(PREFIJO_OCID_SERCOP.length)
+    : recortado;
+  const partes = sinPrefijo.split("-");
+  const ultimo = partes[partes.length - 1] ?? "";
+  if (
+    partes.length > 1 &&
+    ultimo.length >= 6 &&
+    /^\d+$/.test(ultimo)
+  ) {
+    const sinSufijo = partes.slice(0, -1).join("-");
+    if (sinSufijo !== "") return sinSufijo;
   }
-  return recortado;
+  return sinPrefijo;
+}
+
+/**
+ * ¿Es un proceso de catálogo electrónico? Verdadero si el código (recortado,
+ * sin importar caso) empieza con `CE-` o si el tipo de proceso normalizado
+ * (minúsculas, sin diacríticos) contiene «catalogo electronico». Nulos o
+ * vacíos → `false`. Los CE no tienen ficha/pestañas en el SOCE.
+ */
+export function esCatalogoElectronico(
+  codigo: string | null | undefined,
+  tipoProceso?: string | null,
+): boolean {
+  let cod = codigo?.trim() ?? "";
+  if (cod.toLowerCase().startsWith(PREFIJO_OCID_SERCOP)) {
+    cod = cod.slice(PREFIJO_OCID_SERCOP.length).trim();
+  }
+  if (cod !== "" && cod.toUpperCase().startsWith("CE-")) return true;
+  if (tipoProceso == null || tipoProceso.trim() === "") return false;
+  return claveMetodo(tipoProceso).includes("catalogo-electronico");
 }
 
 /** Clave normalizada para mapear métodos: minúsculas, sin diacríticos, guiones. */
@@ -170,6 +205,19 @@ export const TIPOS_PROCESO: readonly string[] = [
   "Catálogo electrónico - Gran compra puja",
   "Catálogo electrónico - Mejor oferta",
   "Menor Cuantía",
+];
+
+/**
+ * Tipos oficiales compatibles con la vía directa en la vista Ínfimas
+ * (nombres exactos de la plataforma; «Contratacion directa» va sin tilde
+ * tal como lo publica datos abiertos). El catálogo electrónico se pide
+ * aparte con su tipo fijo, no desde esta lista.
+ */
+export const TIPOS_DIRECTOS: readonly string[] = [
+  "Contratacion directa",
+  "Contratación Directa por Terminación Unilateral",
+  "Comunicación Social – Contratación Directa",
+  "Bienes y Servicios únicos",
 ];
 
 function fechaValida(iso: string | null | undefined): Date | null {

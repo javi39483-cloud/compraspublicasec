@@ -71,6 +71,8 @@ export interface SearchOutcome {
 
 /** Ítem (línea) de un proceso en el detalle. */
 export interface ItemProceso {
+  /** `items[].id` OCDS si lo trae (clave de cruce pliego↔contrato). */
+  id: string | null;
   codigo_cpc: string | null;
   descripcion: string | null;
   cantidad: number | null;
@@ -95,6 +97,61 @@ export interface DocumentoSorce {
   url: string;
 }
 
+/** Archivo relacionado a una pregunta del SOCE, espejo de `ArchivoPregunta` Rust. */
+export interface ArchivoPregunta {
+  nombre: string;
+  url: string | null;
+}
+
+/** Pregunta/respuesta pública del SOCE, espejo de `PreguntaRespuesta` Rust. */
+export interface PreguntaRespuesta {
+  pregunta: string;
+  respuesta: string | null;
+  fecha_pregunta: string | null;
+  fecha_respuesta: string | null;
+  archivos: ArchivoPregunta[];
+}
+
+/** Necesidad de contratación (NIC) del listado público NCO del SOCE, espejo de `NecesidadSoce` Rust. */
+export interface NecesidadSoce {
+  codigo: string;
+  tipo_necesidad: string | null;
+  fecha_publicacion: string | null;
+  provincia: string | null;
+  canton: string | null;
+  descripcion: string | null;
+  estado: string | null;
+  fecha_limite_proformas: string | null;
+  entidad: string | null;
+  direccion_entrega: string | null;
+  contacto: string | null;
+}
+
+/** Ínfima cuantía registrada en el buscador público IC del SOCE, espejo de `InfimaSoce` Rust (claves cortas de la respuesta mapeadas). */
+export interface InfimaSoce {
+  numero_factura: string | null;
+  fecha_factura: string | null;
+  cpc: string | null;
+  descripcion_cpc: string | null;
+  razon_social: string | null;
+  objeto_compra: string | null;
+  cantidad: number | null;
+  costo_unitario: number | null;
+  valor: number | null;
+  justificativo: string | null;
+  tipo_compra: string | null;
+  responsable: string | null;
+}
+
+/** Criterios de búsqueda IC (argumento del comando `buscar_infimas_soce`). */
+export interface BusquedaInfimaSoce {
+  factura: string | null;
+  cpc: string | null;
+  objeto: string | null;
+  /** Valor del select de tipo de compra (`""`/null = TODOS). */
+  tipo_compra: string | null;
+}
+
 /** Participante de un proceso (oferente o proveedor adjudicado). */
 export interface ParticipanteProceso {
   nombre: string;
@@ -103,6 +160,15 @@ export interface ParticipanteProceso {
   roles: string[];
   provincia: string | null;
   canton: string | null;
+}
+
+/** Factura de un contrato (`contracts[].invoices[]` OCDS). */
+export interface FacturaProceso {
+  id: string | null;
+  monto: number | null;
+  fecha: string | null;
+  /** Estado OCDS crudo (`status`). */
+  estado: string | null;
 }
 
 /** Contrato de un proceso (`contracts[]` OCDS). */
@@ -115,6 +181,10 @@ export interface ContratoProceso {
   inicio: string | null;
   fin: string | null;
   duracion_dias: number | null;
+  /** Ítems del contrato (`contracts[].items[]`), si los trae. */
+  items: ItemProceso[];
+  /** Facturas del contrato (`contracts[].invoices[]`). */
+  facturas: FacturaProceso[];
 }
 
 /** Detalle completo de un proceso (`record`). */
@@ -159,6 +229,8 @@ export interface ProcesoDetalle {
   participantes: ParticipanteProceso[];
   contratos: ContratoProceso[];
   items: ItemProceso[];
+  /** Ítems adjudicados (`awards[].items[]`) siempre que existan. */
+  items_adjudicados: ItemProceso[];
   documentos: DocumentoProceso[];
 }
 

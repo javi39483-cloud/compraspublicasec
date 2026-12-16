@@ -37,15 +37,25 @@ use serde::{Deserialize, Serialize};
 use crate::commands::CommandError;
 
 /// Base pública del portal SOCE (rutas `ProcesoContratacion/…` y `PC/…`).
-const BASE_PROD: &str = "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras";
+pub(crate) const BASE_PROD: &str = "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras";
+/// Raíz del host SOCE (solo scheme+host), para reescribir URLs de descarga.
+pub(crate) const HOST_BASE_PROD: &str = "https://www.compraspublicas.gob.ec";
 /// Host único permitido para redirects (mismo criterio que el cliente SERCOP).
 const HOST_SOCE: &str = "www.compraspublicas.gob.ec";
 /// UA de navegador: el portal sirve la página pública completa a clientes
 /// tipo navegador (verificado en vivo).
 const USER_AGENT_SOCE: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36";
 const TIMEOUT_HTTP: Duration = Duration::from_secs(20);
+/// Timeout de descarga de archivos (binarios, hasta 25 MiB).
+const TIMEOUT_DESCARGA: Duration = Duration::from_secs(30);
 /// Máximo de documentos devueltos por proceso.
 const MAX_DOCUMENTOS: usize = 100;
+/// Máximo de preguntas/respuestas agregadas por proceso (todas las páginas).
+const MAX_PREGUNTAS: usize = 500;
+/// Máximo de páginas de preguntas seguidas (incluida la primera).
+const MAX_PAGINAS_PREGUNTAS: usize = 20;
+/// Tope de descarga de un archivo anexo: 25 MiB (como los adjuntos locales).
+const MAX_BYTES_DESCARGA: usize = 25 * 1024 * 1024;
 
 /// Documento anexado en el SOCE tal como se muestra en la pestaña pública
 /// «Documentos Anexos». Espejo del tipo TS `DocumentoSorce`.
@@ -57,6 +67,26 @@ pub struct DocumentoSorce {
     pub subido_por: Option<String>,
     pub razon_social: Option<String>,
     pub url: String,
+}
+
+/// Archivo relacionado de una pregunta (ancla `bajarArchivo.cpe` del SOCE
+/// o nombre plano sin enlace). Espejo del tipo TS `ArchivoPregunta`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivoPregunta {
+    pub nombre: String,
+    pub url: Option<String>,
+}
+
+/// Una pregunta/respuesta pública del SOCE. Espejo del tipo TS
+/// `PreguntaRespuesta`. `fecha_pregunta`/`fecha_respuesta` vienen
+/// normalizadas `AAAA-MM-DDTHH:mm:ss` cuando se pudieron leer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreguntaRespuesta {
+    pub pregunta: String,
+    pub respuesta: Option<String>,
+    pub fecha_pregunta: Option<String>,
+    pub fecha_respuesta: Option<String>,
+    pub archivos: Vec<ArchivoPregunta>,
 }
 
 /// ID numérico del proceso para las rutas SOCE: último segmento tras `-`
@@ -83,33 +113,78 @@ fn error_generico() -> CommandError {
     }
 }
 
-/// Obtiene los documentos anexos públicos del SOCE para un código de
-/// proceso (deriva el ID numérico internamente). Errores genéricos en
-/// español: jamás se reenvían URLs ni detalles de red.
-pub async fn documentos_soce(codigo: &str) -> Result<Vec<DocumentoSorce>, CommandError> {
-    documentos_soce_en(BASE_PROD, codigo).await
+fn error_descarga() -> CommandError {
+    CommandError {
+        codigo: "SOCE_ERROR".to_string(),
+        mensaje: "No se pudo descargar el documento del SOCE.".to_string(),
+    }
 }
 
-/// Como [`documentos_soce`] pero con base configurable (tests con mock).
-/// Petición: `GET {base}/ProcesoContratacion/tab.php?tab=6&id={id},` con
-/// la coma codificada (`%2C`) vía `query_pairs` de reqwest. Solo-https en
-/// producción (http solo si la base de test lo es), redirects acotados al
-/// mismo host y tope de 5 MB con lectura por chunks abortable.
-async fn documentos_soce_en(base: &str, codigo: &str) -> Result<Vec<DocumentoSorce>, CommandError> {
-    let id = id_numerico(codigo).ok_or_else(|| CommandError {
-        codigo: "INVALID_CODE".to_string(),
-        mensaje: "No se pudo obtener el código numérico del proceso.".to_string(),
-    })?;
-    let base_limpia = base.trim_end_matches('/');
-    let url_base = reqwest::Url::parse(base_limpia).map_err(|_| error_generico())?;
-    let host = url_base
-        .host_str()
-        .map(|h| h.to_string())
-        .unwrap_or_else(|| HOST_SOCE.to_string());
-    let solo_https = url_base.scheme() == "https";
-    let host_redirect = host.clone();
-    let http = reqwest::Client::builder()
-        .timeout(TIMEOUT_HTTP)
+fn error_muy_grande_descarga() -> CommandError {
+    CommandError {
+        codigo: "TOO_LARGE_FILE".to_string(),
+        mensaje: "El archivo supera el máximo de 25 MB.".to_string(),
+    }
+}
+
+/// Base del código para la guarda de pertenencia: el código completo sin el
+/// último segmento si ese segmento es todo dígitos (p. ej.
+/// `SIE-HGLPS-2026-020-2038476` → `SIE-HGLPS-2026-020`; si no hay sufijo
+/// numérico, el código completo). El encabezado SOCE muestra el código del
+/// proceso sin el ID de solicompra numérico, así que la base es lo que debe
+/// aparecer literalmente en el HTML devuelto.
+fn base_codigo(codigo: &str) -> String {
+    let limpio = codigo.trim();
+    if let Some(pos) = limpio.rfind('-') {
+        let ultimo = &limpio[pos + 1..];
+        if !ultimo.is_empty() && ultimo.bytes().all(|b| b.is_ascii_digit()) {
+            return limpio[..pos].to_string();
+        }
+    }
+    limpio.to_string()
+}
+
+/// Mínimo de dígitos para CONFIAR en el segmento numérico final como ID
+/// global de solicompra del SOCE (los modernos tienen 7). Verificado en
+/// vivo: sufijos cortos como `21126` (GADCM) resuelven a OTRO proceso
+/// (CNT 2009), así que por debajo de este umbral jamás se pide nada a la
+/// red para ese código — la guarda de pertenencia es la segunda capa.
+const MIN_DIGITOS_ID_SOCE: usize = 6;
+
+/// ¿Hay segmento numérico derivable pero demasiado corto para confiar?
+/// (Sin segmento numérico NO aplica: eso sigue siendo `INVALID_CODE`.)
+fn id_numerico_no_confiable(codigo: &str) -> bool {
+    id_numerico(codigo).is_some_and(|id| id.len() < MIN_DIGITOS_ID_SOCE)
+}
+
+/// ¿El código es de catálogo electrónico? (`CE-…`, sin importar caso ni
+/// espacios extremos). Estos procesos no existen como pestañas SOCE.
+fn es_codigo_catalogo(codigo: &str) -> bool {
+    codigo
+        .trim()
+        .get(..3)
+        .is_some_and(|prefijo| prefijo.eq_ignore_ascii_case("ce-"))
+}
+
+/// Guarda de pertenencia: el HTML pertenece al proceso si contiene la base
+/// de su código. El ID numérico derivado NO siempre es el `id` global de
+/// solicompra (colisiones históricas), así que sin esta comprobación se
+/// podrían mostrar documentos/preguntas de OTRO proceso.
+fn html_pertenece_a(html: &str, codigo: &str) -> bool {
+    let base = base_codigo(codigo);
+    !base.is_empty() && html.contains(&base)
+}
+
+/// Cliente HTTP del SOCE: UA de navegador, solo-https según la base
+/// (http solo en tests con mock), redirects acotados al mismo host.
+fn construir_cliente(
+    host: &str,
+    solo_https: bool,
+    timeout: Duration,
+) -> Result<reqwest::Client, CommandError> {
+    let host_redirect = host.to_string();
+    reqwest::Client::builder()
+        .timeout(timeout)
         .user_agent(USER_AGENT_SOCE)
         .https_only(solo_https)
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -125,45 +200,274 @@ async fn documentos_soce_en(base: &str, codigo: &str) -> Result<Vec<DocumentoSor
             }
         }))
         .build()
-        .map_err(|_| error_generico())?;
+        .map_err(|_| error_generico())
+}
 
-    let url = format!("{base_limpia}/ProcesoContratacion/tab.php");
-    let id_con_coma = format!("{id},");
-    let mut respuesta = http
-        .get(&url)
-        .query(&[("tab", "6"), ("id", id_con_coma.as_str())])
-        .send()
-        .await
-        .map_err(|_| error_generico())?;
+/// Falla interna de una descarga acotada: distingue el tope de tamaño del
+/// resto para mapear cada llamada a su error genérico correspondiente.
+enum FallaDescarga {
+    Generica,
+    MuyGrande,
+}
+
+/// Lectura del cuerpo de una respuesta ya recibida, por chunks con tope
+/// acumulativo abortable. No-2xx ⇒ `Generica`.
+async fn leer_cuerpo(
+    mut respuesta: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FallaDescarga> {
     if !respuesta.status().is_success() {
-        return Err(error_generico());
+        return Err(FallaDescarga::Generica);
     }
     if let Some(largo) = respuesta.content_length() {
-        if largo as usize > crate::sercop::MAX_BYTES_PROD {
-            return Err(error_generico());
+        if largo as usize > max_bytes {
+            return Err(FallaDescarga::MuyGrande);
         }
     }
-    // Lectura por chunks con tope acumulativo (la página legítima mide
-    // ~30 KB; un servidor hostil no puede forzar una descarga sin tope).
     let mut acumulado: Vec<u8> = Vec::new();
     loop {
         match respuesta.chunk().await {
             Ok(Some(chunk)) => {
-                if acumulado.len() + chunk.len() > crate::sercop::MAX_BYTES_PROD {
-                    return Err(error_generico());
+                if acumulado.len() + chunk.len() > max_bytes {
+                    return Err(FallaDescarga::MuyGrande);
                 }
                 acumulado.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            Err(_) => return Err(error_generico()),
+            Err(_) => return Err(FallaDescarga::Generica),
         }
     }
-    // La muestra viva viene en UTF-8; si un día llegara en Latin-1, se
-    // decodifica byte a byte en vez de perder las vocales acentuadas.
-    let html = match String::from_utf8(acumulado) {
+    Ok(acumulado)
+}
+
+/// GET con lectura por chunks y tope acumulativo abortable (un servidor
+/// hostil no puede forzar una descarga sin techo). No-2xx/red ⇒ `Generica`.
+async fn descargar_cuerpo(
+    http: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, FallaDescarga> {
+    let respuesta = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| FallaDescarga::Generica)?;
+    leer_cuerpo(respuesta, max_bytes).await
+}
+
+/// POST urlencoded (formulario) con el mismo tope de lectura. Devuelve el
+/// cuerpo y, si el servidor lo trae, el header `X-JSON` (el mecanismo
+/// Prototype de `interfazWeb.php`: el cuerpo viaja casi vacío y el JSON
+/// real va en ese header, envuelto en paréntesis). `cookie` es el header
+/// de sesión ya armado (vacío ⇒ sin header).
+async fn post_form_cuerpo(
+    http: &reqwest::Client,
+    url: &str,
+    pares: &[(String, String)],
+    cookie: &str,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Option<String>), FallaDescarga> {
+    let mut solicitud = http
+        .post(url)
+        .header("x-requested-with", "XMLHttpRequest")
+        .form(pares);
+    if !cookie.is_empty() {
+        solicitud = solicitud.header(reqwest::header::COOKIE, cookie);
+    }
+    let respuesta = solicitud
+        .send()
+        .await
+        .map_err(|_| FallaDescarga::Generica)?;
+    let x_json = respuesta
+        .headers()
+        .get("x-json")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let cuerpo = leer_cuerpo(respuesta, max_bytes).await?;
+    Ok((cuerpo, x_json))
+}
+
+/// «Ceba» la sesión del portal: GET a la página del formulario y recoge
+/// sus cookies `Set-Cookie` (último valor por nombre, nombres saneados)
+/// como header `Cookie` para el POST siguiente. Este cliente no tiene
+/// cookie-store (feature no habilitada), así que la sesión se reenvía a
+/// mano SOLO al mismo host base. Best-effort: cualquier falla ⇒ `""` y el
+/// POST igual se intenta (en tests el mock no setea cookies).
+async fn primar_sesion(http: &reqwest::Client, url_formulario: &str) -> String {
+    let Ok(respuesta) = http.get(url_formulario).send().await else {
+        return String::new();
+    };
+    let mut jar: Vec<(String, String)> = Vec::new();
+    for valor in respuesta
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+    {
+        let Ok(texto) = valor.to_str() else {
+            continue;
+        };
+        let par = texto.split(';').next().unwrap_or("");
+        let Some((nombre, valor)) = par.split_once('=') else {
+            continue;
+        };
+        let nombre = nombre.trim();
+        let valor = valor.trim();
+        if nombre.is_empty()
+            || valor.len() > 1024
+            || !nombre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            || valor.bytes().any(|b| b == b';' || b == b'\r' || b == b'\n')
+        {
+            continue;
+        }
+        if let Some(slot) = jar.iter_mut().find(|(n, _)| n == nombre) {
+            slot.1 = valor.to_string();
+        } else {
+            jar.push((nombre.to_string(), valor.to_string()));
+        }
+    }
+    if jar.is_empty() {
+        return String::new();
+    }
+    let cookie = jar
+        .iter()
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if cookie.len() > 4096 {
+        String::new()
+    } else {
+        cookie
+    }
+}
+
+fn error_busqueda_soce() -> CommandError {
+    CommandError {
+        codigo: "SOCE_ERROR".to_string(),
+        mensaje: "No se pudo buscar en el SOCE. Inténtalo de nuevo.".to_string(),
+    }
+}
+
+/// Cliente + base limpia para las búsquedas SOCE (IC/NCO), con el error
+/// genérico propio de búsqueda.
+fn cliente_para_base(
+    base: &str,
+    timeout: Duration,
+) -> Result<(reqwest::Client, String), CommandError> {
+    let base_limpia = base.trim_end_matches('/').to_string();
+    let url_base = reqwest::Url::parse(&base_limpia).map_err(|_| error_busqueda_soce())?;
+    let host = url_base
+        .host_str()
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| HOST_SOCE.to_string());
+    let solo_https = url_base.scheme() == "https";
+    let http = construir_cliente(&host, solo_https, timeout).map_err(|_| error_busqueda_soce())?;
+    Ok((http, base_limpia))
+}
+
+/// Bytes a texto: UTF-8 si viene así; si no, Latin-1 byte a byte (la
+/// muestra viva llega en UTF-8, pero así jamás se pierden las acentuadas).
+fn bytes_a_texto(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
         Ok(texto) => texto,
         Err(e) => e.into_bytes().iter().map(|&b| b as char).collect(),
+    }
+}
+
+/// GET de una página HTML (documentos/preguntas) con el tope de 5 MB de
+/// producción y errores genéricos del SOCE.
+async fn fetch_html(http: &reqwest::Client, url: &str) -> Result<String, CommandError> {
+    match descargar_cuerpo(http, url, crate::sercop::MAX_BYTES_PROD).await {
+        Ok(bytes) => Ok(bytes_a_texto(bytes)),
+        Err(_) => Err(error_generico()),
+    }
+}
+
+/// ¿La URL es https del host único del SOCE? (validación de URLs de
+/// descarga y de páginas siguientes venidas del HTML del servidor).
+fn url_soce_permitida(url: &str) -> bool {
+    match reqwest::Url::parse(url) {
+        Ok(u) => {
+            u.scheme() == "https"
+                && u.host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(HOST_SOCE))
+        }
+        Err(_) => false,
+    }
+}
+
+/// Reescribe scheme+host+puerto de `url` con los de `base`, conservando
+/// path y query (las URLs del parser apuntan a producción; en tests el
+/// mock hace de espejo). `None` si alguna de las dos no parsea.
+fn reescribir_a_base(base: &str, url: &str) -> Option<String> {
+    let base_url = reqwest::Url::parse(base.trim_end_matches('/')).ok()?;
+    let mut destino = reqwest::Url::parse(url).ok()?;
+    destino.set_scheme(base_url.scheme()).ok()?;
+    destino.set_host(base_url.host_str()).ok()?;
+    destino.set_port(base_url.port()).ok()?;
+    Some(destino.to_string())
+}
+
+/// Obtiene los documentos anexos públicos del SOCE para un código de
+/// proceso (deriva el ID numérico internamente). Errores genéricos en
+/// español: jamás se reenvían URLs ni detalles de red.
+pub async fn documentos_soce(codigo: &str) -> Result<Vec<DocumentoSorce>, CommandError> {
+    documentos_soce_en(BASE_PROD, codigo).await
+}
+
+/// Como [`documentos_soce`] pero con base configurable (tests con mock).
+/// Petición: `GET {base}/ProcesoContratacion/tab.php?tab=6&id={id},` con
+/// la coma codificada (`%2C`) vía `query_pairs` de reqwest. Solo-https en
+/// producción (http solo si la base de test lo es), redirects acotados al
+/// mismo host y tope de 5 MB con lectura por chunks abortable.
+pub(crate) async fn documentos_soce_en(
+    base: &str,
+    codigo: &str,
+) -> Result<Vec<DocumentoSorce>, CommandError> {
+    // Catálogo electrónico (`CE-…`): no tiene pestaña de documentos en el
+    // SOCE y derivar su ID numérico puede resolver a OTRO proceso; jamás
+    // se pide nada a la red para estos códigos.
+    if es_codigo_catalogo(codigo) {
+        return Ok(Vec::new());
+    }
+    // Regla de confianza del ID: un sufijo numérico corto (<6 dígitos) no
+    // es el ID global de solicompra y puede abrir OTRO proceso; vacío sin
+    // tocar la red (la guarda de pertenencia cubre el resto).
+    if id_numerico_no_confiable(codigo) {
+        return Ok(Vec::new());
+    }
+    let id = id_numerico(codigo).ok_or_else(|| CommandError {
+        codigo: "INVALID_CODE".to_string(),
+        mensaje: "No se pudo obtener el código numérico del proceso.".to_string(),
+    })?;
+    let base_limpia = base.trim_end_matches('/');
+    let url_base = reqwest::Url::parse(base_limpia).map_err(|_| error_generico())?;
+    let host = url_base
+        .host_str()
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| HOST_SOCE.to_string());
+    let solo_https = url_base.scheme() == "https";
+    let http = construir_cliente(&host, solo_https, TIMEOUT_HTTP)?;
+
+    let url = format!("{base_limpia}/ProcesoContratacion/tab.php");
+    let id_con_coma = format!("{id},");
+    // La query se arma a mano sobre la URL ya construida para reutilizar
+    // `fetch_html` (mismo tope y errores que las demás páginas SOCE).
+    let url_completa = {
+        let mut u = reqwest::Url::parse(&url).map_err(|_| error_generico())?;
+        u.query_pairs_mut()
+            .append_pair("tab", "6")
+            .append_pair("id", &id_con_coma);
+        u.to_string()
     };
+    let html = fetch_html(&http, &url_completa).await?;
+    // Guarda de pertenencia: el ID derivado puede resolver a OTRO proceso;
+    // sus documentos jamás se muestran (lista vacía, sin error: el frontend
+    // guía a abrir la pestaña con sesión en el SOCE).
+    if !html_pertenece_a(&html, codigo) {
+        return Ok(Vec::new());
+    }
     Ok(parsear_documentos_soce(&html))
 }
 
@@ -231,6 +535,846 @@ pub fn parsear_documentos_soce(html: &str) -> Vec<DocumentoSorce> {
         desde = siguiente;
     }
     documentos
+}
+
+/// Índice posterior al cierre `</span>` que sigue a `desde` (las etiquetas
+/// de campo del SOCE viven en un `<span>`); sin cierre, tras el primer `>`.
+fn tras_cierre_span(s: &str, desde: usize) -> usize {
+    if let Some(rel) = s[desde..].find("</span>") {
+        desde + rel + "</span>".len()
+    } else {
+        s[desde..]
+            .find('>')
+            .map(|p| desde + p + 1)
+            .unwrap_or(s.len())
+    }
+}
+
+/// Parsea las preguntas/respuestas públicas de una página `pregunta.cpe`.
+/// Estructura viva (muestra CNT en `tests/fixtures/soce_preguntas.html`):
+/// cada entrada es una celda con `<span class="marcaRoja">Pregunta N</span>`
+/// seguida de párrafos etiquetados «Pregunta / Aclaración :» (con la ó como
+/// `&oacute;`, por eso se busca el prefijo `Pregunta / Aclaraci`),
+/// «Respuesta / Aclaración :</span>:», «Fecha Pregunta </span>:» y
+/// «Archivo(s) Relacionado(s) :</span>» con anclas `bajarArchivo.cpe`.
+/// Solo se parsean bloques con la etiqueta de pregunta (las zonas JS de
+/// `agregarPregunta` quedan fuera de forma natural). Tope: [`MAX_PREGUNTAS`].
+pub fn parsear_preguntas(html: &str) -> Vec<PreguntaRespuesta> {
+    if html.contains("No se han realizado preguntas") {
+        return Vec::new();
+    }
+    const ETIQUETA: &str = "Pregunta / Aclaraci";
+    let mut inicios: Vec<usize> = Vec::new();
+    let mut desde = 0usize;
+    while let Some(rel) = html[desde..].find(ETIQUETA) {
+        let idx = desde + rel;
+        inicios.push(idx);
+        desde = idx + ETIQUETA.len();
+    }
+    let mut salida: Vec<PreguntaRespuesta> = Vec::new();
+    for (k, &ini) in inicios.iter().enumerate() {
+        let fin = inicios.get(k + 1).copied().unwrap_or(html.len());
+        let bloque = &html[ini..fin];
+        let tras_pregunta = tras_cierre_span(bloque, 0);
+        let limite_respuesta = bloque.find("Respuesta / Aclaraci").unwrap_or(bloque.len());
+        if limite_respuesta < tras_pregunta {
+            continue;
+        }
+        let pregunta = texto_limpio(&bloque[tras_pregunta..limite_respuesta]);
+        if pregunta.is_empty() {
+            continue;
+        }
+        let respuesta = bloque.find("Respuesta / Aclaraci").and_then(|pos| {
+            let desde_resp = tras_cierre_span(bloque, pos);
+            let mut limite = bloque.len();
+            for marca in [
+                "Fecha Pregunta",
+                "Fecha Respuesta",
+                "Archivo(s) Relacionado(s)",
+            ] {
+                if let Some(p) = bloque[desde_resp..].find(marca) {
+                    limite = limite.min(desde_resp + p);
+                }
+            }
+            let limpio = texto_limpio(&bloque[desde_resp..limite]);
+            // El ':' separador vive FUERA del <span> («</span>: texto»).
+            let sin_dos_puntos = limpio.trim_start_matches(':').trim();
+            if sin_dos_puntos.is_empty() {
+                None
+            } else {
+                Some(sin_dos_puntos.to_string())
+            }
+        });
+        salida.push(PreguntaRespuesta {
+            pregunta,
+            respuesta,
+            fecha_pregunta: extraer_fecha_tras(bloque, "Fecha Pregunta"),
+            fecha_respuesta: extraer_fecha_tras(bloque, "Fecha Respuesta"),
+            archivos: extraer_archivos_pregunta(bloque),
+        });
+        if salida.len() >= MAX_PREGUNTAS {
+            break;
+        }
+    }
+    salida
+}
+
+/// Fecha tras una etiqueta («Fecha Pregunta»/«Fecha Respuesta»): texto hasta
+/// la próxima etiqueta HTML (el `<br>` que cierra el párrafo), sin el ':'
+/// separador y normalizada `AAAA-MM-DDTHH:mm:ss`.
+fn extraer_fecha_tras(bloque: &str, etiqueta: &str) -> Option<String> {
+    let pos = bloque.find(etiqueta)?;
+    let desde = tras_cierre_span(bloque, pos);
+    let resto = &bloque[desde..];
+    let fin = resto.find('<').unwrap_or(resto.len());
+    let limpio = texto_limpio(&resto[..fin]);
+    let sin_dos_puntos = limpio.trim_start_matches(':').trim();
+    if sin_dos_puntos.is_empty() {
+        None
+    } else {
+        Some(normalizar_fecha(sin_dos_puntos))
+    }
+}
+
+/// Archivos relacionados de un bloque: anclas `bajarArchivo.cpe` del
+/// segmento de la celda (nombre = texto del ancla, url absoluta del host).
+/// Sin anclas, un nombre plano tras la etiqueta se conserva con `url: None`
+/// (quitando el sufijo «(TIPO.)» si lo trae).
+fn extraer_archivos_pregunta(bloque: &str) -> Vec<ArchivoPregunta> {
+    const MARCA: &str = "bajarArchivo.cpe?Archivo=";
+    const PREFIJO_URL: &str = "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/bajarArchivo.cpe?Archivo=";
+    let Some(pos) = bloque.find("Archivo(s) Relacionado(s)") else {
+        return Vec::new();
+    };
+    let desde = tras_cierre_span(bloque, pos);
+    let limite = bloque[desde..]
+        .find("</td>")
+        .map(|p| desde + p)
+        .unwrap_or(bloque.len());
+    let seg = &bloque[desde..limite];
+    let mut archivos: Vec<ArchivoPregunta> = Vec::new();
+    let mut vistos: HashSet<String> = HashSet::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = seg[cursor..].find(MARCA) {
+        let idx = cursor + rel;
+        let inicio_token = idx + MARCA.len();
+        let fin_token = seg[inicio_token..]
+            .find(|c: char| c == '\'' || c == '"' || c == '&' || c == '<' || c.is_whitespace())
+            .map(|p| inicio_token + p)
+            .unwrap_or(seg.len());
+        let token = &seg[inicio_token..fin_token];
+        if !token.is_empty() {
+            let url = format!("{PREFIJO_URL}{token}");
+            if vistos.insert(url.clone()) {
+                let nombre = nombre_ancla_antes(seg, idx)
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "Archivo".to_string());
+                archivos.push(ArchivoPregunta {
+                    nombre,
+                    url: Some(url),
+                });
+            }
+        }
+        cursor = fin_token.max(idx + 1);
+    }
+    if archivos.is_empty() {
+        let limpio = texto_limpio(seg);
+        if !limpio.is_empty() {
+            let nombre = match limpio.rfind(" (") {
+                Some(p) if limpio.ends_with(')') => limpio[..p].trim().to_string(),
+                _ => limpio,
+            };
+            if !nombre.is_empty() {
+                archivos.push(ArchivoPregunta { nombre, url: None });
+            }
+        }
+    }
+    archivos
+}
+
+/// Nombre de un ancla: texto entre el `>` del `<a …>` que precede a `idx`
+/// (la marca `bajarArchivo…` vive en su href) y su `</a>`.
+fn nombre_ancla_antes(seg: &str, idx: usize) -> Option<String> {
+    let inicio_a = seg[..idx].rfind("<a")?;
+    let mayor = seg[inicio_a..].find('>')?;
+    let desde = inicio_a + mayor + 1;
+    let hasta = seg[desde..].find("</a>").map(|p| desde + p)?;
+    Some(texto_limpio(&seg[desde..hasta]))
+}
+
+/// Páginas siguientes de `pregunta.cpe` presentes en `html`: hrefs
+/// `pregunta.cpe?id={TOKEN}&pagina={N}` absolutizados contra la base del
+/// portal. Cada página trae SU PROPIO token (la misma página puede
+/// aparecer dos veces con tokens distintos: arriba y en la flecha), así
+/// que se deduplica por página conservando la primera aparición y se
+/// ordena por número de página.
+pub fn paginas_siguientes(html: &str) -> Vec<(String, u32)> {
+    use std::collections::BTreeMap;
+    const MARCA: &str = "pregunta.cpe?id=";
+    let normalizado = html.replace("&amp;", "&");
+    let mut por_pagina: BTreeMap<u32, String> = BTreeMap::new();
+    let mut desde = 0usize;
+    while let Some(rel) = normalizado[desde..].find(MARCA) {
+        let idx = desde + rel;
+        let inicio_token = idx + MARCA.len();
+        let resto = &normalizado[inicio_token..];
+        if let Some(amp) = resto.find("&pagina=") {
+            let token = resto[..amp].trim();
+            let tras = &resto[amp + "&pagina=".len()..];
+            let digitos: String = tras.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !token.is_empty() {
+                if let Ok(pagina) = digitos.parse::<u32>() {
+                    por_pagina.entry(pagina).or_insert_with(|| {
+                        format!("{BASE_PROD}/PC/pregunta.cpe?id={token}&pagina={pagina}")
+                    });
+                }
+            }
+        }
+        desde = inicio_token;
+    }
+    por_pagina
+        .into_iter()
+        .map(|(pagina, url)| (url, pagina))
+        .collect()
+}
+
+/// Preguntas/respuestas públicas del SOCE para un código de proceso
+/// (deriva el ID numérico internamente). Errores genéricos en español.
+pub async fn preguntas_respuestas(codigo: &str) -> Result<Vec<PreguntaRespuesta>, CommandError> {
+    preguntas_respuestas_en(BASE_PROD, codigo).await
+}
+
+/// Como [`preguntas_respuestas`] pero con base configurable (tests).
+/// Página 1: `GET {base}/PC/pregunta.cpe?id={id}%2C&pagina=1`. Las páginas
+/// siguientes se siguen desde los hrefs TOKENEADOS de la página 1 (no con
+/// el ID numérico): antes de seguir cada una se valida https + host SOCE
+/// y se reescribe a la base efectiva (en producción es la misma URL). La
+/// guarda de pertenencia se aplica en cada página: si una no pertenece al
+/// proceso, se detiene la agregación conservando lo ya recolectado.
+/// Topes: [`MAX_PAGINAS_PREGUNTAS`] páginas y [`MAX_PREGUNTAS`] entradas;
+/// cada página con el tope de 5 MB de `fetch_html`.
+pub(crate) async fn preguntas_respuestas_en(
+    base: &str,
+    codigo: &str,
+) -> Result<Vec<PreguntaRespuesta>, CommandError> {
+    // Catálogo electrónico (`CE-…`): sin pestaña de preguntas en el SOCE;
+    // jamás se pide nada a la red (mismo criterio que los documentos).
+    if es_codigo_catalogo(codigo) {
+        return Ok(Vec::new());
+    }
+    // Misma regla de confianza del ID que en documentos: sufijo corto
+    // (<6 dígitos) jamás se pide al SOCE (puede resolver a otro proceso).
+    if id_numerico_no_confiable(codigo) {
+        return Ok(Vec::new());
+    }
+    let id = id_numerico(codigo).ok_or_else(|| CommandError {
+        codigo: "INVALID_CODE".to_string(),
+        mensaje: "No se pudo obtener el código numérico del proceso.".to_string(),
+    })?;
+    let base_limpia = base.trim_end_matches('/');
+    let url_base = reqwest::Url::parse(base_limpia).map_err(|_| error_generico())?;
+    let host = url_base
+        .host_str()
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| HOST_SOCE.to_string());
+    let solo_https = url_base.scheme() == "https";
+    let http = construir_cliente(&host, solo_https, TIMEOUT_HTTP)?;
+
+    let url_pagina1 = {
+        let mut u = reqwest::Url::parse(&format!("{base_limpia}/PC/pregunta.cpe"))
+            .map_err(|_| error_generico())?;
+        u.query_pairs_mut()
+            .append_pair("id", &format!("{id},"))
+            .append_pair("pagina", "1");
+        u.to_string()
+    };
+    let html1 = fetch_html(&http, &url_pagina1).await?;
+    if !html_pertenece_a(&html1, codigo) {
+        return Ok(Vec::new());
+    }
+    if html1.contains("No se han realizado preguntas") {
+        return Ok(Vec::new());
+    }
+    let mut acumulado = parsear_preguntas(&html1);
+    let mut paginas_fetcheadas = 1usize;
+    for (url_absoluta, pagina) in paginas_siguientes(&html1) {
+        if pagina <= 1
+            || acumulado.len() >= MAX_PREGUNTAS
+            || paginas_fetcheadas >= MAX_PAGINAS_PREGUNTAS
+        {
+            break;
+        }
+        // Los hrefs vienen del HTML del servidor: exigir https + host SOCE
+        // antes de seguirlos (en producción la URL efectiva es la misma).
+        if !url_soce_permitida(&url_absoluta) {
+            continue;
+        }
+        let Some(url_efectiva) = reescribir_a_base(base_limpia, &url_absoluta) else {
+            continue;
+        };
+        let html = match fetch_html(&http, &url_efectiva).await {
+            Ok(h) => h,
+            Err(_) => break,
+        };
+        paginas_fetcheadas += 1;
+        if !html_pertenece_a(&html, codigo) {
+            break;
+        }
+        for entrada in parsear_preguntas(&html) {
+            if acumulado.len() >= MAX_PREGUNTAS {
+                break;
+            }
+            acumulado.push(entrada);
+        }
+    }
+    Ok(acumulado)
+}
+
+/// Descarga un archivo anexo del SOCE (producción: solo https del host
+/// `www.compraspublicas.gob.ec`). Tope de 25 MiB abortable por chunks;
+/// errores genéricos sin eco de la URL.
+// El flujo productivo usa `descargar_en` con la base del portal; este
+// wrapper queda como API de producción validada (y lo ejercitan los tests).
+#[allow(dead_code)]
+pub(crate) async fn descargar_bytes(url: &str) -> Result<Vec<u8>, CommandError> {
+    if !url_soce_permitida(url) {
+        return Err(CommandError {
+            codigo: "INVALID_FILE_TYPE".to_string(),
+            mensaje: "URL no permitida.".to_string(),
+        });
+    }
+    descargar_en(HOST_BASE_PROD, url).await
+}
+
+/// Como [`descargar_bytes`] pero re-escribiendo scheme+host+puerto a `base`
+/// (path y query intactos): en tests permite servir los archivos desde el
+/// mock pese a que las URLs del parser apuntan a producción. La URL
+/// efectiva siempre queda en el host de `base`, con redirects acotados a
+/// ese mismo host.
+pub(crate) async fn descargar_en(base: &str, url: &str) -> Result<Vec<u8>, CommandError> {
+    let base_limpia = base.trim_end_matches('/');
+    let Some(destino) = reescribir_a_base(base_limpia, url) else {
+        return Err(CommandError {
+            codigo: "INVALID_FILE_TYPE".to_string(),
+            mensaje: "URL no permitida.".to_string(),
+        });
+    };
+    let url_base = reqwest::Url::parse(base_limpia).map_err(|_| error_descarga())?;
+    let host = url_base
+        .host_str()
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| HOST_SOCE.to_string());
+    let solo_https = url_base.scheme() == "https";
+    let http =
+        construir_cliente(&host, solo_https, TIMEOUT_DESCARGA).map_err(|_| error_descarga())?;
+    match descargar_cuerpo(&http, &destino, MAX_BYTES_DESCARGA).await {
+        Ok(bytes) => Ok(bytes),
+        Err(FallaDescarga::MuyGrande) => Err(error_muy_grande_descarga()),
+        Err(FallaDescarga::Generica) => Err(error_descarga()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Búsquedas públicas del SOCE: Necesidades de Contratación (NCO) e
+// Ínfimas Cuantía (IC)
+// ---------------------------------------------------------------------------
+
+/// Una necesidad de contratación del listado público NCO
+/// (`FrmNCOListado.cpe` / `NCORetornaRegistros.cpe`). Espejo del tipo TS
+/// `NecesidadSoce`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NecesidadSoce {
+    pub codigo: String,
+    pub tipo_necesidad: Option<String>,
+    pub fecha_publicacion: Option<String>,
+    pub provincia: Option<String>,
+    pub canton: Option<String>,
+    pub descripcion: Option<String>,
+    pub estado: Option<String>,
+    pub fecha_limite_proformas: Option<String>,
+    pub entidad: Option<String>,
+    pub direccion_entrega: Option<String>,
+    pub contacto: Option<String>,
+}
+
+/// Una ínfima cuantía registrada en el buscador público IC
+/// (`buscarInfima.cpe` vía `servicio/interfazWeb.php`, clase
+/// `TcomInfima`). Mapeo de claves cortas de la respuesta a campos con
+/// nombre. Espejo del tipo TS `InfimaSoce`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InfimaSoce {
+    /// `n` — número de factura.
+    pub numero_factura: Option<String>,
+    /// `f` — fecha de emisión de la factura.
+    pub fecha_factura: Option<String>,
+    /// `c` — código CPC del producto/servicio.
+    pub cpc: Option<String>,
+    /// `d` — descripción del CPC.
+    pub descripcion_cpc: Option<String>,
+    /// `r` — razón social del proveedor.
+    pub razon_social: Option<String>,
+    /// `co` — objeto de compra.
+    pub objeto_compra: Option<String>,
+    /// `ca` — cantidad (llega como string numérico).
+    pub cantidad: Option<f64>,
+    /// `t` — costo unitario.
+    pub costo_unitario: Option<f64>,
+    /// `ca × t` (el JS de la página lo calcula igual al mostrar «Valor»).
+    pub valor: Option<f64>,
+    /// `j` — justificativo.
+    pub justificativo: Option<String>,
+    /// `ct` — tipo de compra (etiqueta de texto, p. ej. «Otros Servicios»).
+    pub tipo_compra: Option<String>,
+    /// `nom` — responsable de asuntos administrativos (≠ `no`, funcionario).
+    pub responsable: Option<String>,
+}
+
+/// Criterios de búsqueda IC (argumento del comando). Todos opcionales:
+/// el backend no busca si factura, CPC y objeto vienen vacíos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BusquedaInfimaSoce {
+    pub factura: Option<String>,
+    pub cpc: Option<String>,
+    pub objeto: Option<String>,
+    /// Valor del select de tipo de compra de la página (`""` = TODOS).
+    pub tipo_compra: Option<String>,
+}
+
+/// Texto recortado de un campo JSON (string no vacío o número tal cual).
+fn valor_json_texto(valor: &serde_json::Value) -> Option<String> {
+    match valor {
+        serde_json::Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn texto_campo_json(obj: &serde_json::Value, clave: &str) -> Option<String> {
+    obj.get(clave).and_then(valor_json_texto)
+}
+
+/// Número de un campo JSON (número o string numérico; `,` decimal aceptado).
+fn numero_campo_json(obj: &serde_json::Value, clave: &str) -> Option<f64> {
+    match obj.get(clave) {
+        Some(serde_json::Value::Number(n)) => n.as_f64().filter(|x| x.is_finite() && *x >= 0.0),
+        Some(serde_json::Value::String(s)) => s
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite() && *x >= 0.0),
+        _ => None,
+    }
+}
+
+/// Fecha `AAAA-MM-DD HH:mm:ss` (forma viva SOCE) → `AAAA-MM-DDTHH:mm:ss`
+/// para que el frontend la formatee con `Date` de forma fiable.
+fn normalizar_fecha_soce(fecha: &str) -> String {
+    normalizar_fecha(fecha.trim())
+}
+
+/// Una fila NCO desde su objeto JSON (claves del endpoint DataTables).
+fn necesidad_desde_json(obj: &serde_json::Value) -> Option<NecesidadSoce> {
+    let codigo = texto_campo_json(obj, "codigo_contratacion")?;
+    let provincia_cruda = texto_campo_json(obj, "provincia");
+    let (provincia, canton) = match provincia_cruda.as_deref() {
+        Some(cruda) => match cruda.split_once(" - ") {
+            Some((p, c)) => (Some(p.trim().to_string()), Some(c.trim().to_string())),
+            None => (Some(cruda.to_string()), texto_campo_json(obj, "canton")),
+        },
+        None => (None, texto_campo_json(obj, "canton")),
+    };
+    let entidad = texto_campo_json(obj, "razon_social").or_else(|| {
+        let url_html = texto_campo_json(obj, "url")?;
+        let limpio = texto_limpio(&url_html);
+        if limpio.is_empty() {
+            None
+        } else {
+            Some(limpio)
+        }
+    });
+    let contacto = texto_campo_json(obj, "contacto")
+        .map(|c| texto_limpio(&c))
+        .filter(|c| !c.is_empty())
+        .or_else(|| texto_campo_json(obj, "funcionario_encargado"));
+    Some(NecesidadSoce {
+        codigo,
+        tipo_necesidad: texto_campo_json(obj, "tipo_necesidad"),
+        fecha_publicacion: texto_campo_json(obj, "fecha_publicacion")
+            .map(|f| normalizar_fecha_soce(&f)),
+        provincia,
+        canton,
+        descripcion: texto_campo_json(obj, "objeto_contratacion"),
+        estado: texto_campo_json(obj, "estado"),
+        fecha_limite_proformas: texto_campo_json(obj, "fecha_limite_propuesta")
+            .map(|f| normalizar_fecha_soce(&f)),
+        entidad,
+        direccion_entrega: texto_campo_json(obj, "direccion_entrega"),
+        contacto,
+    })
+}
+
+/// Respaldo HTML de `parsear_necesidades`: filas `<tr>` de la tabla
+/// pública con las 10 columnas conocidas (la fila de encabezado y
+/// cualquier fila cuyo código no empieza con `NIC-` se saltan).
+fn parsear_necesidades_html(html: &str) -> Vec<NecesidadSoce> {
+    let mut salida: Vec<NecesidadSoce> = Vec::new();
+    let bajo = html.to_lowercase();
+    let mut desde = 0usize;
+    while let Some(rel) = bajo[desde..].find("<tr") {
+        let ini = desde + rel;
+        let fin = bajo[ini..]
+            .find("</tr>")
+            .map(|p| ini + p)
+            .unwrap_or(html.len());
+        let fila = &html[ini..fin];
+        let celdas = celdas_de_fila(fila);
+        if celdas.len() >= 10 && celdas[1].starts_with("NIC-") {
+            let (provincia, canton) = match celdas[3].split_once(" - ") {
+                Some((p, c)) => (Some(p.trim().to_string()), Some(c.trim().to_string())),
+                None => (Some(celdas[3].clone()), None),
+            };
+            salida.push(NecesidadSoce {
+                codigo: celdas[1].clone(),
+                tipo_necesidad: texto_opcional_html(&celdas[0]),
+                fecha_publicacion: texto_opcional_html(&celdas[2])
+                    .map(|f| normalizar_fecha_soce(&f)),
+                provincia,
+                canton,
+                descripcion: texto_opcional_html(&celdas[4]),
+                estado: texto_opcional_html(&celdas[5]),
+                fecha_limite_proformas: texto_opcional_html(&celdas[6])
+                    .map(|f| normalizar_fecha_soce(&f)),
+                entidad: texto_opcional_html(&celdas[7]),
+                direccion_entrega: texto_opcional_html(&celdas[8]),
+                contacto: texto_opcional_html(&celdas[9]),
+            });
+            if salida.len() >= 500 {
+                break;
+            }
+        }
+        desde = fin.max(ini + 1);
+    }
+    salida
+}
+
+fn texto_opcional_html(texto: &str) -> Option<String> {
+    let limpio = texto_limpio(texto);
+    if limpio.is_empty() {
+        None
+    } else {
+        Some(limpio)
+    }
+}
+
+/// Celdas (`<td>`/`<th>`) de una fila HTML: texto limpio de cada celda en
+/// orden, cortando en la próxima celda o en el cierre de la fila.
+fn celdas_de_fila(fila: &str) -> Vec<String> {
+    let bajo = fila.to_lowercase();
+    let mut inicios: Vec<usize> = Vec::new();
+    let mut desde = 0usize;
+    while desde < bajo.len() {
+        let sig_td = bajo[desde..].find("<td").map(|p| desde + p);
+        let sig_th = bajo[desde..].find("<th").map(|p| desde + p);
+        let siguiente = match (sig_td, sig_th) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some(ini) = siguiente else {
+            break;
+        };
+        inicios.push(ini);
+        desde = ini + 3;
+    }
+    let mut celdas: Vec<String> = Vec::new();
+    for (k, &ini) in inicios.iter().enumerate() {
+        let fin_seg = inicios.get(k + 1).copied().unwrap_or(fila.len());
+        let seg = &fila[ini..fin_seg];
+        let limite = seg
+            .find("</td>")
+            .or_else(|| seg.find("</TD>"))
+            .map(|p| p)
+            .unwrap_or(seg.len());
+        celdas.push(texto_limpio(&seg[..limite]));
+    }
+    celdas
+}
+
+/// Parsea el resultado de búsqueda NCO: el JSON del endpoint DataTables
+/// (`{"iTotalRecords":…,"data":[{…}]}`; se acepta también la clave
+/// legada `aaData`) o, si no viene JSON, la tabla HTML pública. La celda
+/// «Provincia - Cantón» se parte en provincia/cantón. Tope: 500 filas.
+pub fn parsear_necesidades(html_o_json: &str) -> Vec<NecesidadSoce> {
+    let limpio = html_o_json.trim();
+    if limpio.starts_with('{') {
+        let Ok(valor) = serde_json::from_str::<serde_json::Value>(limpio) else {
+            return Vec::new();
+        };
+        let Some(arr) = valor
+            .get("data")
+            .or_else(|| valor.get("aaData"))
+            .and_then(|v| v.as_array())
+        else {
+            return Vec::new();
+        };
+        let mut salida: Vec<NecesidadSoce> = Vec::new();
+        for fila in arr {
+            if let Some(n) = necesidad_desde_json(fila) {
+                salida.push(n);
+                if salida.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        return salida;
+    }
+    parsear_necesidades_html(html_o_json)
+}
+
+/// Columnas NCO en el orden del endpoint (para los parámetros legados
+/// DataTables 1.9 que el servidor sí entiende) y su ordenabilidad.
+const COLUMNAS_NCO: [&str; 10] = [
+    "tipo_necesidad",
+    "codigo_contratacion",
+    "fecha_publicacion",
+    "provincia",
+    "objeto_contratacion",
+    "estado",
+    "fecha_limite_propuesta",
+    "url",
+    "direccion_entrega",
+    "contacto",
+];
+const ORDENABLES_NCO: [bool; 10] = [
+    false, true, false, false, false, true, false, false, false, true,
+];
+
+/// Parámetros legados DataTables 1.9 para la búsqueda por descripción en
+/// la columna 4 (`objeto_contratacion`), orden por código descendente
+/// (mismo orden que pone la página).
+fn params_nco(descripcion: &str, inicio: usize, largo: usize, eco: u32) -> Vec<(String, String)> {
+    let mut pares: Vec<(String, String)> = vec![
+        ("sEcho".to_string(), eco.to_string()),
+        ("iColumns".to_string(), "10".to_string()),
+        ("sColumns".to_string(), ",".repeat(9)),
+        ("iDisplayStart".to_string(), inicio.to_string()),
+        ("iDisplayLength".to_string(), largo.to_string()),
+    ];
+    for (i, col) in COLUMNAS_NCO.iter().enumerate() {
+        pares.push((format!("mDataProp_{i}"), col.to_string()));
+        pares.push((
+            format!("sSearch_{i}"),
+            if i == 4 {
+                descripcion.to_string()
+            } else {
+                String::new()
+            },
+        ));
+        pares.push((format!("bRegex_{i}"), "false".to_string()));
+        pares.push((format!("bSearchable_{i}"), "true".to_string()));
+        pares.push((
+            format!("bSortable_{i}"),
+            if ORDENABLES_NCO[i] { "true" } else { "false" }.to_string(),
+        ));
+    }
+    pares.push(("sSearch".to_string(), String::new()));
+    pares.push(("bRegex".to_string(), "false".to_string()));
+    pares.push(("iSortCol_0".to_string(), "1".to_string()));
+    pares.push(("sSortDir_0".to_string(), "desc".to_string()));
+    pares.push(("iSortingCols".to_string(), "1".to_string()));
+    pares
+}
+
+/// Busca necesidades de contratación (NIC) en el listado público NCO del
+/// SOCE por descripción del objeto. Descripción vacía (tras trim) ⇒ lista
+/// vacía SIN tocar la red (el frontend además exige ≥5 caracteres, como
+/// la página oficial). Una sola página de hasta 500 filas.
+pub async fn buscar_necesidades(descripcion: &str) -> Result<Vec<NecesidadSoce>, CommandError> {
+    buscar_necesidades_en(BASE_PROD, descripcion).await
+}
+
+/// Como [`buscar_necesidades`] pero con base configurable (tests).
+/// POST DataTables legado a `{base}/NCO/NCORetornaRegistros.cpe?lot=1`,
+/// con sesión cebada desde la página pública de listado.
+pub(crate) async fn buscar_necesidades_en(
+    base: &str,
+    descripcion: &str,
+) -> Result<Vec<NecesidadSoce>, CommandError> {
+    let desc = descripcion.trim();
+    if desc.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (http, base_limpia) = cliente_para_base(base, TIMEOUT_DESCARGA)?;
+    let cookie = primar_sesion(&http, &format!("{base_limpia}/NCO/FrmNCOListado.cpe")).await;
+    let mut url = reqwest::Url::parse(&format!("{base_limpia}/NCO/NCORetornaRegistros.cpe"))
+        .map_err(|_| error_busqueda_soce())?;
+    url.query_pairs_mut().append_pair("lot", "1");
+    let pares = params_nco(desc, 0, 500, 1);
+    let (cuerpo, _x_json) = post_form_cuerpo(
+        &http,
+        url.as_str(),
+        &pares,
+        &cookie,
+        crate::sercop::MAX_BYTES_PROD,
+    )
+    .await
+    .map_err(|_| error_busqueda_soce())?;
+    Ok(parsear_necesidades(&bytes_a_texto(cuerpo)))
+}
+
+/// Una fila IC desde su objeto JSON (claves cortas del endpoint).
+fn infima_desde_json(obj: &serde_json::Value) -> Option<InfimaSoce> {
+    let cantidad = numero_campo_json(obj, "ca");
+    let costo_unitario = numero_campo_json(obj, "t");
+    let valor = match (cantidad, costo_unitario) {
+        (Some(c), Some(t)) => Some((c * t * 10000.0).round() / 10000.0),
+        _ => None,
+    };
+    let infima = InfimaSoce {
+        numero_factura: texto_campo_json(obj, "n"),
+        fecha_factura: texto_campo_json(obj, "f"),
+        cpc: texto_campo_json(obj, "c"),
+        descripcion_cpc: texto_campo_json(obj, "d"),
+        razon_social: texto_campo_json(obj, "r"),
+        objeto_compra: texto_campo_json(obj, "co"),
+        cantidad,
+        costo_unitario,
+        valor,
+        justificativo: texto_campo_json(obj, "j"),
+        tipo_compra: texto_campo_json(obj, "ct"),
+        responsable: texto_campo_json(obj, "nom"),
+    };
+    let todo_vacio = infima.numero_factura.is_none()
+        && infima.cpc.is_none()
+        && infima.objeto_compra.is_none()
+        && infima.razon_social.is_none()
+        && infima.cantidad.is_none()
+        && infima.costo_unitario.is_none();
+    if todo_vacio { None } else { Some(infima) }
+}
+
+/// Parsea el payload IC: el JSON del header `X-JSON` de Prototype
+/// (envuelto en paréntesis: `([…])`) o un arreglo JSON directo. Tope: 500.
+pub fn parsear_infimas_soce(payload: &str) -> Vec<InfimaSoce> {
+    let limpio = payload
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .trim();
+    let Ok(valor) = serde_json::from_str::<serde_json::Value>(limpio) else {
+        return Vec::new();
+    };
+    let Some(arr) = valor.as_array() else {
+        return Vec::new();
+    };
+    let mut salida: Vec<InfimaSoce> = Vec::new();
+    for fila in arr {
+        if let Some(i) = infima_desde_json(fila) {
+            salida.push(i);
+            if salida.len() >= 500 {
+                break;
+            }
+        }
+    }
+    salida
+}
+
+/// Ventana de fechas por defecto del formulario IC: últimos ~6 meses
+/// (la página precarga ese rango, de solo-lectura, y valida ≤6 meses).
+fn ventana_fechas_ic() -> (String, String) {
+    let hoy = chrono::Utc::now().date_naive();
+    let inicio = hoy - chrono::TimeDelta::days(182);
+    (
+        inicio.format("%Y-%m-%d").to_string(),
+        hoy.format("%Y-%m-%d").to_string(),
+    )
+}
+
+/// Busca ínfimas cuantía registradas en el buscador público IC del SOCE.
+/// Sin factura/CPC/objeto ⇒ lista vacía sin tocar la red (el frontend
+/// aplica la misma regla). Pagina de 20 en 20 (tamaño fijo de la página)
+/// hasta agotar resultados o el tope de 500.
+pub async fn buscar_infimas_soce(
+    consulta: &BusquedaInfimaSoce,
+) -> Result<Vec<InfimaSoce>, CommandError> {
+    buscar_infimas_soce_en(BASE_PROD, consulta).await
+}
+
+/// Como [`buscar_infimas_soce`] pero con base configurable (tests).
+/// POST a `{base}/servicio/interfazWeb.php` (`__class=TcomInfima`,
+/// `__action=buscarInfimaxEntidad`, mismos campos serializados del
+/// formulario público), con sesión cebada desde el formulario IC. El
+/// resultado viaja en el header `X-JSON` (Prototype); si no viniera, se
+/// usa el cuerpo como respaldo.
+pub(crate) async fn buscar_infimas_soce_en(
+    base: &str,
+    consulta: &BusquedaInfimaSoce,
+) -> Result<Vec<InfimaSoce>, CommandError> {
+    let factura = consulta.factura.as_deref().unwrap_or("").trim();
+    let cpc = consulta.cpc.as_deref().unwrap_or("").trim();
+    let objeto = consulta.objeto.as_deref().unwrap_or("").trim();
+    if factura.is_empty() && cpc.is_empty() && objeto.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tipo_compra = consulta.tipo_compra.as_deref().unwrap_or("").trim();
+    let (http, base_limpia) = cliente_para_base(base, TIMEOUT_DESCARGA)?;
+    let cookie = primar_sesion(&http, &format!("{base_limpia}/IC/buscarInfima.cpe")).await;
+    let (f_inicio, f_fin) = ventana_fechas_ic();
+    let url = format!("{base_limpia}/servicio/interfazWeb.php");
+
+    let mut acumulado: Vec<InfimaSoce> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let pares: Vec<(String, String)> = vec![
+            ("__class".to_string(), "TcomInfima".to_string()),
+            ("__action".to_string(), "buscarInfimaxEntidad".to_string()),
+            ("txtEntidadContratante".to_string(), String::new()),
+            ("cmbEntidad".to_string(), String::new()),
+            ("txtNroFactInfima".to_string(), factura.to_string()),
+            ("txtIdProducto".to_string(), cpc.to_string()),
+            ("txtObsInfima".to_string(), objeto.to_string()),
+            ("txtCodTipoCompraTab".to_string(), "176".to_string()),
+            ("txtCodTipoCompra".to_string(), tipo_compra.to_string()),
+            ("txtMes".to_string(), "0".to_string()),
+            ("txtAnio".to_string(), "0".to_string()),
+            ("f_inicio".to_string(), f_inicio.clone()),
+            ("f_fin".to_string(), f_fin.clone()),
+            ("count".to_string(), String::new()),
+            ("paginaActual".to_string(), offset.to_string()),
+            ("estado".to_string(), String::new()),
+            ("trx".to_string(), String::new()),
+        ];
+        let (cuerpo, x_json) =
+            post_form_cuerpo(&http, &url, &pares, &cookie, crate::sercop::MAX_BYTES_PROD)
+                .await
+                .map_err(|_| error_busqueda_soce())?;
+        let payload = match &x_json {
+            Some(x) if !x.trim().is_empty() => x.clone(),
+            _ => bytes_a_texto(cuerpo),
+        };
+        let pagina = parsear_infimas_soce(&payload);
+        let es_ultima = pagina.len() < 20;
+        for fila in pagina {
+            if acumulado.len() >= 500 {
+                break;
+            }
+            acumulado.push(fila);
+        }
+        if es_ultima || acumulado.len() >= 500 {
+            break;
+        }
+        offset += 20;
+    }
+    Ok(acumulado)
 }
 
 /// Categoría de la fila: último `<th>` de GRUPO del segmento. Se descartan
@@ -466,6 +1610,26 @@ mod tests {
     /// «Archivo opcional»/IDN.
     const FIXTURE: &str = include_str!("../tests/fixtures/soce_tab_documentos.html");
 
+    /// Extracto (página 1, primeras 2 entradas) de la captura viva
+    /// `soce-preguntas.html` (proceso `SIE-CNT-005-2009-001`).
+    const FIXTURE_PREGUNTAS: &str = include_str!("../tests/fixtures/soce_preguntas.html");
+
+    /// Bloque de entrada con la forma viva (etiquetas con `&oacute;`).
+    fn entrada_pregunta_html(pregunta: &str, respuesta: &str, fecha: &str) -> String {
+        format!(
+            "<td class=\"cuerpo\"><p><span class=\"marcaRoja\">Pregunta N</span></p>\
+             <p><span class=\"tituloAzulPq\">Pregunta / Aclaraci&oacute;n :</span> {pregunta}<br></p>\
+             <p><span class=\"tituloAzulPq\">Respuesta / Aclaraci&oacute;n :</span>: {respuesta}<br></p>\
+             <p><span class=\"tituloAzulPq\">Fecha Pregunta </span>: {fecha}<br></p>\
+             <p><span class=\"tituloAzulPq\">Archivo(s) Relacionado(s) :</span> </p></td>"
+        )
+    }
+
+    /// Encabezado SOCE con el código visible del proceso.
+    fn encabezado_html(codigo_visible: &str) -> String {
+        format!("<td><span>CÓDIGO:</span></td><td>{codigo_visible}</td>")
+    }
+
     #[test]
     fn id_numerico_tabla() {
         let casos: &[(&str, Option<&str>)] = &[
@@ -608,6 +1772,442 @@ mod tests {
         assert_eq!(id_recibido.as_deref(), Some("2038476,"));
     }
 
+    #[test]
+    fn html_pertenece_a_recorta_sufijo_numerico() {
+        let html = encabezado_html("SIE-HGLPS-2026-020");
+        assert!(html_pertenece_a(&html, "SIE-HGLPS-2026-020-2038476"));
+        assert!(html_pertenece_a(&html, "SIE-HGLPS-2026-020"));
+        assert!(!html_pertenece_a(&html, "SIE-OTRO-2026-020-9999"));
+        assert!(!html_pertenece_a(&html, ""));
+        // Sin sufijo numérico la base es el código completo.
+        assert_eq!(base_codigo("SIE-CNT-005-2009-001"), "SIE-CNT-005-2009");
+        assert_eq!(base_codigo("CE-20260002969199-2455"), "CE-20260002969199");
+        assert_eq!(base_codigo("SIE-ABC"), "SIE-ABC");
+    }
+
+    #[test]
+    fn parsea_fixture_preguntas_viva() {
+        let entradas = parsear_preguntas(FIXTURE_PREGUNTAS);
+        assert_eq!(entradas.len(), 2, "{entradas:?}");
+        let primera = &entradas[0];
+        assert!(
+            primera.pregunta.contains("ACLARACION"),
+            "pregunta inesperada: {}",
+            primera.pregunta
+        );
+        assert!(
+            primera
+                .respuesta
+                .as_deref()
+                .is_some_and(|r| r.contains("PLIEGOS")),
+            "respuesta inesperada: {:?}",
+            primera.respuesta
+        );
+        assert!(
+            primera
+                .fecha_pregunta
+                .as_deref()
+                .is_some_and(|f| f.starts_with("2009-02-28")),
+            "fecha inesperada: {:?}",
+            primera.fecha_pregunta
+        );
+        assert_eq!(primera.archivos.len(), 1, "{primera:?}");
+        assert!(
+            primera.archivos[0].nombre.contains("Pliegos 005.pdf"),
+            "archivo inesperado: {:?}",
+            primera.archivos[0]
+        );
+        assert!(
+            primera.archivos[0].url.as_deref().is_some_and(
+                |u| u.ends_with("Archivo=eLD9-T3dfUmZmYWPTf0KBOT-t1NcCHN9kF57N9qjCE4,")
+            ),
+            "url inesperada: {:?}",
+            primera.archivos[0].url
+        );
+        assert!(
+            entradas[1].pregunta.contains("proporcionar los pliegos"),
+            "segunda pregunta inesperada: {}",
+            entradas[1].pregunta
+        );
+        assert!(entradas[1].archivos.is_empty(), "{entradas:?}");
+        assert!(
+            parsear_preguntas(
+                "<p>No se han realizado preguntas en este Proceso de Contratación</p>"
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn paginas_siguientes_dedupe_por_pagina_y_ordena() {
+        let paginas = paginas_siguientes(FIXTURE_PREGUNTAS);
+        let numeros: Vec<u32> = paginas.iter().map(|(_, n)| *n).collect();
+        assert_eq!(numeros, vec![2, 3, 4], "{paginas:?}");
+        assert!(
+            paginas[0].0.starts_with(
+                "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/pregunta.cpe?id="
+            ),
+            "{}",
+            paginas[0].0
+        );
+        // Misma página dos veces con tokens distintos: gana la primera.
+        let html = "<a href='pregunta.cpe?id=TOKENPRIMERO,&pagina=2 '>2</a> \
+                    <a href='pregunta.cpe?id=TOKENSEGUNDO,&pagina=2'> <img></a> \
+                    <a href=\"pregunta.cpe?id=TOKEN3,&amp;pagina=3\">3</a>";
+        let paginas = paginas_siguientes(html);
+        assert_eq!(paginas.len(), 2, "{paginas:?}");
+        assert!(
+            paginas[0].0.contains("id=TOKENPRIMERO,"),
+            "{}",
+            paginas[0].0
+        );
+        assert_eq!(paginas[1].1, 3);
+    }
+
+    #[tokio::test]
+    async fn documentos_soce_en_guarda_documentos_de_otro_proceso() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/tab.php"))
+            .and(query_param("id", "123456,"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(FIXTURE.to_string(), "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+        // El fixture es de SIE-HGLPS-2026-020: para otro código (con ID
+        // confiable ≥6 dígitos, que sí llega a la red) la guarda de
+        // pertenencia devuelve lista vacía (jamás documentos ajenos).
+        let docs = documentos_soce_en(&server.uri(), "SIE-OTRO-2026-099-123456")
+            .await
+            .expect("la guarda devuelve vacío, no error");
+        assert!(docs.is_empty(), "{docs:?}");
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert_eq!(peticiones.len(), 1, "con ID confiable sí hubo petición");
+    }
+
+    #[tokio::test]
+    async fn documentos_y_preguntas_id_corto_no_piden() {
+        let server = MockServer::start().await;
+        // Sufijo de 5 dígitos (caso vivo GADCM 21126): no es el ID global
+        // de solicompra; jamás se pide nada a la red, lista vacía sin error.
+        let docs = documentos_soce_en(&server.uri(), "SIE-GADCM-2025-005-21126")
+            .await
+            .expect("ID corto devuelve vacío, no error");
+        assert!(docs.is_empty(), "{docs:?}");
+        let entradas = preguntas_respuestas_en(&server.uri(), "SIE-GADCM-2025-005-21126")
+            .await
+            .expect("ID corto devuelve vacío, no error");
+        assert!(entradas.is_empty(), "{entradas:?}");
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert!(peticiones.is_empty(), "ID corto no debió salir a la red");
+        assert!(id_numerico_no_confiable("SIE-GADCM-2025-005-21126"));
+        assert!(id_numerico_no_confiable("CE-20260002969199-2455"));
+        assert!(!id_numerico_no_confiable("SIE-HGLPS-2026-020-2038476"));
+        assert!(!id_numerico_no_confiable("SIE-ABC"));
+    }
+
+    #[tokio::test]
+    async fn preguntas_agrega_pagina2_con_token_propio() {
+        let server = MockServer::start().await;
+        let pagina1 = format!(
+            "{}{}<a href='pregunta.cpe?id=TOKENPAG2,&pagina=2 '>2</a>",
+            encabezado_html("SIE-HGLPS-2026-020"),
+            entrada_pregunta_html(
+                "Primera pregunta de prueba",
+                "Respuesta uno",
+                "2026-01-01 10:00:00"
+            )
+        );
+        let pagina2 = format!(
+            "{}{}",
+            encabezado_html("SIE-HGLPS-2026-020"),
+            entrada_pregunta_html(
+                "Segunda pregunta de prueba",
+                "Respuesta dos",
+                "2026-01-02 11:00:00"
+            )
+        );
+        Mock::given(method("GET"))
+            .and(path("/PC/pregunta.cpe"))
+            .and(query_param("id", "2038476,"))
+            .and(query_param("pagina", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(pagina1, "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/compras/PC/pregunta.cpe"))
+            .and(query_param("id", "TOKENPAG2,"))
+            .and(query_param("pagina", "2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(pagina2, "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+
+        let entradas = preguntas_respuestas_en(&server.uri(), "SIE-HGLPS-2026-020-2038476")
+            .await
+            .expect("debe agregar ambas páginas");
+        assert_eq!(entradas.len(), 2, "{entradas:?}");
+        assert!(entradas[1].pregunta.contains("Segunda pregunta"));
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert_eq!(peticiones.len(), 2, "página 1 + página 2 tokenizada");
+        let id_segunda = peticiones[1]
+            .url
+            .query_pairs()
+            .find(|(k, _)| k == "id")
+            .map(|(_, v)| v.into_owned());
+        assert_eq!(
+            id_segunda.as_deref(),
+            Some("TOKENPAG2,"),
+            "la página 2 se pide con su token, no con el ID numérico"
+        );
+    }
+
+    #[tokio::test]
+    async fn preguntas_guarda_pagina_de_otro_proceso_devuelve_vacio() {
+        let server = MockServer::start().await;
+        let ajena = format!(
+            "{}{}",
+            encabezado_html("SIE-CNT-005-2009-001"),
+            entrada_pregunta_html("Pregunta ajena", "Respuesta ajena", "2009-02-28 10:03:32")
+        );
+        Mock::given(method("GET"))
+            .and(path("/PC/pregunta.cpe"))
+            .and(query_param("pagina", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(ajena, "text/html; charset=utf-8"),
+            )
+            .mount(&server)
+            .await;
+        let entradas = preguntas_respuestas_en(&server.uri(), "SIE-HGLPS-2026-020-2038476")
+            .await
+            .expect("la guarda devuelve vacío, no error");
+        assert!(entradas.is_empty(), "{entradas:?}");
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert_eq!(peticiones.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn preguntas_ce_no_pide_nada() {
+        let server = MockServer::start().await;
+        let entradas = preguntas_respuestas_en(&server.uri(), "CE-20260002969199-2455")
+            .await
+            .expect("CE- devuelve vacío sin consultar el SOCE");
+        assert!(entradas.is_empty(), "{entradas:?}");
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert!(peticiones.is_empty(), "CE- no debió salir a la red");
+    }
+
+    #[tokio::test]
+    async fn descargar_bytes_rechaza_urls_ajenas_sin_red() {
+        for url in [
+            "https://evil.example.com/x.pdf",
+            "http://www.compraspublicas.gob.ec/x.pdf",
+            "no-es-url",
+        ] {
+            let err = descargar_bytes(url).await.expect_err("URL no permitida");
+            assert_eq!(err.codigo, "INVALID_FILE_TYPE", "url={url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn descargar_en_reescribe_host_al_mock() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/compras/PC/bajarArchivo.cpe"))
+            .and(query_param("Archivo", "TOKEN123,"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw("contenido", "application/octet-stream"),
+            )
+            .mount(&server)
+            .await;
+        let bytes = descargar_en(
+            &server.uri(),
+            "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/PC/bajarArchivo.cpe?Archivo=TOKEN123,",
+        )
+        .await
+        .expect("descarga reescrita al mock");
+        assert_eq!(bytes, b"contenido");
+    }
+
+    /// Respuesta recortada del endpoint NCO (forma real DataTables legada).
+    const FIXTURE_NCO: &str = include_str!("../tests/fixtures/soce_nco.json");
+
+    /// Página recortada de filas IC (claves cortas del endpoint).
+    const FIXTURE_IC: &str = include_str!("../tests/fixtures/soce_ic.json");
+
+    #[test]
+    fn parsea_fixture_nco_json() {
+        let filas = parsear_necesidades(FIXTURE_NCO);
+        assert_eq!(filas.len(), 2, "{filas:?}");
+        let primera = &filas[0];
+        assert_eq!(primera.codigo, "NIC-0968503790001-2026-12345");
+        assert_eq!(primera.provincia.as_deref(), Some("GUAYAS"));
+        assert_eq!(primera.canton.as_deref(), Some("DAULE"));
+        assert_eq!(primera.tipo_necesidad.as_deref(), Some("Ínfimas Cuantías"));
+        assert_eq!(primera.estado.as_deref(), Some("En Curso"));
+        assert!(
+            primera
+                .fecha_limite_proformas
+                .as_deref()
+                .is_some_and(|f| f.starts_with("2026-12-16T")),
+            "{:?}",
+            primera.fecha_limite_proformas
+        );
+        assert_eq!(
+            primera.entidad.as_deref(),
+            Some("CENTRO DE ESPECIALIDADES DAULE")
+        );
+        assert!(
+            primera
+                .contacto
+                .as_deref()
+                .is_some_and(|c| c.contains("Galo Andres Lopez") && !c.contains("<br")),
+            "{:?}",
+            primera.contacto
+        );
+        assert_eq!(filas[1].tipo_necesidad.as_deref(), Some("Contratación"));
+        assert_eq!(filas[1].provincia.as_deref(), Some("CAÑAR"));
+        assert_eq!(filas[1].canton.as_deref(), Some("AZOGUES"));
+    }
+
+    #[test]
+    fn parsea_nco_html_de_respaldo() {
+        let html = "<table><tr><th>Tipo de Necesidad</th><th>Código</th><th>Fecha</th>\
+                    <th>Provincia - Cantón</th><th>Descripción</th><th>Estado</th>\
+                    <th>Fecha límite</th><th>Entidad</th><th>Dirección</th><th>Contacto</th></tr>\
+                    <tr><td>Ínfimas Cuantías</td><td>NIC-1234567890001-2026-999</td>\
+                    <td>2026-12-01 08:00:00</td><td>PICHINCHA - QUITO</td>\
+                    <td>SERVICIO DE LIMPIEZA</td><td>En Curso</td><td>2026-12-05 12:00:00</td>\
+                    <td>ENTIDAD X</td><td>CALLE 1</td><td>Contacto: Ana</td></tr></table>";
+        let filas = parsear_necesidades(html);
+        assert_eq!(filas.len(), 1, "{filas:?}");
+        assert_eq!(filas[0].codigo, "NIC-1234567890001-2026-999");
+        assert_eq!(filas[0].provincia.as_deref(), Some("PICHINCHA"));
+        assert_eq!(filas[0].canton.as_deref(), Some("QUITO"));
+        assert_eq!(filas[0].entidad.as_deref(), Some("ENTIDAD X"));
+    }
+
+    #[test]
+    fn parsea_fixture_ic_json() {
+        let filas = parsear_infimas_soce(&format!("({FIXTURE_IC})"));
+        assert_eq!(filas.len(), 2, "{filas:?}");
+        let primera = &filas[0];
+        assert_eq!(primera.numero_factura.as_deref(), Some("001-101-000003189"));
+        assert_eq!(primera.cpc.as_deref(), Some("28229.00.1"));
+        assert_eq!(primera.cantidad, Some(2.0));
+        assert_eq!(primera.costo_unitario, Some(802.89));
+        assert_eq!(primera.valor, Some(1605.78));
+        assert_eq!(primera.tipo_compra.as_deref(), Some("Otros Bienes"));
+        assert_eq!(primera.responsable, None, "«nom» en espacios ⇒ None");
+        assert_eq!(
+            filas[1].responsable.as_deref(),
+            Some("FLORES DIAZ MARJORIE")
+        );
+        assert_eq!(filas[1].valor, Some(2344.59));
+    }
+
+    #[tokio::test]
+    async fn buscar_necesidades_en_mock_post_legado() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/NCO/FrmNCOListado.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/NCO/NCORetornaRegistros.cpe"))
+            .and(query_param("lot", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(FIXTURE_NCO.to_string(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let filas = buscar_necesidades_en(&server.uri(), "SERVICIO")
+            .await
+            .expect("la búsqueda NCO del mock debe responder");
+        assert_eq!(filas.len(), 2, "{filas:?}");
+        assert!(filas[0].codigo.starts_with("NIC-"));
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert_eq!(peticiones.len(), 2, "cebado de sesión + POST");
+        let cuerpo = String::from_utf8_lossy(&peticiones[1].body).into_owned();
+        assert!(
+            cuerpo.contains("sSearch_4=SERVICIO"),
+            "la descripción va en sSearch_4: {cuerpo}"
+        );
+        assert!(cuerpo.contains("iDisplayLength=500"), "{cuerpo}");
+    }
+
+    #[tokio::test]
+    async fn buscar_infimas_en_mock_lee_xjson() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/IC/buscarInfima.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/servicio/interfazWeb.php"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw("\r\n", "text/html; charset=utf-8")
+                    .append_header("X-JSON", format!("({})", FIXTURE_IC.trim())),
+            )
+            .mount(&server)
+            .await;
+
+        let consulta = BusquedaInfimaSoce {
+            factura: None,
+            cpc: None,
+            objeto: Some("LIMPIEZA".to_string()),
+            tipo_compra: None,
+        };
+        let filas = buscar_infimas_soce_en(&server.uri(), &consulta)
+            .await
+            .expect("la búsqueda IC del mock debe responder por X-JSON");
+        assert_eq!(filas.len(), 2, "{filas:?}");
+        assert_eq!(
+            filas[0].numero_factura.as_deref(),
+            Some("001-101-000003189")
+        );
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert_eq!(peticiones.len(), 2, "cebado de sesión + POST (1 página)");
+        let cuerpo = String::from_utf8_lossy(&peticiones[1].body).into_owned();
+        assert!(cuerpo.contains("__action=buscarInfimaxEntidad"), "{cuerpo}");
+        assert!(cuerpo.contains("txtObsInfima=LIMPIEZA"), "{cuerpo}");
+        assert!(cuerpo.contains("__class=TcomInfima"), "{cuerpo}");
+    }
+
+    #[tokio::test]
+    async fn busquedas_sin_criterios_no_piden() {
+        let server = MockServer::start().await;
+        let nco = buscar_necesidades_en(&server.uri(), "   ")
+            .await
+            .expect("descripción vacía ⇒ vacío sin red");
+        assert!(nco.is_empty());
+        let consulta_vacia = BusquedaInfimaSoce {
+            factura: None,
+            cpc: Some(" ".to_string()),
+            objeto: None,
+            tipo_compra: None,
+        };
+        let ic = buscar_infimas_soce_en(&server.uri(), &consulta_vacia)
+            .await
+            .expect("sin factura/CPC/objeto ⇒ vacío sin red");
+        assert!(ic.is_empty());
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert!(
+            peticiones.is_empty(),
+            "sin criterios no debió salir a la red"
+        );
+    }
+
     #[tokio::test]
     async fn documentos_soce_en_codigo_sin_numero_no_pide() {
         let server = MockServer::start().await;
@@ -617,5 +2217,22 @@ mod tests {
         assert_eq!(err.codigo, "INVALID_CODE");
         let peticiones = server.received_requests().await.expect("peticiones");
         assert!(peticiones.is_empty(), "no debió salir ninguna petición");
+    }
+
+    #[tokio::test]
+    async fn documentos_soce_en_codigo_catalogo_no_pide_nada() {
+        let server = MockServer::start().await;
+        for codigo in [
+            "CE-20260002969199-2455",
+            "ce-20260002969199-2455",
+            "  CE-1  ",
+        ] {
+            let docs = documentos_soce_en(&server.uri(), codigo)
+                .await
+                .expect("CE- devuelve vacío sin consultar el SOCE");
+            assert!(docs.is_empty(), "codigo={codigo:?}: {docs:?}");
+        }
+        let peticiones = server.received_requests().await.expect("peticiones");
+        assert!(peticiones.is_empty(), "CE- no debió salir a la red");
     }
 }

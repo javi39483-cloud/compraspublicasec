@@ -27,7 +27,9 @@ use crate::alerts::{
 };
 use crate::analisis::{AnalisisIA, DestinoAnalisis, DocEntrada, InfoIA};
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
-use crate::soce::DocumentoSorce;
+use crate::soce::{
+    BusquedaInfimaSoce, DocumentoSorce, InfimaSoce, NecesidadSoce, PreguntaRespuesta,
+};
 use crate::store::{Alert, Attachment, Favorite, NuevoFavorite, PipelineCard, Store, StoreError};
 
 /// Nombre constante del archivo de BD local (nunca viene del frontend).
@@ -550,6 +552,41 @@ pub async fn documentos_proceso(
     crate::soce::documentos_soce(&codigo).await
 }
 
+/// Preguntas/respuestas públicas del SOCE para un código de proceso: el
+/// backend deriva el ID numérico, sigue las páginas tokenizadas y aplica
+/// la guarda de pertenencia (un proceso ajeno jamás se muestra). No usa
+/// el store, igual que `documentos_proceso`.
+#[tauri::command]
+pub async fn preguntas_respuestas(
+    _state: State<'_, AppState>,
+    codigo: String,
+) -> Result<Vec<PreguntaRespuesta>, CommandError> {
+    crate::soce::preguntas_respuestas(&codigo).await
+}
+
+/// Busca necesidades de contratación (NIC) en el listado público NCO del
+/// SOCE por descripción del objeto (el frontend exige ≥5 caracteres,
+/// como la página oficial). Descripción vacía ⇒ lista vacía sin red.
+/// No usa el store.
+#[tauri::command]
+pub async fn buscar_necesidades_soce(
+    _state: State<'_, AppState>,
+    descripcion: String,
+) -> Result<Vec<NecesidadSoce>, CommandError> {
+    crate::soce::buscar_necesidades(&descripcion).await
+}
+
+/// Busca ínfimas cuantía registradas en el buscador público IC del SOCE
+/// por factura/CPC/objeto/tipo de compra. Sin ningún criterio ⇒ lista
+/// vacía sin red. No usa el store.
+#[tauri::command]
+pub async fn buscar_infimas_soce(
+    _state: State<'_, AppState>,
+    consulta: BusquedaInfimaSoce,
+) -> Result<Vec<InfimaSoce>, CommandError> {
+    crate::soce::buscar_infimas_soce(&consulta).await
+}
+
 // ---------------------------------------------------------------------------
 // Comandos CPC del usuario
 // ---------------------------------------------------------------------------
@@ -945,6 +982,27 @@ pub async fn analizar_documento(
         modelo.as_deref(),
         Some(&state.client),
         ocid.as_deref(),
+    )
+    .await
+}
+
+/// Analiza el pliego COMPLETO de un proceso: descarga los anexos públicos
+/// del SOCE (pliegos/TDR), extrae su texto y lo analiza contra el registro
+/// oficial del proceso y la base legal local. `modelo` omitido ⇒ Qwen
+/// detectado en Ollama (o resumen extractivo sin IA). El resultado NO se
+/// persiste en el índice de análisis (es efímero de la ficha).
+#[tauri::command]
+pub async fn analizar_pliego(
+    state: State<'_, AppState>,
+    codigo: String,
+    modelo: Option<String>,
+) -> Result<AnalisisIA, CommandError> {
+    crate::analisis::analizar_pliego(
+        &state.app_data,
+        &codigo,
+        modelo.as_deref(),
+        &state.client,
+        crate::soce::BASE_PROD,
     )
     .await
 }

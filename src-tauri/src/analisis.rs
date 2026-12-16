@@ -307,19 +307,27 @@ pub fn listar(app_data: &Path, destino: DestinoAnalisis) -> Vec<DocEntrada> {
 /// No impone el mínimo de texto legible: eso lo decide el llamador
 /// (`SIN_TEXTO` en `agregar_uno`).
 pub fn extraer_texto(ruta: &Path, ext: &str) -> Result<String, CommandError> {
+    let bytes = fs::read(ruta).map_err(|_| error_archivo_invalido())?;
+    extraer_texto_bytes(&bytes, ext)
+}
+
+/// Extrae el texto desde bytes en memoria (misma salida que
+/// [`extraer_texto`], más el formato `ushay` de los pliegos SOCE: un ZIP
+/// con `proceso.xml` y anexos `.docx`). El PDF usa
+/// `pdf_extract::extract_text_from_mem` (pdf-extract 0.12 sí lo trae: no
+/// hace falta volcar a un archivo temporal).
+pub fn extraer_texto_bytes(bytes: &[u8], ext: &str) -> Result<String, CommandError> {
     match ext.to_ascii_lowercase().as_str() {
-        "txt" => {
-            let bytes = fs::read(ruta).map_err(|_| error_archivo_invalido())?;
-            Ok(String::from_utf8_lossy(&bytes).into_owned())
-        }
-        "docx" => extraer_docx(ruta),
-        "pdf" => pdf_extract::extract_text(ruta).map_err(|_| {
+        "txt" => Ok(String::from_utf8_lossy(bytes).into_owned()),
+        "docx" => extraer_docx_bytes(bytes),
+        "pdf" => pdf_extract::extract_text_from_mem(bytes).map_err(|_| {
             err(
                 "INVALID_FILE",
                 "No se pudo leer el texto del PDF (¿es un PDF escaneado?).",
             )
         }),
-        "xlsx" => extraer_xlsx(ruta),
+        "xlsx" => extraer_xlsx_bytes(bytes),
+        "ushay" => extraer_ushay_bytes(bytes),
         _ => Err(error_tipo_no_permitido()),
     }
 }
@@ -331,7 +339,12 @@ pub fn extraer_texto(ruta: &Path, ext: &str) -> Result<String, CommandError> {
 fn extraer_texto_seguro(ruta: &Path, ext: &str) -> Result<String, CommandError> {
     let ruta_propia = ruta.to_path_buf();
     let ext_propia = ext.to_string();
-    match std::thread::spawn(move || extraer_texto(&ruta_propia, &ext_propia)).join() {
+    match std::thread::spawn(move || {
+        let bytes = fs::read(&ruta_propia).map_err(|_| error_archivo_invalido())?;
+        extraer_texto_bytes(&bytes, &ext_propia)
+    })
+    .join()
+    {
         Ok(resultado) => resultado,
         Err(_) => Err(err(
             "INVALID_FILE",
@@ -340,22 +353,25 @@ fn extraer_texto_seguro(ruta: &Path, ext: &str) -> Result<String, CommandError> 
     }
 }
 
-/// DOCX: descomprime `word/document.xml` del ZIP y quita las etiquetas con
-/// un escaneo manual (sin dependencia XML nueva). `</w:p>` ⇒ salto de
-/// línea y `<w:tab` ⇒ tabulador antes de quitar etiquetas, como cortes
-/// simples sobre el XML crudo.
-fn extraer_docx(ruta: &Path) -> Result<String, CommandError> {
-    let archivo = fs::File::open(ruta).map_err(|_| error_archivo_invalido())?;
-    let mut zip = zip::ZipArchive::new(archivo).map_err(|_| error_archivo_invalido())?;
-    let mut xml = String::new();
-    {
-        let mut entrada = zip
-            .by_name("word/document.xml")
-            .map_err(|_| error_archivo_invalido())?;
-        entrada
-            .read_to_string(&mut xml)
-            .map_err(|_| error_archivo_invalido())?;
+/// Igual que [`extraer_texto_bytes`] pero en un hilo aparte (para los
+/// anexos recién descargados del SOCE, sin pasar por disco).
+fn extraer_texto_bytes_seguro(bytes: &[u8], ext: &str) -> Result<String, CommandError> {
+    let bytes_propio = bytes.to_vec();
+    let ext_propia = ext.to_string();
+    match std::thread::spawn(move || extraer_texto_bytes(&bytes_propio, &ext_propia)).join() {
+        Ok(resultado) => resultado,
+        Err(_) => Err(err(
+            "INVALID_FILE",
+            "No se pudo leer el texto de este documento (formato no soportado o archivo dañado).",
+        )),
     }
+}
+
+/// XML a texto plano: `</w:p>`/`</w:tr>` ⇒ salto de línea y `<w:tab` ⇒
+/// tabulador antes de quitar etiquetas, como cortes simples sobre el XML
+/// crudo (sin dependencia XML nueva). Desescape en orden seguro: `&amp;`
+/// ÚLTIMO para no desescapar dos veces (`&amp;lt;` ⇒ `&lt;`, no `<`).
+fn xml_a_texto(xml: &str) -> String {
     let con_saltos = xml
         .replace("</w:p>", "\n")
         .replace("</w:tr>", "\n")
@@ -374,15 +390,93 @@ fn extraer_docx(ruta: &Path) -> Result<String, CommandError> {
             sin_tags.push(c);
         }
     }
-    // Desescape en orden seguro: `&amp;` ÚLTIMO para no desescapar dos
-    // veces (`&amp;lt;` debe quedar como `&lt;`, no como `<`).
     let desescapado = sin_tags
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&");
-    Ok(colapsar_saltos(&desescapado).trim().to_string())
+    colapsar_saltos(&desescapado).trim().to_string()
+}
+
+/// DOCX desde bytes: descomprime `word/document.xml` del ZIP y lo pasa por
+/// [`xml_a_texto`].
+fn extraer_docx_bytes(bytes: &[u8]) -> Result<String, CommandError> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| error_archivo_invalido())?;
+    let mut xml = String::new();
+    {
+        let mut entrada = zip
+            .by_name("word/document.xml")
+            .map_err(|_| error_archivo_invalido())?;
+        entrada
+            .read_to_string(&mut xml)
+            .map_err(|_| error_archivo_invalido())?;
+    }
+    Ok(xml_a_texto(&xml))
+}
+
+/// Lee una entrada del ZIP acotando su tamaño (5 MB por entrada: el USHAY
+/// legítimo trae XML de decenas de KB y DOCX chicos).
+fn leer_entrada_zip(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, nombre: &str) -> Option<Vec<u8>> {
+    let entrada = zip.by_name(nombre).ok()?;
+    let mut datos = Vec::new();
+    entrada.take(5_000_000).read_to_end(&mut datos).ok()?;
+    Some(datos)
+}
+
+/// USHAY (ZIP del pliego SOCE) desde bytes: secciones `== {entrada} ==`
+/// con el texto de cada `.xml` (ordenado por nombre; `proceso.xml` primero
+/// en la práctica) y de cada `.docx` interno (extraído como DOCX), en ese
+/// orden de grupos. El resto (`zip.info`, `.doc`, …) se ignora. Tope total
+/// ~1M de caracteres para no inflar la memoria con ZIPs hostiles.
+fn extraer_ushay_bytes(bytes: &[u8]) -> Result<String, CommandError> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| error_archivo_invalido())?;
+    let mut nombres: Vec<String> = Vec::new();
+    for i in 0..zip.len() {
+        if let Ok(entrada) = zip.by_index(i) {
+            nombres.push(entrada.name().to_string());
+        }
+    }
+    let mut xmls: Vec<String> = nombres
+        .iter()
+        .filter(|n| n.to_lowercase().ends_with(".xml"))
+        .cloned()
+        .collect();
+    xmls.sort();
+    let mut docxs: Vec<String> = nombres
+        .iter()
+        .filter(|n| n.to_lowercase().ends_with(".docx"))
+        .cloned()
+        .collect();
+    docxs.sort();
+
+    let mut secciones: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+    for nombre in xmls.iter().chain(docxs.iter()) {
+        if total_chars > 1_000_000 {
+            break;
+        }
+        let Some(datos) = leer_entrada_zip(&mut zip, nombre) else {
+            continue;
+        };
+        let texto = if nombre.to_lowercase().ends_with(".xml") {
+            let xml = String::from_utf8_lossy(&datos).into_owned();
+            // Separar nodos de texto vecinos (`><` ⇒ `> <`) antes de pelar
+            // etiquetas para que no se peguen las palabras entre nodos.
+            xml_a_texto(&xml.replace("><", "> <"))
+        } else {
+            match extraer_docx_bytes(&datos) {
+                Ok(t) => t,
+                Err(_) => continue,
+            }
+        };
+        if texto.trim().is_empty() {
+            continue;
+        }
+        total_chars += texto.chars().count();
+        secciones.push(format!("== {nombre} ==\n{texto}"));
+    }
+    Ok(secciones.join("\n\n"))
 }
 
 /// Une las celdas no vacías de una fila con `" | "`.
@@ -395,13 +489,12 @@ fn celdas_a_texto(celdas: &[calamine::Data]) -> String {
         .join(" | ")
 }
 
-/// XLSX: por cada hoja, una línea `Hoja: <nombre>` y una línea por fila
-/// con sus celdas unidas por `celdas_a_texto`.
-fn extraer_xlsx(ruta: &Path) -> Result<String, CommandError> {
+/// XLSX desde bytes: por cada hoja, una línea `Hoja: <nombre>` y una
+/// línea por fila con sus celdas unidas por `celdas_a_texto`.
+fn extraer_xlsx_bytes(bytes: &[u8]) -> Result<String, CommandError> {
     use calamine::Reader as _;
 
-    let bytes = fs::read(ruta).map_err(|_| error_archivo_invalido())?;
-    let mut libro: calamine::Xlsx<Cursor<Vec<u8>>> =
+    let mut libro: calamine::Xlsx<Cursor<&[u8]>> =
         calamine::open_workbook_from_rs(Cursor::new(bytes))
             .map_err(|_| error_archivo_invalido())?;
     let mut salida = String::new();
@@ -905,23 +998,34 @@ struct AnalisisParcial {
     montos: Vec<String>,
 }
 
-/// Código visible de un proceso: quita el prefijo conocido del publicador
-/// SERCOP (`ocds-5wno2w-`, sin distinción de mayúsculas); el resto queda
-/// intacto. Vacío ⇒ vacío.
+/// Código visible de un proceso (espejo de `codigoProcesoVisible` en el
+/// frontend): quita el prefijo conocido del publicador SERCOP
+/// (`ocds-5wno2w-`, sin distinción de mayúsculas) y también el segmento
+/// final `-{dígitos}` cuando es todo dígitos ASCII de longitud ≥ 6 (el ID
+/// interno de solicompra, no parte del código publicado; p. ej.
+/// `SIE-DP13S-2026-014-479937` → `SIE-DP13S-2026-014`). Con <6 dígitos el
+/// segmento se conserva. Vacío ⇒ vacío.
 fn codigo_visible(codigo: &str) -> String {
     let limpio = codigo.trim();
     let prefijo = "ocds-5wno2w-";
     // `.get(..)` en vez de indexar: jamás entra en pánico con texto no ASCII.
-    match limpio.get(prefijo.len()..) {
+    let sin_prefijo = match limpio.get(prefijo.len()..) {
         Some(resto)
             if limpio
                 .get(..prefijo.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(prefijo)) =>
         {
-            resto.to_string()
+            resto
         }
-        _ => limpio.to_string(),
+        _ => limpio,
+    };
+    if let Some(pos) = sin_prefijo.rfind('-') {
+        let ultimo = &sin_prefijo[pos + 1..];
+        if pos > 0 && ultimo.len() >= 6 && ultimo.bytes().all(|b| b.is_ascii_digit()) {
+            return sin_prefijo[..pos].to_string();
+        }
     }
+    sin_prefijo.to_string()
 }
 
 /// Normaliza un código/OCID parcial al OCID completo del registro: si
@@ -1065,6 +1169,24 @@ async fn contexto_del_proceso(
     }
 }
 
+/// Corpus legal local: texto de cada documento de la base legal (los que
+/// fallen al leerse se saltan en silencio).
+fn cargar_corpus_legal(app_data: &Path) -> Vec<(String, String)> {
+    let mut corpus: Vec<(String, String)> = Vec::new();
+    for entrada in cargar_indice(app_data, DestinoAnalisis::Legal) {
+        if !id_valido(&entrada.id) {
+            continue;
+        }
+        let ruta_texto = dir_destino(app_data, DestinoAnalisis::Legal)
+            .join(&entrada.id)
+            .join("texto.txt");
+        if let Ok(texto_legal) = fs::read_to_string(&ruta_texto) {
+            corpus.push((entrada.nombre_original, texto_legal));
+        }
+    }
+    corpus
+}
+
 /// Analiza un documento contra Ollama en `base` (producción:
 /// [`OLLAMA_BASE`]). Sin modelo disponible devuelve el resumen básico
 /// extractivo (nunca `Err` por ausencia de IA).
@@ -1083,18 +1205,7 @@ async fn analizar_en(
 
     // Corpus legal opcional: texto de cada documento de la base legal
     // (los que fallen al leerse se saltan en silencio).
-    let mut corpus: Vec<(String, String)> = Vec::new();
-    for entrada in cargar_indice(app_data, DestinoAnalisis::Legal) {
-        if !id_valido(&entrada.id) {
-            continue;
-        }
-        let ruta_texto = dir_destino(app_data, DestinoAnalisis::Legal)
-            .join(&entrada.id)
-            .join("texto.txt");
-        if let Ok(texto_legal) = fs::read_to_string(&ruta_texto) {
-            corpus.push((entrada.nombre_original, texto_legal));
-        }
-    }
+    let corpus = cargar_corpus_legal(app_data);
     let pasajes = pasajes_relevantes(&texto_doc, &corpus, 6, 6000);
 
     // Contexto oficial del proceso (opcional): si el registro OCDS se
@@ -1102,12 +1213,28 @@ async fn analizar_en(
     // se continúa sin contexto (nunca es motivo de error).
     let contexto = contexto_del_proceso(sercop, ocid).await;
 
+    let resultado = analizar_texto(&texto_doc, pasajes, modelo, base, contexto).await?;
+    guardar_analisis(app_data, doc_id, &resultado)?;
+    Ok(resultado)
+}
+
+/// Núcleo de análisis compartido (documento local y pliego completo):
+/// elige el modelo efectivo, llama a Ollama en `ollama_base` y, sin modelo
+/// disponible, degrada al resumen extractivo con el prefijo del proceso
+/// cuando hay contexto oficial. Jamás persiste nada: eso es del llamador.
+async fn analizar_texto(
+    texto: &str,
+    pasajes: Vec<String>,
+    modelo: Option<String>,
+    ollama_base: &str,
+    contexto: Option<ContextoProceso>,
+) -> Result<AnalisisIA, CommandError> {
     // Modelo efectivo: el pedido (sin tocar la red para detectarlo), o el
     // Qwen detectado, o el primero detectado, o ninguno ⇒ extractivo.
     let modelo_efectivo: Option<String> = match modelo {
         Some(pedido) if !pedido.trim().is_empty() => Some(pedido.trim().to_string()),
         _ => {
-            let info = detectar_ia_en(base).await;
+            let info = detectar_ia_en(ollama_base).await;
             if info.disponible {
                 elegir_modelo(&info.modelos)
             } else {
@@ -1118,7 +1245,7 @@ async fn analizar_en(
 
     let resultado = match modelo_efectivo {
         None => {
-            let mut basico = resumen_basico(&texto_doc);
+            let mut basico = resumen_basico(texto);
             if let Some(ctx) = &contexto {
                 basico.con_contexto_proceso = true;
                 basico.resumen = truncar_en(&format!("{}{}", ctx.prefijo, basico.resumen), 1000);
@@ -1139,14 +1266,14 @@ async fn analizar_en(
                     );
                     format!(
                         "DOCUMENTO:\n{}\n\nDATOS DEL PROCESO (registro oficial OCDS):\n{}\n\nPASAJES LEGALES:\n{}",
-                        truncar_en(&texto_doc, 12000),
+                        truncar_en(texto, 12000),
                         ctx.resumen,
                         pasajes_texto
                     )
                 }
                 None => format!(
                     "DOCUMENTO:\n{}\n\nPASAJES LEGALES:\n{}",
-                    truncar_en(&texto_doc, 12000),
+                    truncar_en(texto, 12000),
                     pasajes_texto
                 ),
             };
@@ -1168,7 +1295,7 @@ async fn analizar_en(
                 .timeout(Duration::from_secs(90))
                 .build()
                 .map_err(|_| error_ia())?;
-            let base_limpia = base.trim_end_matches('/');
+            let base_limpia = ollama_base.trim_end_matches('/');
             let cuerpo_texto = serde_json::to_string(&cuerpo).map_err(|_| error_ia())?;
             let respuesta = cliente
                 .post(format!("{base_limpia}/api/chat"))
@@ -1215,7 +1342,6 @@ async fn analizar_en(
         }
     };
 
-    guardar_analisis(app_data, doc_id, &resultado)?;
     Ok(resultado)
 }
 
@@ -1242,6 +1368,133 @@ pub async fn analizar(
     .await
 }
 
+/// Puntaje de relevancia de un anexo para el pliego completo: nombre y
+/// categoría mandan (pliego/ushay/tdr/términos/estudio/anexo) y la
+/// extensión legible suma (ushay > pdf/docx > xlsx/txt).
+fn puntaje_relevancia(doc: &crate::soce::DocumentoSorce) -> i64 {
+    let nombre = doc.nombre.to_lowercase();
+    let categoria = doc.categoria.as_deref().unwrap_or("").to_lowercase();
+    let texto = format!("{nombre} {categoria}");
+    let mut puntos: i64 = 0;
+    for (clave, valor) in [
+        ("pliego", 100),
+        ("ushay", 90),
+        ("tdr", 80),
+        ("termino", 70),
+        ("término", 70),
+        ("estudio", 60),
+        ("anexo", 40),
+    ] {
+        if texto.contains(clave) {
+            puntos += valor;
+        }
+    }
+    let ext = if nombre.contains('.') {
+        nombre.rsplit('.').next().unwrap_or("")
+    } else {
+        ""
+    };
+    puntos += match ext {
+        "ushay" => 50,
+        "pdf" | "docx" => 30,
+        "xlsx" | "txt" => 10,
+        _ => 0,
+    };
+    puntos
+}
+
+/// Analiza el pliego COMPLETO de un proceso: descarga sus documentos
+/// anexos públicos del SOCE (`soce_base`), extrae su texto y lo analiza
+/// contra el registro oficial y la base legal local, sin persistir el
+/// resultado (no es un documento del índice de análisis). Producción:
+/// Ollama en loopback vía [`analizar_pliego_en`].
+pub async fn analizar_pliego(
+    app_data: &Path,
+    codigo: &str,
+    modelo: Option<&str>,
+    sercop: &SercopClient,
+    soce_base: &str,
+) -> Result<AnalisisIA, CommandError> {
+    analizar_pliego_en(app_data, codigo, modelo, sercop, soce_base, OLLAMA_BASE).await
+}
+
+/// Como [`analizar_pliego`] pero con bases configurables (tests con mock).
+/// Selecciona hasta 6 anexos por relevancia (pliego/TDR primero), descarga
+/// cada uno saltando los que fallen, extrae su texto (20000 caracteres por
+/// documento, 60000 en total) y analiza el conjunto con el núcleo
+/// compartido [`analizar_texto`]. Sin texto legible ⇒ `SIN_TEXTO`.
+pub(crate) async fn analizar_pliego_en(
+    app_data: &Path,
+    codigo: &str,
+    modelo: Option<&str>,
+    sercop: &SercopClient,
+    soce_base: &str,
+    ollama_base: &str,
+) -> Result<AnalisisIA, CommandError> {
+    let docs = crate::soce::documentos_soce_en(soce_base, codigo).await?;
+    let mut ordenados = docs;
+    // Orden estable descendente: en empate se conserva el orden del SOCE.
+    ordenados.sort_by(|a, b| puntaje_relevancia(b).cmp(&puntaje_relevancia(a)));
+
+    let mut partes: Vec<String> = Vec::new();
+    for doc in ordenados.iter().take(6) {
+        let ext = if doc.nombre.contains('.') {
+            doc.nombre
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        } else {
+            String::new()
+        };
+        if ext.is_empty() {
+            continue;
+        }
+        let bytes = match crate::soce::descargar_en(soce_base, &doc.url).await {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        let texto = match extraer_texto_bytes_seguro(&bytes, &ext) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if texto.trim().is_empty() {
+            continue;
+        }
+        let categoria = doc
+            .categoria
+            .as_deref()
+            .filter(|c| !c.trim().is_empty())
+            .unwrap_or("SOCE");
+        partes.push(format!(
+            "=== {} ({}) ===\n{}",
+            doc.nombre,
+            categoria,
+            truncar_en(texto.trim(), 20_000)
+        ));
+    }
+    let bundle = truncar_en(&partes.join("\n\n"), 60_000);
+    if bundle.trim().chars().count() < MIN_TEXTO_CHARS {
+        return Err(err(
+            "SIN_TEXTO",
+            "No se encontró texto legible en los documentos del proceso.",
+        ));
+    }
+
+    // Contexto oficial (best-effort, como en el análisis de un documento).
+    let contexto = contexto_del_proceso(Some(sercop), Some(codigo)).await;
+    let corpus = cargar_corpus_legal(app_data);
+    let pasajes = pasajes_relevantes(&bundle, &corpus, 6, 6000);
+    analizar_texto(
+        &bundle,
+        pasajes,
+        modelo.map(|m| m.to_string()),
+        ollama_base,
+        contexto,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1255,10 +1508,9 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
-    /// Crea un DOCX mínimo válido (un `word/document.xml`) en `ruta`.
-    fn crear_docx(ruta: &Path, parrafos_docx: &[&str]) {
-        let archivo = fs::File::create(ruta).unwrap();
-        let mut zip = zip::ZipWriter::new(archivo);
+    /// DOCX mínimo válido (un `word/document.xml`) en memoria.
+    fn docx_bytes(parrafos_docx: &[&str]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
         let opciones = zip::write::SimpleFileOptions::default();
         zip.start_file("word/document.xml", opciones).unwrap();
         let mut xml = String::from(
@@ -1270,7 +1522,12 @@ mod tests {
         }
         xml.push_str("</w:body></w:document>");
         zip.write_all(xml.as_bytes()).unwrap();
-        zip.finish().unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// Crea un DOCX mínimo válido (un `word/document.xml`) en `ruta`.
+    fn crear_docx(ruta: &Path, parrafos_docx: &[&str]) {
+        fs::write(ruta, docx_bytes(parrafos_docx)).unwrap();
     }
 
     /// PDF mínimo uncomprimido con una línea de texto y xref correcto.
@@ -1770,6 +2027,38 @@ mod tests {
     }
 
     #[test]
+    fn codigo_visible_quita_sufijo_solicompra_largo() {
+        // ≥6 dígitos: se quita (con o sin prefijo ocds-).
+        assert_eq!(
+            codigo_visible("SIE-DP13S-2026-014-479937"),
+            "SIE-DP13S-2026-014"
+        );
+        assert_eq!(
+            codigo_visible("ocds-5wno2w-SIE-DP13S-2026-014-479937"),
+            "SIE-DP13S-2026-014"
+        );
+        assert_eq!(
+            codigo_visible("SIE-HGLPS-2026-020-2038476"),
+            "SIE-HGLPS-2026-020"
+        );
+        // <6 dígitos: se conserva intacto.
+        assert_eq!(
+            codigo_visible("CE-20260002969199-2455"),
+            "CE-20260002969199-2455"
+        );
+        assert_eq!(
+            codigo_visible("SIE-GADCM-2025-005-21126"),
+            "SIE-GADCM-2025-005-21126"
+        );
+        assert_eq!(
+            codigo_visible("SIE-CNT-005-2009-001"),
+            "SIE-CNT-005-2009-001"
+        );
+        assert_eq!(codigo_visible(""), "");
+        assert_eq!(codigo_visible("479937"), "479937");
+    }
+
+    #[test]
     fn resumen_proceso_omite_partes_ausentes_y_normaliza_ocid() {
         assert_eq!(ocid_completo("SIE-1"), "ocds-5wno2w-SIE-1");
         assert_eq!(
@@ -1809,6 +2098,7 @@ mod tests {
             participantes: Vec::new(),
             contratos: Vec::new(),
             items: Vec::new(),
+            items_adjudicados: Vec::new(),
             documentos: Vec::new(),
         };
         let ctx = contexto_desde_detalle(&detalle);
@@ -2006,5 +2296,166 @@ mod tests {
         assert!(!app_data.join("analisis").join(&id).exists());
         let err = leer_texto(&app_data, DestinoAnalisis::Analisis, &id).unwrap_err();
         assert_eq!(err.codigo, "NOT_FOUND");
+    }
+
+    // --- Pliego completo (anexos SOCE descargados) ---------------------------
+
+    /// Fixture de la pestaña SOCE (HGLPS: primer doc = pliego .ushay).
+    const FIXTURE_TAB: &str = include_str!("../tests/fixtures/soce_tab_documentos.html");
+
+    /// USHAY sintético: `proceso.xml` + un `.docx` anexo + basura ignorable.
+    fn ushay_bytes_sintetico() -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opciones = zip::write::SimpleFileOptions::default();
+        zip.start_file("proceso.xml", opciones).unwrap();
+        zip.write_all(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><proceso><objeto>\
+             La garantía de fiel cumplimiento es del 10 por ciento del monto. \
+             El plazo de entrega es de 150 días calendario.\
+             </objeto></proceso>"
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("12-Anexo-TDR.docx", opciones).unwrap();
+        zip.write_all(&docx_bytes(&[
+            "Términos de referencia del anexo: el presupuesto referencial es de USD 7777.",
+        ]))
+        .unwrap();
+        zip.start_file("zip.info", opciones).unwrap();
+        zip.write_all(b"NO DEBE APARECER").unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// Monta en UN mock server: pestaña SOCE del fixture, la descarga del
+    /// USHAY sintético, el record OCDS y Ollama (con modelos o vacío).
+    async fn montar_pliego_mocks(server: &MockServer, con_modelos: bool) {
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/tab.php"))
+            .and(query_param("tab", "6"))
+            .and(query_param("id", "2038476,"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(FIXTURE_TAB.to_string(), "text/html; charset=utf-8"),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/compras/PC/bajarArchivo.cpe"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(ushay_bytes_sintetico(), "application/octet-stream"),
+            )
+            .mount(server)
+            .await;
+        // Record sin matcher de query: el OCID pedido es el del pliego de
+        // prueba (HGLPS…), no el SIE-TEST-001 que fija `montar_record_ok`.
+        Mock::given(method("GET"))
+            .and(path("/api/record"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(RECORD_JSON.to_string(), "application/json"),
+            )
+            .mount(server)
+            .await;
+        if con_modelos {
+            montar_ollama_ok(server).await;
+        } else {
+            Mock::given(method("GET"))
+                .and(path("/api/tags"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "models": []
+                })))
+                .mount(server)
+                .await;
+        }
+    }
+
+    #[test]
+    fn extraer_bytes_ushay_pdf_y_txt() {
+        let texto = extraer_texto_bytes(&ushay_bytes_sintetico(), "ushay").unwrap();
+        assert!(texto.contains("== proceso.xml =="), "{texto}");
+        assert!(texto.contains("garantía de fiel cumplimiento"), "{texto}");
+        assert!(texto.contains("150 días"), "{texto}");
+        assert!(texto.contains("== 12-Anexo-TDR.docx =="), "{texto}");
+        assert!(texto.contains("USD 7777"), "{texto}");
+        assert!(!texto.contains("NO DEBE APARECER"), "{texto}");
+
+        let pdf = pdf_minimo("Hola mundo pliegos");
+        let texto_pdf = extraer_texto_bytes(&pdf, "pdf").unwrap();
+        assert!(texto_pdf.contains("Hola mundo"), "{texto_pdf}");
+        assert_eq!(
+            extraer_texto_bytes(b"texto plano", "txt").unwrap(),
+            "texto plano"
+        );
+    }
+
+    #[tokio::test]
+    async fn analizar_pliego_completo_usa_ushay_y_contexto() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let server = MockServer::start().await;
+        montar_pliego_mocks(&server, true).await;
+        let (_dir_sercop, cliente) = cliente_sercop_mock(&server);
+
+        let analisis = analizar_pliego_en(
+            &app_data,
+            "SIE-HGLPS-2026-020-2038476",
+            None,
+            &cliente,
+            &server.uri(),
+            &server.uri(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(analisis.modelo, "qwen3:4b");
+        assert_eq!(analisis.resumen, "Resumen con contexto.");
+        assert!(analisis.con_contexto_proceso);
+
+        let recibidas = server.received_requests().await.unwrap();
+        let chat = recibidas
+            .iter()
+            .find(|r| r.url.path() == "/api/chat")
+            .expect("debe haber una petición al chat");
+        let cuerpo = String::from_utf8_lossy(&chat.body).into_owned();
+        assert!(
+            cuerpo.contains("garantía de fiel cumplimiento"),
+            "el prompt incluye el texto del USHAY descargado: {cuerpo}"
+        );
+        assert!(
+            cuerpo.contains("ENTIDAD DE PRUEBA"),
+            "el prompt incluye la entidad del record: {cuerpo}"
+        );
+        // Sin persistencia: nada quedó en el índice de análisis.
+        assert!(listar(&app_data, DestinoAnalisis::Analisis).is_empty());
+    }
+
+    #[tokio::test]
+    async fn analizar_pliego_sin_modelos_cae_a_extractivo_con_prefijo() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let server = MockServer::start().await;
+        montar_pliego_mocks(&server, false).await;
+        let (_dir_sercop, cliente) = cliente_sercop_mock(&server);
+
+        let analisis = analizar_pliego_en(
+            &app_data,
+            "SIE-HGLPS-2026-020-2038476",
+            None,
+            &cliente,
+            &server.uri(),
+            &server.uri(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(analisis.modelo, "extractivo-local");
+        assert!(analisis.con_contexto_proceso);
+        assert!(!analisis.fundamento);
+        assert!(
+            analisis
+                .resumen
+                .starts_with("Proceso SIE-TEST-001: ENTIDAD DE PRUEBA"),
+            "{}",
+            analisis.resumen
+        );
     }
 }

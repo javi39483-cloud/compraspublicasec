@@ -1,4 +1,5 @@
-import type { SearchParams } from "./types";
+import { esCatalogoElectronico } from "./format";
+import type { ItemProceso, SearchParams } from "./types";
 
 /** Entradas crudas del formulario de búsqueda (tal como están en los inputs). */
 export interface EntradasBusqueda {
@@ -41,6 +42,190 @@ export function construirParams(
   };
 }
 
+/** Tipo fijo del segmento Catálogo electrónico (nombre exacto de la plataforma). */
+export const TIPO_CATALOGO_DIRECTA = "Catálogo electrónico - Compra directa";
+
+/** Segmento de la vía directa de la vista Ínfimas. */
+export type SegmentoInfimasDirecta = "infimas" | "catalogo" | "todas";
+
+/**
+ * `type` de servidor según el segmento de Ínfimas (puro, testeable):
+ * - `catalogo` ⇒ siempre {@link TIPO_CATALOGO_DIRECTA}.
+ * - `infimas`/`todas` ⇒ el tipo elegido (recortado) o `undefined` (sin
+ *   filtro `type`).
+ *
+ * Sin default para ínfimas A PROPÓSITO (verificado en vivo 2026-12-15):
+ * forzar `type=Contratacion directa` filtraba casi todo, porque los
+ * ítems directos reales traen `internal_type` como «Bienes y Servicios
+ * únicos», «Repuestos o Accesorios» o «Contratos entre Entidades
+ * Públicas», no esa cadena literal (y la página quedaba en ceros).
+ */
+export function tipoParaSegmentoInfimas(
+  segmento: SegmentoInfimasDirecta,
+  tipoSeleccionado: string,
+): string | undefined {
+  const tipo = tipoSeleccionado.trim();
+  if (segmento === "catalogo") return TIPO_CATALOGO_DIRECTA;
+  return tipo === "" ? undefined : tipo;
+}
+
+/** Una fila de la comparación de precios pliego↔contrato. */
+export interface FilaComparacionPrecios {
+  descripcion: string | null;
+  cpc: string | null;
+  cantidad_pliego: number | null;
+  precio_pliego: number | null;
+  subtotal_pliego: number | null;
+  cantidad_contrato: number | null;
+  precio_contrato: number | null;
+  subtotal_contrato: number | null;
+  /** `(contrato − pliego) / pliego × 100` sobre subtotales; `null` si falta alguno o el del pliego es 0. */
+  diferencia_pct: number | null;
+}
+
+/** Resultado de {@link compararPrecios}: filas en orden del pliego y totales por lado. */
+export interface ComparacionPrecios {
+  filas: FilaComparacionPrecios[];
+  total_pliego: number | null;
+  total_contrato: number | null;
+}
+
+function claveItem(item: ItemProceso): string {
+  return `${(item.descripcion ?? "").trim().toLowerCase()}|${(item.codigo_cpc ?? "").trim().toLowerCase()}`;
+}
+
+function subtotalItem(item: ItemProceso | undefined): number | null {
+  if (item === undefined || item.cantidad === null || item.precio_unitario === null) {
+    return null;
+  }
+  return item.cantidad * item.precio_unitario;
+}
+
+/**
+ * Compara precios del pliego (`itemsPliego`) contra el contrato
+ * (`itemsContrato`). Cruce por ítem: primero por `id` exacto (recortado)
+ * cuando ambos lados lo traen; luego por clave descripción+CPC
+ * normalizada (minúsculas, trim) cuando hay descripción o CPC. Las filas
+ * siguen el orden del pliego y los ítems solo-contrato van al final; el
+ * lado faltante queda en `null`. Totales: suma de subtotales presentes
+ * por lado (`null` si ninguno trae cantidad y precio).
+ */
+export function compararPrecios(
+  itemsPliego: readonly ItemProceso[],
+  itemsContrato: readonly ItemProceso[],
+): ComparacionPrecios {
+  const usadoContrato = new Array<boolean>(itemsContrato.length).fill(false);
+  const cruce = new Array<number | undefined>(itemsPliego.length);
+
+  const buscarLibre = (predicado: (item: ItemProceso) => boolean): number => {
+    for (let j = 0; j < itemsContrato.length; j++) {
+      const candidato = itemsContrato[j];
+      if (!usadoContrato[j] && candidato !== undefined && predicado(candidato)) {
+        return j;
+      }
+    }
+    return -1;
+  };
+
+  // 1) Cruce por id exacto (ambos lados con id no vacío).
+  itemsPliego.forEach((item, i) => {
+    const id = item.id?.trim() ?? "";
+    if (id === "") return;
+    const j = buscarLibre((c) => (c.id?.trim() ?? "") === id);
+    if (j >= 0) {
+      cruce[i] = j;
+      usadoContrato[j] = true;
+    }
+  });
+
+  // 2) Cruce por descripción + CPC normalizados.
+  itemsPliego.forEach((item, i) => {
+    if (cruce[i] !== undefined) return;
+    const clave = claveItem(item);
+    if (clave === "|") return;
+    const j = buscarLibre((c) => claveItem(c) === clave);
+    if (j >= 0) {
+      cruce[i] = j;
+      usadoContrato[j] = true;
+    }
+  });
+
+  const filas: FilaComparacionPrecios[] = [];
+  const filaDesde = (
+    pliego: ItemProceso | undefined,
+    contrato: ItemProceso | undefined,
+  ): FilaComparacionPrecios => {
+    const subtotal_pliego = subtotalItem(pliego);
+    const subtotal_contrato = subtotalItem(contrato);
+    return {
+      descripcion: pliego?.descripcion ?? contrato?.descripcion ?? null,
+      cpc: pliego?.codigo_cpc ?? contrato?.codigo_cpc ?? null,
+      cantidad_pliego: pliego?.cantidad ?? null,
+      precio_pliego: pliego?.precio_unitario ?? null,
+      subtotal_pliego,
+      cantidad_contrato: contrato?.cantidad ?? null,
+      precio_contrato: contrato?.precio_unitario ?? null,
+      subtotal_contrato,
+      diferencia_pct:
+        subtotal_pliego !== null &&
+        subtotal_pliego !== 0 &&
+        subtotal_contrato !== null
+          ? ((subtotal_contrato - subtotal_pliego) / subtotal_pliego) * 100
+          : null,
+    };
+  };
+
+  itemsPliego.forEach((item, i) => {
+    const j = cruce[i];
+    filas.push(filaDesde(item, j !== undefined ? itemsContrato[j] : undefined));
+  });
+  itemsContrato.forEach((item, j) => {
+    if (!usadoContrato[j]) filas.push(filaDesde(undefined, item));
+  });
+
+  const sumaPresentes = (
+    valores: (number | null)[],
+  ): number | null => {
+    const presentes = valores.filter((v): v is number => v !== null);
+    return presentes.length === 0
+      ? null
+      : presentes.reduce((acc, v) => acc + v, 0);
+  };
+
+  return {
+    filas,
+    total_pliego: sumaPresentes(filas.map((f) => f.subtotal_pliego)),
+    total_contrato: sumaPresentes(filas.map((f) => f.subtotal_contrato)),
+  };
+}
+
+/**
+ * Pagina una lista en memoria (p. ej. preguntas del SOCE en la ficha):
+ * `porPagina` (defecto 5; no válido ⇒ 5), `pagina` clampeada a
+ * `1..total_paginas` (no finita ⇒ 1; fracciones se truncan). Vacío ⇒
+ * `{ segmento: [], pagina_actual: 1, total_paginas: 0 }`. No muta la entrada.
+ */
+export function paginarEntradas<T>(
+  items: readonly T[],
+  pagina: number,
+  porPagina = 5,
+): { segmento: T[]; pagina_actual: number; total_paginas: number } {
+  if (items.length === 0) {
+    return { segmento: [], pagina_actual: 1, total_paginas: 0 };
+  }
+  const porPaginaEfectiva =
+    Number.isFinite(porPagina) && porPagina > 0 ? Math.floor(porPagina) : 5;
+  const total_paginas = Math.ceil(items.length / porPaginaEfectiva);
+  const pedida = Number.isFinite(pagina) ? Math.floor(pagina) : 1;
+  const pagina_actual = Math.min(Math.max(1, pedida), total_paginas);
+  const inicio = (pagina_actual - 1) * porPaginaEfectiva;
+  return {
+    segmento: items.slice(inicio, inicio + porPaginaEfectiva),
+    pagina_actual,
+    total_paginas,
+  };
+}
+
 /** Parsea el input «Ir a la página»: entero >= 1 tras trim; si no, `null`. */
 export function parsePaginaDestino(s: string): number | null {
   const recortado = s.trim();
@@ -78,6 +263,7 @@ export type OrdenInfimas =
 /** Vista mínima de un ítem para filtrar/ordenar (un `ProcesoResumen`). */
 export interface ItemInfima {
   ocid: string;
+  tipo_proceso?: string | null;
   provincia: string | null;
   canton: string | null;
   fecha: string | null;
@@ -105,20 +291,37 @@ function montoFiltro(texto: string): number | undefined {
  * Aplica los filtros cliente (provincia, cantón, rango de fechas por día
  * ISO y rango de montos) a los ítems de UNA página. Con una cota activa,
  * los ítems sin fecha/monto válido quedan fuera. No muta la entrada.
+ * Con `excluirCatalogo`, además quedan fuera los ítems de catálogo
+ * electrónico (`CE-…` o tipo catálogo) detectados en cliente.
  */
 export function filtrarInfimas<T extends ItemInfima>(
   items: readonly T[],
   filtros: FiltrosInfimas,
+  excluirCatalogo = false,
 ): T[] {
   const desde = filtros.fechaDesde.trim();
   const hasta = filtros.fechaHasta.trim();
   const min = montoFiltro(filtros.montoMin);
   const max = montoFiltro(filtros.montoMax);
   return items.filter((it) => {
-    if (filtros.provincia !== "" && it.provincia !== filtros.provincia) {
+    if (excluirCatalogo && esCatalogoElectronico(it.ocid, it.tipo_proceso)) {
       return false;
     }
-    if (filtros.canton !== "" && it.canton !== filtros.canton) {
+    // Provincia/cantón se comparan sin distinguir caso ni espacios: el
+    // dataset de selects usa nombres propios («Pichincha») y la API suele
+    // traer mayúsculas («PICHINCHA»). Ítem sin valor queda fuera con cota.
+    if (
+      filtros.provincia !== "" &&
+      (it.provincia ?? "").trim().toLowerCase() !==
+        filtros.provincia.trim().toLowerCase()
+    ) {
+      return false;
+    }
+    if (
+      filtros.canton !== "" &&
+      (it.canton ?? "").trim().toLowerCase() !==
+        filtros.canton.trim().toLowerCase()
+    ) {
       return false;
     }
     if (desde !== "" || hasta !== "") {
@@ -166,33 +369,6 @@ export function ordenarInfimas<T extends ItemInfima>(
     if (ka !== kb) return descendente ? kb - ka : ka - kb;
     return a.ocid.localeCompare(b.ocid);
   });
-}
-
-/** Provincias distintas presentes en los ítems, ordenadas. */
-export function provinciasDe(items: readonly ItemInfima[]): string[] {
-  const valores = new Set<string>();
-  for (const it of items) {
-    const v = it.provincia?.trim() ?? "";
-    if (v !== "") valores.add(v);
-  }
-  return [...valores].sort((a, b) => a.localeCompare(b, "es"));
-}
-
-/**
- * Cantones distintos presentes en los ítems; con provincia vigente, solo
- * los de esa provincia. Ordenados y sin vacíos.
- */
-export function cantonesDe(
-  items: readonly ItemInfima[],
-  provincia: string,
-): string[] {
-  const valores = new Set<string>();
-  for (const it of items) {
-    if (provincia !== "" && it.provincia !== provincia) continue;
-    const v = it.canton?.trim() ?? "";
-    if (v !== "") valores.add(v);
-  }
-  return [...valores].sort((a, b) => a.localeCompare(b, "es"));
 }
 
 /** `yyyy-mm-dd` (partes LOCALES) de una fecha. */

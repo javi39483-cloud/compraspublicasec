@@ -25,7 +25,12 @@ import {
   agregarDocumentosAnalisis,
   agregarDocumentosLegales,
   analizarDocumento,
+  analizarPliego,
   attachFile,
+  buscarInfimasSoce,
+  buscarNecesidadesSoce,
+  URL_SOCE_IC,
+  URL_SOCE_NCO,
   checkAlerts,
   deleteAttachment,
   detectarIA,
@@ -45,6 +50,7 @@ import {
   moveCard,
   notificarNovedades,
   openAttachment,
+  preguntasRespuestas,
   reiniciarApp,
   searchProcesses,
   seleccionarDocumentosAnalisis,
@@ -158,6 +164,156 @@ describe("documentosProceso", () => {
   });
 });
 
+describe("preguntasRespuestas", () => {
+  it("llama a preguntas_respuestas con { codigo } y resuelve la lista", async () => {
+    const lista = [
+      {
+        pregunta: "¿Aclara el plazo?",
+        respuesta: "Sí, según el pliego.",
+        fecha_pregunta: "2026-01-01T10:00:00",
+        fecha_respuesta: "2026-01-02T10:00:00",
+        archivos: [{ nombre: "pliegos.pdf", url: "https://www.compraspublicas.gob.ec/PC/bajarArchivo.cpe?Archivo=T," }],
+      },
+    ];
+    mockInvoke.mockResolvedValue(lista);
+
+    const result = await preguntasRespuestas("SIE-HGLPS-2026-020-2038476");
+
+    expect(result).toEqual(lista);
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(mockInvoke).toHaveBeenCalledWith("preguntas_respuestas", {
+      codigo: "SIE-HGLPS-2026-020-2038476",
+    });
+  });
+
+  it("rechaza con el CommandError del backend sin parsear strings", async () => {
+    mockInvoke.mockRejectedValue({
+      codigo: "INVALID_CODE",
+      mensaje: "No se pudo obtener el código numérico del proceso.",
+    });
+
+    await expect(preguntasRespuestas("SINNUMERO")).rejects.toMatchObject({
+      codigo: "INVALID_CODE",
+    });
+  });
+});
+
+describe("buscarNecesidadesSoce / buscarInfimasSoce (SOCE NCO e IC)", () => {
+  it("buscarNecesidadesSoce llama a buscar_necesidades_soce con { descripcion }", async () => {
+    const filas = [
+      {
+        codigo: "NIC-0968503790001-2026-12345",
+        tipo_necesidad: "Ínfimas Cuantías",
+        fecha_publicacion: "2026-12-15T22:00:00",
+        provincia: "GUAYAS",
+        canton: "DAULE",
+        descripcion: "SERVICIO DE MANTENIMIENTO",
+        estado: "En Curso",
+        fecha_limite_proformas: "2026-12-16T22:10:00",
+        entidad: "CENTRO DE ESPECIALIDADES DAULE",
+        direccion_entrega: "AV. PRINCIPAL SN",
+        contacto: "Funcionario: Ana",
+      },
+    ];
+    mockInvoke.mockResolvedValue(filas);
+
+    const result = await buscarNecesidadesSoce("SERVICIO");
+
+    expect(result).toEqual(filas);
+    expect(mockInvoke).toHaveBeenCalledWith("buscar_necesidades_soce", {
+      descripcion: "SERVICIO",
+    });
+  });
+
+  it("buscarInfimasSoce envía la consulta tal cual y resuelve las filas IC", async () => {
+    const filas = [
+      {
+        numero_factura: "001-101-000003189",
+        fecha_factura: "2026-12-11",
+        cpc: "28229.00.1",
+        descripcion_cpc: "GUANTE DE TRABAJO",
+        razon_social: "ULLOA TERAN ERLINDA",
+        objeto_compra: "MATERIALES DE ASEO Y LIMPIEZA",
+        cantidad: 2,
+        costo_unitario: 802.89,
+        valor: 1605.78,
+        justificativo: "Memorando",
+        tipo_compra: "Otros Bienes",
+        responsable: null,
+      },
+    ];
+    mockInvoke.mockResolvedValue(filas);
+    const consulta = {
+      factura: null,
+      cpc: "28229",
+      objeto: "LIMPIEZA",
+      tipo_compra: "7030",
+    };
+
+    const result = await buscarInfimasSoce(consulta);
+
+    expect(result).toEqual(filas);
+    expect(mockInvoke).toHaveBeenCalledWith("buscar_infimas_soce", {
+      consulta,
+    });
+  });
+
+  it("rechaza con el CommandError del backend sin parsear strings", async () => {
+    mockInvoke.mockRejectedValue({
+      codigo: "SOCE_ERROR",
+      mensaje: "No se pudo buscar en el SOCE. Inténtalo de nuevo.",
+    });
+    await expect(buscarNecesidadesSoce("SERVICIO")).rejects.toMatchObject({
+      codigo: "SOCE_ERROR",
+    });
+    await expect(
+      buscarInfimasSoce({ factura: null, cpc: null, objeto: "X", tipo_compra: null }),
+    ).rejects.toMatchObject({ codigo: "SOCE_ERROR" });
+  });
+
+  it("las URLs de las páginas SOCE son las públicas verificadas", () => {
+    expect(URL_SOCE_NCO).toBe(
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/NCO/FrmNCOListado.cpe",
+    );
+    expect(URL_SOCE_IC).toBe(
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/IC/buscarInfima.cpe",
+    );
+  });
+});
+
+describe("analizarPliego", () => {
+  const ANALISIS = {
+    resumen: "R",
+    puntos_clave: [],
+    riesgos: [],
+    plazos: [],
+    montos: [],
+    modelo: "extractivo-local",
+    generado_en: "2026-12-15T00:00:00Z",
+    fundamento: false,
+    con_contexto_proceso: true,
+  };
+
+  it("sin modelo envía null explícito; con modelo lo pasa tal cual", async () => {
+    mockInvoke.mockResolvedValue(ANALISIS);
+
+    const result = await analizarPliego("SIE-HGLPS-2026-020-2038476");
+
+    expect(result).toEqual(ANALISIS);
+    expect(mockInvoke).toHaveBeenCalledWith("analizar_pliego", {
+      codigo: "SIE-HGLPS-2026-020-2038476",
+      modelo: null,
+    });
+
+    mockInvoke.mockClear();
+    await analizarPliego("SIE-HGLPS-2026-020-2038476", "qwen3:8b");
+    expect(mockInvoke).toHaveBeenCalledWith("analizar_pliego", {
+      codigo: "SIE-HGLPS-2026-020-2038476",
+      modelo: "qwen3:8b",
+    });
+  });
+});
+
 describe("addCpc", () => {
   it("llama a add_cpc con { cpc }", async () => {
     mockInvoke.mockResolvedValue(undefined);
@@ -250,7 +406,40 @@ describe("urls SOCE por código de proceso", () => {
     expect(idNumericoSonce("CE-20260002969199-2455")).toBe("2455");
     expect(idNumericoSonce("2038476")).toBe("2038476");
     expect(idNumericoSonce(" SIE-ABC ")).toBe("SIE-ABC");
-    expect(urlSercopTab("CE-20260002969199-2455")).toContain("id=2455%2C");
+  });
+
+  it("sufijo numérico <6 dígitos o ausente ⇒ fallback a búsqueda de datos abiertos (sin URL SOCE)", () => {
+    const busqueda = (codigo: string) =>
+      `${PORTAL_BASE}/busqueda?search=${encodeURIComponent(codigo)}`;
+    // Caso vivo: el sufijo 21126 abrió un proceso ajeno en el SOCE.
+    expect(urlSercopTab("SIE-GADCM-2025-005-21126")).toBe(
+      busqueda("SIE-GADCM-2025-005-21126"),
+    );
+    expect(urlSercopInfo("SIE-GADCM-2025-005-21126")).toBe(
+      busqueda("SIE-GADCM-2025-005-21126"),
+    );
+    expect(urlSercopPreguntas("SIE-GADCM-2025-005-21126")).toBe(
+      busqueda("SIE-GADCM-2025-005-21126"),
+    );
+    // CE con sufijo de 4 dígitos y código sin sufijo confiable (020 = 3).
+    expect(urlSercopTab("CE-20260002969199-2455")).toBe(
+      busqueda("CE-20260002969199-2455"),
+    );
+    expect(urlSercopTab("SIE-HGLPS-2026-020")).toBe(
+      busqueda("SIE-HGLPS-2026-020"),
+    );
+    expect(urlSercopPreguntas("ABC 123")).toBe(
+      `${PORTAL_BASE}/busqueda?search=ABC%20123`,
+    );
+  });
+
+  it("borde: sufijo de exactamente 6 dígitos sí usa la plantilla SOCE", () => {
+    expect(urlSercopTab("SIE-X-2026-001-123456")).toBe(
+      "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras/ProcesoContratacion/tab.php?tab=6&id=123456%2C",
+    );
+    expect(urlSercopPreguntas("SIE-X-2026-001-123456")).toContain(
+      "pregunta.cpe?id=123456%2C&pagina=1",
+    );
   });
 
   it("abrirEnlace acepta las URLs www.compraspublicas.gob.ec del SOCE", async () => {
