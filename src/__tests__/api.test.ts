@@ -63,7 +63,9 @@ import {
   preguntasRespuestas,
   reiniciarApp,
   searchProcesses,
+  cotejarDocumentos,
   seleccionarDocumentosAnalisis,
+  seleccionarDocumentosRevision,
   toggleFavorite,
   verTextoDocumento,
   seleccionarArchivoAdjunto,
@@ -350,6 +352,7 @@ describe("analizarPliego", () => {
     hallazgos: [],
     veredicto: "SIN ERRORES GRAVES DETECTADOS",
     aspectos_correctos: [],
+    contraste_documentos: [],
   };
 
   it("sin modelo envía null explícito; con modelo lo pasa tal cual", async () => {
@@ -988,6 +991,7 @@ describe("IA local (detectar/analizar)", () => {
       hallazgos: [],
       veredicto: "SIN ERRORES GRAVES DETECTADOS",
       aspectos_correctos: [],
+      contraste_documentos: [],
     };
     mockInvoke.mockResolvedValue(analisis);
 
@@ -1093,6 +1097,50 @@ describe("seleccionarDocumentosAnalisis", () => {
 
     mockDialogOpen.mockResolvedValue({ paths: ["C:\\x.pdf"] });
     await expect(seleccionarDocumentosAnalisis()).resolves.toEqual([]);
+  });
+});
+
+describe("seleccionarDocumentosRevision + cotejarDocumentos", () => {
+  it("abre múltiple con filtros de documentos (incl. ushay) y filtra strings", async () => {
+    mockDialogOpen.mockResolvedValue(["C:\\docs\\pliego.ushay", 7, "C:\\docs\\tdr.docx"]);
+
+    const result = await seleccionarDocumentosRevision();
+
+    expect(result).toEqual(["C:\\docs\\pliego.ushay", "C:\\docs\\tdr.docx"]);
+    expect(mockDialogOpen).toHaveBeenCalledWith({
+      multiple: true,
+      filters: [
+        {
+          name: "Documentos",
+          extensions: ["pdf", "docx", "xlsx", "txt", "ushay"],
+        },
+      ],
+    });
+  });
+
+  it("cancelación → [] sin lanzar", async () => {
+    mockDialogOpen.mockResolvedValue(null);
+    await expect(seleccionarDocumentosRevision()).resolves.toEqual([]);
+  });
+
+  it("cotejarDocumentos invoca cotejar_documentos con nulls por defecto", async () => {
+    const analisis = { resumen: "R" };
+    mockInvoke.mockResolvedValue(analisis);
+
+    const result = await cotejarDocumentos([
+      { ruta: "C:\\docs\\pliego.ushay", tipo: "Pliego" },
+      { ruta: "C:\\docs\\estudio.pdf", tipo: "Estudio de Mercado" },
+    ]);
+
+    expect(result).toEqual(analisis);
+    expect(mockInvoke).toHaveBeenCalledWith("cotejar_documentos", {
+      documentos: [
+        { ruta: "C:\\docs\\pliego.ushay", tipo: "Pliego" },
+        { ruta: "C:\\docs\\estudio.pdf", tipo: "Estudio de Mercado" },
+      ],
+      modelo: null,
+      iaRemota: null,
+    });
   });
 });
 

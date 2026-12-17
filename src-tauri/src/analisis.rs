@@ -234,6 +234,11 @@ pub struct AnalisisIA {
     /// en el texto); vacío en resultados previos al campo.
     #[serde(default)]
     pub aspectos_correctos: Vec<String>,
+    /// Cotejo entre el pliego y los documentos de referencia presentes
+    /// (Informe de Necesidad, Estudio de Mercado, Especificaciones
+    /// Técnicas, Términos de Referencia); vacío sin secciones cotejables.
+    #[serde(default)]
+    pub contraste_documentos: Vec<String>,
 }
 
 /// Destino de almacenamiento de un documento agregado.
@@ -1265,6 +1270,7 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
         comparacion_contrato: Vec::new(),
         hallazgos,
         aspectos_correctos,
+        contraste_documentos: contraste_basico(texto),
     }
 }
 
@@ -1628,6 +1634,358 @@ fn aspectos_basicos(texto: &str, requisitos: &[String]) -> Vec<String> {
     salida
 }
 
+/// Tipos de documento cotejables (orden canónico de presentación).
+const TIPOS_REFERENCIA: [&str; 4] = [
+    "Informe de Necesidad",
+    "Estudio de Mercado",
+    "Especificaciones Técnicas",
+    "Términos de Referencia",
+];
+
+/// Clasifica un documento por su nombre (+categoría SOCE si la trae)
+/// normalizados sin tildes. Orden de reglas (importa: un nombre puede
+/// mencionar varios tipos): Estudio de Mercado → Especificaciones
+/// Técnicas → Informe de Necesidad → Términos de Referencia (incl. token
+/// `tdr` como segmento) → Pliego (o `.ushay`) → Otro.
+pub fn clasificar_tipo_documento(nombre: &str, categoria: Option<&str>) -> &'static str {
+    let unido = format!("{} {}", nombre, categoria.unwrap_or(""));
+    let norm = crate::sercop::sin_tildes(&unido).to_lowercase();
+    if norm.contains("estudio de mercado") || norm.contains("estudio_mercado") {
+        return "Estudio de Mercado";
+    }
+    if norm.contains("especificaciones tecnicas") || norm.contains("especificacion tecnica") {
+        return "Especificaciones Técnicas";
+    }
+    if norm.contains("informe de necesidad")
+        || (norm.contains("informe") && norm.contains("necesidad"))
+    {
+        return "Informe de Necesidad";
+    }
+    let es_tdr = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|seg| seg == "tdr");
+    if norm.contains("terminos de referencia") || es_tdr {
+        return "Términos de Referencia";
+    }
+    if norm.contains("pliego") || norm.contains("ushay") {
+        return "Pliego";
+    }
+    "Otro"
+}
+
+/// Encabezado de sección del bundle (`=== [Tipo] nombre ===`): devuelve
+/// el tipo si la línea es uno.
+fn tipo_de_encabezado(linea: &str) -> Option<String> {
+    let l = linea.trim_start();
+    if !l.starts_with("=== [") {
+        return None;
+    }
+    let fin = l.find(']')?;
+    if fin < 5 {
+        return None;
+    }
+    Some(l[5..fin].trim().to_string())
+}
+
+/// Parte un texto de bundle en secciones `(tipo, cuerpo)` por sus
+/// encabezados `=== [Tipo] … ===`. Sin encabezados ⇒ una sola sección
+/// `("Otro", texto completo)` (análisis de un solo documento).
+fn secciones_del_texto(texto: &str) -> Vec<(String, String)> {
+    let mut secciones: Vec<(String, String)> = Vec::new();
+    let mut actual: Option<(String, String)> = None;
+    for linea in texto.lines() {
+        if let Some(tipo) = tipo_de_encabezado(linea) {
+            if let Some(previa) = actual.take() {
+                secciones.push(previa);
+            }
+            actual = Some((tipo, String::new()));
+        } else if let Some((_, cuerpo)) = actual.as_mut() {
+            cuerpo.push_str(linea);
+            cuerpo.push('\n');
+        }
+    }
+    if let Some(previa) = actual.take() {
+        secciones.push(previa);
+    }
+    if secciones.is_empty() {
+        return vec![("Otro".to_string(), texto.to_string())];
+    }
+    secciones
+}
+
+/// Primer monto de una oración: escanea tokens y parsea el primero con
+/// dígitos (acepta `$`, prefijo USD, `.`/`,` como miles o decimales).
+fn primer_monto(oracion: &str) -> Option<f64> {
+    for token in oracion.split_whitespace() {
+        let t = token.trim_matches(|c| {
+            matches!(
+                c,
+                '$' | '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';' | ':'
+            )
+        });
+        let t = if t.len() >= 3 && t[..3].eq_ignore_ascii_case("usd") {
+            t[3..].trim_start()
+        } else {
+            t
+        };
+        let t = t.trim_matches(|c| matches!(c, '$' | ':'));
+        if !t.chars().any(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if let Some(v) = parsear_numero_miles(t) {
+            if v > 0.0 {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Parsea un token numérico con separadores (`170000`, `170.000`,
+/// `170,000.00`, `170.000,50`): el último separador es decimal si viene
+/// seguido de 1–2 dígitos; con 3 dígitos tras un único separador se
+/// trata como miles. Sin dígitos o con basura ⇒ `None`.
+fn parsear_numero_miles(token: &str) -> Option<f64> {
+    if token.is_empty()
+        || !token
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+        || !token.chars().any(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let (decimal, miles) = match (token.contains('.'), token.contains(',')) {
+        (true, true) => {
+            if token.rfind('.') > token.rfind(',') {
+                ('.', ',')
+            } else {
+                (',', '.')
+            }
+        }
+        (true, false) => {
+            let tras = token.len() - token.rfind('.').unwrap() - 1;
+            if tras == 3 || token.matches('.').count() > 1 {
+                // 3 dígitos tras el punto (170.000) o varios puntos: miles.
+                ('\0', '.')
+            } else {
+                ('.', '\0')
+            }
+        }
+        (false, true) => {
+            let tras = token.len() - token.rfind(',').unwrap() - 1;
+            if tras == 3 || token.matches(',').count() > 1 {
+                ('\0', ',')
+            } else {
+                (',', '\0')
+            }
+        }
+        (false, false) => ('\0', '\0'),
+    };
+    let mut limpio = String::with_capacity(token.len());
+    for c in token.chars() {
+        if c == miles {
+            continue;
+        }
+        limpio.push(if c == decimal { '.' } else { c });
+    }
+    if decimal == '\0' && limpio.matches('.').count() > 1 {
+        return None;
+    }
+    limpio.parse::<f64>().ok()
+}
+
+/// Oración legible del cuerpo que menciona `marca` (normalizada) y, si
+/// existe, el primer monto/plazo extraíble: `(oración, valor)`.
+fn presupuesto_de_seccion(cuerpo: &str) -> Option<(String, f64)> {
+    for oracion in oraciones_legibles(cuerpo) {
+        let norm = crate::sercop::sin_tildes(&oracion).to_lowercase();
+        if norm.contains("presupuesto") {
+            if let Some(monto) = primer_monto(&oracion) {
+                return Some((oracion, monto));
+            }
+        }
+    }
+    None
+}
+
+/// Primer plazo en días cerca de plazo/ejecución/entrega (misma
+/// oración, número pegado a «días»): `(oración, días)`.
+fn plazo_de_seccion(cuerpo: &str) -> Option<(String, f64)> {
+    for oracion in oraciones_legibles(cuerpo) {
+        let norm = crate::sercop::sin_tildes(&oracion).to_lowercase();
+        if !(norm.contains("plazo") || norm.contains("ejecucion") || norm.contains("entrega")) {
+            continue;
+        }
+        let tokens: Vec<&str> = norm.split(|c: char| !c.is_alphanumeric()).collect();
+        for (i, t) in tokens.iter().enumerate() {
+            if *t == "dias" && i > 0 {
+                if let Ok(n) = tokens[i - 1].parse::<f64>() {
+                    if n > 0.0 {
+                        return Some((oracion, n));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Porcentaje redondeado a 1 decimal para las líneas de cotejo.
+fn porcentaje_1dec(valor: f64) -> f64 {
+    (valor * 10.0).round() / 10.0
+}
+
+/// Cotejo determinístico pliego vs documentos de referencia presentes en
+/// el texto (secciones `=== [Tipo] …`). Sin encabezados (un solo
+/// documento) ⇒ vacío. Con encabezados pero sin Pliego ⇒ solo la línea
+/// de presencia. Presupuesto y plazo por tipo en orden canónico.
+fn contraste_basico(texto: &str) -> Vec<String> {
+    let secciones = secciones_del_texto(texto);
+    if secciones.len() == 1 && secciones[0].0 == "Otro" {
+        return Vec::new();
+    }
+    let pliego = secciones.iter().find(|(t, _)| t == "Pliego");
+    // Tipos no-Pliego presentes en orden canónico (Otro al final).
+    let mut tipos_presentes: Vec<&str> = Vec::new();
+    for tipo in TIPOS_REFERENCIA.iter().chain(["Otro"].iter()) {
+        if secciones.iter().any(|(t, _)| t == tipo) {
+            tipos_presentes.push(tipo);
+        }
+    }
+    if tipos_presentes.is_empty() {
+        return Vec::new();
+    }
+    let Some((_, cuerpo_pliego)) = pliego else {
+        return vec![format!(
+            "Documentos de referencia presentes: {} (sin documento tipo Pliego para cotejar).",
+            tipos_presentes.join(", ")
+        )];
+    };
+    let mut lineas: Vec<String> = vec![format!(
+        "Documentos cotejados contra el pliego: {}.",
+        tipos_presentes.join(", ")
+    )];
+    let ausentes: Vec<&str> = TIPOS_REFERENCIA
+        .iter()
+        .filter(|t| !tipos_presentes.contains(t))
+        .copied()
+        .collect();
+    if !ausentes.is_empty() {
+        lineas.push(format!(
+            "No se encontró en los documentos: {}.",
+            ausentes.join(", ")
+        ));
+    }
+    let pres_pliego = presupuesto_de_seccion(cuerpo_pliego).map(|(_, m)| m);
+    let mut lineas_presupuesto: Vec<String> = Vec::new();
+    let mut lineas_plazo: Vec<String> = Vec::new();
+    for tipo in &tipos_presentes {
+        let cuerpo_ref = secciones
+            .iter()
+            .find(|(t, _)| t == tipo)
+            .map(|(_, c)| c.as_str())
+            .unwrap_or("");
+        match (
+            presupuesto_de_seccion(cuerpo_ref).map(|(_, m)| m),
+            pres_pliego,
+        ) {
+            (Some(a), Some(b)) => {
+                if b > 0.0 {
+                    let pct = (a - b) / b * 100.0;
+                    if pct.abs() <= 1.0 {
+                        lineas_presupuesto.push(format!(
+                            "{tipo} vs pliego: presupuesto coincide ({}).",
+                            formato_dinero(a)
+                        ));
+                    } else {
+                        lineas_presupuesto.push(format!(
+                            "{tipo} vs pliego: presupuesto difiere — {tipo} {}, pliego {} ({}%).",
+                            formato_dinero(a),
+                            formato_dinero(b),
+                            numero_contexto(porcentaje_1dec(pct))
+                        ));
+                    }
+                }
+            }
+            (Some(a), None) => lineas_presupuesto.push(format!(
+                "{tipo} vs pliego: presupuesto solo consta en {tipo} ({}).",
+                formato_dinero(a)
+            )),
+            (None, Some(b)) => lineas_presupuesto.push(format!(
+                "{tipo} vs pliego: presupuesto solo consta en el pliego ({}).",
+                formato_dinero(b)
+            )),
+            (None, None) => {}
+        }
+        if let (Some((_, dias_ref)), Some((_, dias_pliego))) = (
+            plazo_de_seccion(cuerpo_ref),
+            plazo_de_seccion(cuerpo_pliego),
+        ) {
+            if dias_ref == dias_pliego {
+                lineas_plazo.push(format!(
+                    "{tipo} vs pliego: plazo coincide ({} días).",
+                    numero_contexto(dias_ref)
+                ));
+            } else if dias_pliego > 0.0 {
+                let pct = (dias_ref - dias_pliego) / dias_pliego * 100.0;
+                lineas_plazo.push(format!(
+                    "{tipo} vs pliego: plazo difiere — {tipo} {} días, pliego {} días ({}%).",
+                    numero_contexto(dias_ref),
+                    numero_contexto(dias_pliego),
+                    numero_contexto(porcentaje_1dec(pct))
+                ));
+            }
+        }
+    }
+    lineas.extend(lineas_presupuesto);
+    lineas.extend(lineas_plazo);
+    lineas.truncate(12);
+    lineas
+}
+
+/// Hallazgos graves del cotejo: presupuesto que difiere >10 % entre un
+/// documento de referencia y el pliego (evidencia: su oración).
+fn hallazgos_contraste(texto: &str) -> Vec<Hallazgo> {
+    let secciones = secciones_del_texto(texto);
+    if secciones.len() == 1 && secciones[0].0 == "Otro" {
+        return Vec::new();
+    }
+    let Some((_, cuerpo_pliego)) = secciones.iter().find(|(t, _)| t == "Pliego") else {
+        return Vec::new();
+    };
+    let Some((_, monto_pliego)) = presupuesto_de_seccion(cuerpo_pliego) else {
+        return Vec::new();
+    };
+    if monto_pliego <= 0.0 {
+        return Vec::new();
+    }
+    let mut salida = Vec::new();
+    for tipo in TIPOS_REFERENCIA.iter().chain(["Otro"].iter()) {
+        let Some((_, cuerpo_ref)) = secciones.iter().find(|(t, _)| t == tipo) else {
+            continue;
+        };
+        let Some((oracion_ref, monto_ref)) = presupuesto_de_seccion(cuerpo_ref) else {
+            continue;
+        };
+        let pct = (monto_ref - monto_pliego) / monto_pliego * 100.0;
+        if pct.abs() > 10.0 {
+            salida.push(Hallazgo {
+                severidad: "grave".to_string(),
+                titulo: format!("Presupuestos difieren entre {tipo} y el pliego"),
+                detalle: format!(
+                    "{tipo} {} vs pliego {} ({}%).",
+                    formato_dinero(monto_ref),
+                    formato_dinero(monto_pliego),
+                    numero_contexto(porcentaje_1dec(pct))
+                ),
+                evidencia: Some(truncar_en(oracion_ref.trim(), 240)),
+                referencia: None,
+            });
+        }
+    }
+    salida
+}
+
 /// Convierte los hallazgos crudos del modelo a [`Hallazgo`] tolerantes:
 /// severidad normalizada a grave/medio/leve (otra ⇒ "medio"), titulo y
 /// detalle recortados y no vacíos, textos ≤400 caracteres, tope 12.
@@ -1802,16 +2160,22 @@ struct AnalisisParcial {
     hallazgos: Vec<HallazgoParcial>,
     #[serde(default)]
     aspectos_correctos: Vec<String>,
+    #[serde(default)]
+    contraste_documentos: Vec<String>,
 }
 
-/// Limpia una lista del modelo: recorta, descarta vacíos, tope 10.
-fn limpiar_lista_modelo(valores: Vec<String>) -> Vec<String> {
+fn limpiar_lista_modelo_n(valores: Vec<String>, tope: usize) -> Vec<String> {
     valores
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .take(10)
+        .take(tope)
         .collect()
+}
+
+/// Limpia una lista del modelo: recorta, descarta vacíos, tope 10.
+fn limpiar_lista_modelo(valores: Vec<String>) -> Vec<String> {
+    limpiar_lista_modelo_n(valores, 10)
 }
 
 /// Código visible de un proceso (espejo de `codigoProcesoVisible` en el
@@ -2271,7 +2635,7 @@ fn construir_prompt(
     } else {
         pasajes.join("\n\n")
     };
-    let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array), requisitos_minimos (array: requisitos mínimos o habilitantes exigidos en el pliego — experiencia, patrimonio, personal, certificaciones, equipo, plazos mínimos — solo lo que el texto diga), comparacion_contrato (array: SOLO si el contexto trae contrato firmado, divergencias concretas pliego vs contrato en precios, cantidades, montos o plazos; vacío si no hay contrato), hallazgos (array de objetos {severidad: \"grave\"|\"medio\"|\"leve\", titulo, detalle, evidencia (fragmento textual del documento, si aplica), referencia (pasaje [P#] relacionado, si aplica)}: errores u omisiones del pliego frente a la normativa vigente y a sus propios requisitos — graves: omisiones críticas como garantías ausentes, anticipo sin garantía que lo respalde, plazos imposibles o ausentes, requisitos imposibles de cumplir o excluyentes sin sustento, criterios de evaluación ausentes o discriminatorios, multas desproporcionadas; medios: garantía de fiel cumplimiento, plazo de ejecución, forma de pago, multas o presupuesto referencial no mencionados; leves: vigencia de la oferta, criterios de evaluación o cronograma no mencionados. Cita la evidencia textual exacta cuando exista; no afirmes incumplimientos que el texto no sustente), aspectos_correctos (array: aspectos del pliego que cumplen lo exigible según el propio texto — garantías, plazos, forma de pago, presupuesto, requisitos y demás menciones correctas — solo lo que el texto diga). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
+    let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array), requisitos_minimos (array: requisitos mínimos o habilitantes exigidos en el pliego — experiencia, patrimonio, personal, certificaciones, equipo, plazos mínimos — solo lo que el texto diga), comparacion_contrato (array: SOLO si el contexto trae contrato firmado, divergencias concretas pliego vs contrato en precios, cantidades, montos o plazos; vacío si no hay contrato), hallazgos (array de objetos {severidad: \"grave\"|\"medio\"|\"leve\", titulo, detalle, evidencia (fragmento textual del documento, si aplica), referencia (pasaje [P#] relacionado, si aplica)}: errores u omisiones del pliego frente a la normativa vigente y a sus propios requisitos — graves: omisiones críticas como garantías ausentes, anticipo sin garantía que lo respalde, plazos imposibles o ausentes, requisitos imposibles de cumplir o excluyentes sin sustento, criterios de evaluación ausentes o discriminatorios, multas desproporcionadas; medios: garantía de fiel cumplimiento, plazo de ejecución, forma de pago, multas o presupuesto referencial no mencionados; leves: vigencia de la oferta, criterios de evaluación o cronograma no mencionados. Cita la evidencia textual exacta cuando exista; no afirmes incumplimientos que el texto no sustente), aspectos_correctos (array: aspectos del pliego que cumplen lo exigible según el propio texto — garantías, plazos, forma de pago, presupuesto, requisitos y demás menciones correctas — solo lo que el texto diga), contraste_documentos (array: cotejo del pliego contra las secciones presentes encabezadas === [Tipo] — Informe de Necesidad, Estudio de Mercado, Especificaciones Técnicas y Términos de Referencia — en objeto, cantidades y especificaciones/valores técnicos, presupuesto, plazos y requisitos; formato de línea \"{Tipo} vs pliego: ...\"; las diferencias de presupuesto, objeto o cantidades también deben ir como hallazgos graves). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
     let contenido_usuario = match contexto {
         Some(ctx) => {
             instruccion_sistema.push_str(
@@ -2325,6 +2689,7 @@ fn analisis_desde_contenido(
     let hallazgos = hallazgos_desde_modelo(parcial.hallazgos);
     let veredicto = veredicto_desde_hallazgos(&hallazgos);
     let aspectos_correctos = limpiar_lista_modelo(parcial.aspectos_correctos);
+    let contraste_documentos = limpiar_lista_modelo_n(parcial.contraste_documentos, 12);
     Ok(AnalisisIA {
         resumen: parcial.resumen,
         puntos_clave: parcial.puntos_clave,
@@ -2347,6 +2712,7 @@ fn analisis_desde_contenido(
         hallazgos,
         veredicto,
         aspectos_correctos,
+        contraste_documentos,
     })
 }
 
@@ -2458,6 +2824,10 @@ fn extractivo_con_contexto(
     // Con pasajes reales las referencias de los hallazgos se resuelven
     // contra la base legal (resumen_basico las deja vacías).
     basico.hallazgos = hallazgos_basicos(texto, pasajes, &basico.requisitos_minimos);
+    // Cotejo determinista entre documentos del bundle (si hay secciones)
+    // y sus hallazgos graves de presupuesto ANTES de derivar el veredicto.
+    basico.contraste_documentos = contraste_basico(texto);
+    basico.hallazgos.extend(hallazgos_contraste(texto));
     basico.veredicto = veredicto_desde_hallazgos(&basico.hallazgos);
     basico
 }
@@ -2486,6 +2856,9 @@ async fn analizar_texto(
         }
         if resultado.aspectos_correctos.is_empty() {
             resultado.aspectos_correctos = aspectos_basicos(texto, &resultado.requisitos_minimos);
+        }
+        if resultado.contraste_documentos.is_empty() {
+            resultado.contraste_documentos = contraste_basico(texto);
         }
         resultado.veredicto = veredicto_desde_hallazgos(&resultado.hallazgos);
         return Ok(resultado);
@@ -2572,6 +2945,9 @@ async fn analizar_texto(
     }
     if resultado.aspectos_correctos.is_empty() {
         resultado.aspectos_correctos = aspectos_basicos(texto, &resultado.requisitos_minimos);
+    }
+    if resultado.contraste_documentos.is_empty() {
+        resultado.contraste_documentos = contraste_basico(texto);
     }
     resultado.veredicto = veredicto_desde_hallazgos(&resultado.hallazgos);
     Ok(resultado)
@@ -2662,6 +3038,51 @@ pub async fn analizar_pliego(
     .await
 }
 
+/// Selección de anexos para el cotejo (hasta 6): primero el mejor doc
+/// (por prioridad actual) de cada tipo presente entre Pliego, Informe
+/// de Necesidad, Estudio de Mercado, Especificaciones Técnicas y
+/// Términos de Referencia; luego se rellena por prioridad hasta 6
+/// (dedupe por URL). Sin ningún Pliego, comportamiento previo (primeros
+/// 6 por prioridad).
+fn seleccionar_cotejo<'a>(
+    ordenados: &'a [crate::soce::DocumentoSorce],
+) -> Vec<&'a crate::soce::DocumentoSorce> {
+    const TIPOS: [&str; 5] = [
+        "Pliego",
+        "Informe de Necesidad",
+        "Estudio de Mercado",
+        "Especificaciones Técnicas",
+        "Términos de Referencia",
+    ];
+    let hay_pliego = ordenados
+        .iter()
+        .any(|d| clasificar_tipo_documento(&d.nombre, d.categoria.as_deref()) == "Pliego");
+    if !hay_pliego {
+        return ordenados.iter().take(6).collect();
+    }
+    let mut elegidos: Vec<&crate::soce::DocumentoSorce> = Vec::new();
+    let mut vistos: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for tipo in TIPOS {
+        if let Some(d) = ordenados.iter().find(|d| {
+            clasificar_tipo_documento(&d.nombre, d.categoria.as_deref()) == tipo
+                && !vistos.contains(d.url.as_str())
+        }) {
+            vistos.insert(d.url.as_str());
+            elegidos.push(d);
+        }
+    }
+    for d in ordenados {
+        if elegidos.len() >= 6 {
+            break;
+        }
+        if !vistos.contains(d.url.as_str()) {
+            vistos.insert(d.url.as_str());
+            elegidos.push(d);
+        }
+    }
+    elegidos
+}
+
 /// Como [`analizar_pliego`] pero con bases configurables (tests con mock).
 /// Selecciona hasta 6 anexos por relevancia (pliego/TDR primero), descarga
 /// cada uno saltando los que fallen, extrae su texto (20000 caracteres por
@@ -2681,8 +3102,9 @@ pub(crate) async fn analizar_pliego_en(
     // Orden estable descendente: en empate se conserva el orden del SOCE.
     ordenados.sort_by(|a, b| puntaje_relevancia(b).cmp(&puntaje_relevancia(a)));
 
+    let seleccion = seleccionar_cotejo(&ordenados);
     let mut partes: Vec<String> = Vec::new();
-    for doc in ordenados.iter().take(6) {
+    for doc in seleccion {
         let ext = if doc.nombre.contains('.') {
             doc.nombre
                 .rsplit('.')
@@ -2711,8 +3133,9 @@ pub(crate) async fn analizar_pliego_en(
             .as_deref()
             .filter(|c| !c.trim().is_empty())
             .unwrap_or("SOCE");
+        let tipo = clasificar_tipo_documento(&doc.nombre, Some(categoria));
         partes.push(format!(
-            "=== {} ({}) ===\n{}",
+            "=== [{tipo}] {} ({}) ===\n{}",
             doc.nombre,
             categoria,
             truncar_en(texto.trim(), 20_000)
@@ -2805,6 +3228,96 @@ pub(crate) async fn analizar_documento_remoto_en(
         modelo.map(|m| m.to_string()),
         ollama_base,
         contexto,
+        ia_remota,
+    )
+    .await
+}
+
+/// Un documento local a cotejar (ruta en disco + tipo elegido por el
+/// usuario; tipo fuera del conjunto conocido ⇒ "Otro").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentoCotejo {
+    pub ruta: String,
+    pub tipo: String,
+}
+
+/// Coteja documentos locales (pliego + referencias) sin persistir: lee
+/// cada archivo (tope [`MAX_BYTES`] por doc; el que no se pueda leer,
+/// exceda el tope o no extraiga texto se salta), arma el bundle con
+/// encabezados `=== [Tipo] nombre ===` (30000 chars/doc, 120000 total)
+/// y lo analiza con el núcleo compartido SIN contexto de proceso.
+/// Si ningún documento aporta texto ⇒ `SIN_TEXTO`.
+pub async fn cotejar_documentos(
+    app_data: &Path,
+    documentos: &[DocumentoCotejo],
+    modelo: Option<&str>,
+    ia_remota: Option<&IaRemotaConfig>,
+) -> Result<AnalisisIA, CommandError> {
+    cotejar_en(app_data, documentos, modelo, OLLAMA_BASE, ia_remota).await
+}
+
+/// Como [`cotejar_documentos`] pero con base Ollama configurable (tests).
+pub(crate) async fn cotejar_en(
+    app_data: &Path,
+    documentos: &[DocumentoCotejo],
+    modelo: Option<&str>,
+    ollama_base: &str,
+    ia_remota: Option<&IaRemotaConfig>,
+) -> Result<AnalisisIA, CommandError> {
+    const TIPOS_PERMITIDOS: [&str; 6] = [
+        "Pliego",
+        "Informe de Necesidad",
+        "Estudio de Mercado",
+        "Especificaciones Técnicas",
+        "Términos de Referencia",
+        "Otro",
+    ];
+    let mut partes: Vec<String> = Vec::new();
+    for doc in documentos {
+        let tipo = if TIPOS_PERMITIDOS.contains(&doc.tipo.as_str()) {
+            doc.tipo.as_str()
+        } else {
+            "Otro"
+        };
+        let ruta = Path::new(&doc.ruta);
+        let Ok(meta) = fs::metadata(ruta) else {
+            continue;
+        };
+        if meta.len() > MAX_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(ruta) else {
+            continue;
+        };
+        let nombre = ruta
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| doc.ruta.clone());
+        let ext = extension_de_nombre(&nombre);
+        let texto = match extraer_texto_bytes_seguro(&bytes, &ext) {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if texto.trim().is_empty() {
+            continue;
+        }
+        partes.push(format!(
+            "=== [{tipo}] {nombre} ===\n{}",
+            truncar_en(texto.trim(), 30_000)
+        ));
+    }
+    let bundle = truncar_en(&partes.join("\n\n"), 120_000);
+    if bundle.trim().chars().count() < MIN_TEXTO_CHARS {
+        return Err(error_sin_texto());
+    }
+    let corpus = cargar_corpus_legal(app_data);
+    let pasajes = pasajes_ampliados(&bundle, &corpus);
+    analizar_texto(
+        &bundle,
+        pasajes,
+        modelo.map(|m| m.to_string()),
+        ollama_base,
+        None,
         ia_remota,
     )
     .await
@@ -3248,6 +3761,173 @@ mod tests {
             "{asp:?}"
         );
         assert!(asp.len() <= 10, "{asp:?}");
+    }
+
+    #[test]
+    fn clasificar_tipo_documento_tabla() {
+        assert_eq!(
+            clasificar_tipo_documento("contratacion_pli_subinv.ushay", None),
+            "Pliego"
+        );
+        assert_eq!(
+            clasificar_tipo_documento("ESTUDIO DE MERCADO LAVADORA.pdf", None),
+            "Estudio de Mercado"
+        );
+        assert_eq!(
+            clasificar_tipo_documento("TDR SERVICIO LIMPIEZA.docx", None),
+            "Términos de Referencia"
+        );
+        assert_eq!(
+            clasificar_tipo_documento("ESPECIFICACIONES TECNICAS.pdf", None),
+            "Especificaciones Técnicas"
+        );
+        assert_eq!(
+            clasificar_tipo_documento("INFORME DE NECESIDAD 001.pdf", None),
+            "Informe de Necesidad"
+        );
+        assert_eq!(clasificar_tipo_documento("ANEXO 1.pdf", None), "Otro");
+        // Categoría SOCE también manda (nombre genérico).
+        assert_eq!(
+            clasificar_tipo_documento("doc1.pdf", Some("Estudio de Mercado")),
+            "Estudio de Mercado"
+        );
+    }
+
+    #[test]
+    fn secciones_del_texto_parsea_bundle() {
+        let texto = "=== [Pliego] pliego.ushay (SOCE) ===\nCuerpo del pliego.\n\
+                     === [Términos de Referencia] tdr.docx (SOCE) ===\nCuerpo TDR.";
+        let secciones = secciones_del_texto(texto);
+        assert_eq!(secciones.len(), 2, "{secciones:?}");
+        assert_eq!(secciones[0].0, "Pliego");
+        assert!(secciones[0].1.contains("Cuerpo del pliego."));
+        assert_eq!(secciones[1].0, "Términos de Referencia");
+        // Sin encabezados: una sola sección Otro con todo el texto.
+        let plano = secciones_del_texto("texto plano sin encabezados");
+        assert_eq!(
+            plano,
+            vec![(
+                "Otro".to_string(),
+                "texto plano sin encabezados".to_string()
+            )]
+        );
+    }
+
+    const BUNDLE_COTEJO: &str = "=== [Pliego] pliego.ushay (SOCE) ===\n\
+        El presupuesto referencial es de $100000. \
+        El plazo de ejecución es de 30 días. \
+        Objeto: adquisición de insumos médicos.\n\
+        === [Estudio de Mercado] estudio.pdf (SOCE) ===\n\
+        El presupuesto estimado es de $120000. \
+        El plazo de entrega es de 30 días.\n\
+        === [Informe de Necesidad] informe.pdf (SOCE) ===\n\
+        El presupuesto referencial es de $100000.";
+
+    #[test]
+    fn contraste_basico_coteja_presupuestos_y_plazos() {
+        let lineas = contraste_basico(BUNDLE_COTEJO);
+        assert!(
+            lineas
+                .iter()
+                .any(|l| l.starts_with("Documentos cotejados contra el pliego:")),
+            "{lineas:?}"
+        );
+        assert!(
+            lineas.iter().any(
+                |l| l.contains("Estudio de Mercado vs pliego: presupuesto difiere")
+                    && l.contains("20%")
+            ),
+            "{lineas:?}"
+        );
+        assert!(
+            lineas.iter().any(|l| l
+                .contains("Informe de Necesidad vs pliego: presupuesto coincide ($100,000.00)")),
+            "{lineas:?}"
+        );
+        assert!(
+            lineas
+                .iter()
+                .any(|l| l.contains("Estudio de Mercado vs pliego: plazo coincide (30 días)")),
+            "{lineas:?}"
+        );
+        assert!(
+            lineas
+                .iter()
+                .any(|l| l.contains("No se encontró en los documentos:")
+                    && l.contains("Especificaciones Técnicas")
+                    && l.contains("Términos de Referencia")),
+            "{lineas:?}"
+        );
+        // Hallazgo grave por presupuesto >10% distinto.
+        let graves = hallazgos_contraste(BUNDLE_COTEJO);
+        assert_eq!(graves.len(), 1, "{graves:?}");
+        assert_eq!(graves[0].severidad, "grave");
+        assert!(
+            graves[0]
+                .titulo
+                .contains("Presupuestos difieren entre Estudio de Mercado y el pliego"),
+            "{graves:?}"
+        );
+        // Sin secciones (documento único): sin cotejo.
+        assert!(contraste_basico("Texto plano con presupuesto $5 y plazo de 3 días.").is_empty());
+    }
+
+    #[tokio::test]
+    async fn cotejar_en_dos_archivos_locales() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let ruta_pliego = dir.path().join("pliego.txt");
+        let ruta_estudio = dir.path().join("estudio_mercado.txt");
+        fs::write(
+            &ruta_pliego,
+            "Pliego de contratación. El presupuesto referencial es de $100000. \
+             El plazo de ejecución es de 30 días. \
+             La garantía de fiel cumplimiento será del 10% del monto total.",
+        )
+        .unwrap();
+        fs::write(
+            &ruta_estudio,
+            "Estudio de mercado del proceso. El presupuesto estimado es de $120000. \
+             El plazo de entrega es de 30 días.",
+        )
+        .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": []
+            })))
+            .mount(&server)
+            .await;
+        let documentos = vec![
+            DocumentoCotejo {
+                ruta: ruta_pliego.to_string_lossy().into_owned(),
+                tipo: "Pliego".to_string(),
+            },
+            DocumentoCotejo {
+                ruta: ruta_estudio.to_string_lossy().into_owned(),
+                tipo: "Estudio de Mercado".to_string(),
+            },
+        ];
+        let analisis = cotejar_en(&app_data, &documentos, None, &server.uri(), None)
+            .await
+            .unwrap();
+        assert!(
+            analisis
+                .contraste_documentos
+                .iter()
+                .any(|l| l.contains("presupuesto difiere") && l.contains("20%")),
+            "{:?}",
+            analisis.contraste_documentos
+        );
+        assert!(
+            analisis.hallazgos.iter().any(|h| h.severidad == "grave"
+                && h.titulo
+                    .contains("Presupuestos difieren entre Estudio de Mercado")),
+            "{:?}",
+            analisis.hallazgos
+        );
+        assert_eq!(analisis.veredicto, "CON ERRORES GRAVES");
     }
 
     #[test]
@@ -4326,6 +5006,7 @@ mod tests {
             "montos": [],
             "requisitos_minimos": ["Experiencia mínima de 3 años"],
             "aspectos_correctos": [" Garantía de fiel cumplimiento mencionada "],
+            "contraste_documentos": ["Estudio de Mercado vs pliego: presupuesto difiere — Estudio $120,000.00, pliego $100,000.00 (20%)."],
             "hallazgos": [
                 {"severidad": "grave", "titulo": "Anticipo sin garantía", "detalle": "Anticipo del 50% sin respaldo.", "evidencia": "anticipo del 50%", "referencia": "[P1] garantía de anticipo"},
                 {"severidad": "ALTA", "titulo": "Sin cronograma", "detalle": "No hay cronograma en el texto."},
@@ -4368,6 +5049,13 @@ mod tests {
         assert_eq!(
             analisis.aspectos_correctos,
             vec!["Garantía de fiel cumplimiento mencionada".to_string()]
+        );
+        assert_eq!(
+            analisis.contraste_documentos,
+            vec![
+                "Estudio de Mercado vs pliego: presupuesto difiere — Estudio $120,000.00, pliego $100,000.00 (20%)."
+                    .to_string()
+            ]
         );
         let recibidas = server.received_requests().await.unwrap();
         let chat = recibidas

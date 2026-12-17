@@ -23,6 +23,7 @@ import type {
   CommandError,
   CpcSettings,
   DocEntrada,
+  DocumentoCotejo,
   DocumentoSorce,
   ExportOutcome,
   Favorite,
@@ -378,6 +379,28 @@ export function agregarDocumentosAnalisis(
   return invoke<DocEntrada[]>("agregar_documentos_analisis", { rutas });
 }
 
+/**
+ * Selector de documentos para COTEJAR (pliego + referencias en disco,
+ * selección múltiple). Mismo diálogo del sistema que
+ * `seleccionarDocumentosAnalisis` (plugin-dialog del frontend); el
+ * cotejo en sí lo hace el comando `cotejar_documentos`. Retorno
+ * defensivo como `unknown`: string → `[ruta]`; array → solo strings;
+ * cualquier otra cosa → `[]` (cancelado ⇒ `[]`).
+ */
+export async function seleccionarDocumentosRevision(): Promise<string[]> {
+  const seleccionado: unknown = await open({
+    multiple: true,
+    filters: [
+      { name: "Documentos", extensions: ["pdf", "docx", "xlsx", "txt", "ushay"] },
+    ],
+  });
+  if (typeof seleccionado === "string") return [seleccionado];
+  if (Array.isArray(seleccionado)) {
+    return seleccionado.filter((v): v is string => typeof v === "string");
+  }
+  return [];
+}
+
 /** Documentos de revisión guardados en esta PC. Sin argumentos. */
 export function listarDocumentosAnalisis(): Promise<DocEntrada[]> {
   return invoke<DocEntrada[]>("listar_documentos_analisis");
@@ -481,6 +504,24 @@ export function analizarDocumentoRemoto(
     url,
     nombre,
     codigo: codigo ?? null,
+    modelo: modelo ?? null,
+    iaRemota: iaRemota ?? null,
+  });
+}
+
+/**
+ * Coteja documentos LOCALES (pliego + Informe de Necesidad, Estudio de
+ * Mercado, Especificaciones Técnicas y/o Términos de Referencia en
+ * disco) sin persistir el resultado. Args `documentos`, `modelo`
+ * (`modelo ?? null`: omitido ⇒ Qwen detectado) e `iaRemota`.
+ */
+export function cotejarDocumentos(
+  documentos: DocumentoCotejo[],
+  modelo?: string,
+  iaRemota?: IaRemotaConfig | null,
+): Promise<AnalisisIA> {
+  return invoke<AnalisisIA>("cotejar_documentos", {
+    documentos,
     modelo: modelo ?? null,
     iaRemota: iaRemota ?? null,
   });

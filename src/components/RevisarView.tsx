@@ -4,6 +4,7 @@ import {
   agregarDocumentosAnalisis,
   agregarDocumentosLegales,
   analizarDocumento,
+  cotejarDocumentos,
   detectarIA,
   eliminarDocumentoAnalisis,
   eliminarDocumentoLegal,
@@ -12,14 +13,17 @@ import {
   listarDocumentosAnalisis,
   listarDocumentosLegales,
   seleccionarDocumentosAnalisis,
+  seleccionarDocumentosRevision,
   verTextoDocumento,
 } from "../lib/api";
 import { formatearFechaHora, formatearTamano } from "../lib/format";
+import { sugerirTipoDocumento } from "../lib/searchFilters";
 import type {
   AnalisisIA,
   CommandError,
   DocEntrada,
   InfoIA,
+  TipoDocumento,
 } from "../lib/types";
 import { AnalisisPanel } from "./AnalisisPanel";
 import { CLASE_BOTON_PRIMARIO, CLASE_BOTON_SECUNDARIO } from "./clases";
@@ -42,16 +46,46 @@ function modeloPorDefecto(modelos: string[]): string {
 }
 
 /**
- * Vista «Revisar pliegos»: documentos del usuario (copias locales bajo
+ * Vista «Documentos»: documentos del usuario (copias locales bajo
  * `app_data/analisis/`) con texto extraído en esta PC y análisis opcional
  * con un modelo Qwen local vía Ollama (loopback). Sin Ollama se muestra
  * el aviso honesto y se puede seguir leyendo el texto extraído; el
  * análisis degrada a un resumen básico extractivo (sin IA ni citas).
+ * La sección «Cotejar documentos» contrasta el pliego contra el Informe
+ * de Necesidad, el Estudio de Mercado, las Especificaciones Técnicas y
+ * los Términos de Referencia elegidos en disco (sin persistir).
  * La base legal local es opcional: sin ella el análisis no cita normas.
  *
  * Todos los textos del usuario/modelo se renderizan como texto React,
  * nunca HTML.
  */
+
+const TIPOS_COTEJO: TipoDocumento[] = [
+  "Pliego",
+  "Informe de Necesidad",
+  "Estudio de Mercado",
+  "Especificaciones Técnicas",
+  "Términos de Referencia",
+  "Otro",
+];
+
+const TIPOS_REFERENCIA_COTEJO: TipoDocumento[] = [
+  "Informe de Necesidad",
+  "Estudio de Mercado",
+  "Especificaciones Técnicas",
+  "Términos de Referencia",
+];
+
+interface EntradaCotejo {
+  ruta: string;
+  nombre: string;
+  tipo: TipoDocumento;
+}
+
+function nombreDeRuta(ruta: string): string {
+  const partes = ruta.split(/[\\/]/);
+  return partes[partes.length - 1] || ruta;
+}
 interface RevisarViewProps {
   /** Código de proceso precargado (desde «Analizar con IA» de la ficha). */
   initialCodigoProceso?: string;
@@ -86,6 +120,15 @@ export function RevisarView({ initialCodigoProceso }: RevisarViewProps) {
   const [textoNombre, setTextoNombre] = useState<string | null>(null);
   const [textoContenido, setTextoContenido] = useState("");
   const [cargandoTexto, setCargandoTexto] = useState(false);
+
+  // Cotejo multi-documento (rutas en disco; no se copian ni persisten).
+  const [cotejoDocs, setCotejoDocs] = useState<EntradaCotejo[]>([]);
+  const [agregandoCotejo, setAgregandoCotejo] = useState(false);
+  const [cotejando, setCotejando] = useState(false);
+  const [resultadoCotejo, setResultadoCotejo] = useState<AnalisisIA | null>(
+    null,
+  );
+  const [errorCotejo, setErrorCotejo] = useState<CommandError | null>(null);
 
   async function cargarDocumentos(): Promise<void> {
     setCargando(true);
@@ -250,6 +293,69 @@ export function RevisarView({ initialCodigoProceso }: RevisarViewProps) {
     }
   }
 
+  async function agregarCotejo(): Promise<void> {
+    if (agregandoCotejo) return;
+    let rutas: string[];
+    try {
+      rutas = await seleccionarDocumentosRevision();
+    } catch (e) {
+      setErrorCotejo(
+        aCommandError(e, "No se pudo abrir el selector de archivos."),
+      );
+      return;
+    }
+    if (rutas.length === 0) return; // Cancelado en el selector: silencio.
+    setAgregandoCotejo(true);
+    setErrorCotejo(null);
+    try {
+      setCotejoDocs((prev) => {
+        const vistas = new Set(prev.map((d) => d.ruta));
+        const nuevos = rutas
+          .filter((ruta) => !vistas.has(ruta))
+          .map((ruta) => {
+            const nombre = nombreDeRuta(ruta);
+            return { ruta, nombre, tipo: sugerirTipoDocumento(nombre) };
+          });
+        return [...prev, ...nuevos];
+      });
+      setResultadoCotejo(null);
+    } finally {
+      setAgregandoCotejo(false);
+    }
+  }
+
+  function cambiarTipoCotejo(ruta: string, tipo: TipoDocumento): void {
+    setCotejoDocs((prev) =>
+      prev.map((d) => (d.ruta === ruta ? { ...d, tipo } : d)),
+    );
+    setResultadoCotejo(null);
+  }
+
+  function quitarCotejo(ruta: string): void {
+    setCotejoDocs((prev) => prev.filter((d) => d.ruta !== ruta));
+    setResultadoCotejo(null);
+  }
+
+  async function cotejar(): Promise<void> {
+    if (cotejando || !cotejoHabilitado) return;
+    setCotejando(true);
+    setErrorCotejo(null);
+    try {
+      const resultado = await cotejarDocumentos(
+        cotejoDocs.map((d) => ({ ruta: d.ruta, tipo: d.tipo })),
+        modeloSel === "" ? undefined : modeloSel,
+        leerIaRemota(),
+      );
+      setResultadoCotejo(resultado);
+    } catch (e) {
+      setErrorCotejo(
+        aCommandError(e, "No se pudo cotejar los documentos. Inténtalo de nuevo."),
+      );
+    } finally {
+      setCotejando(false);
+    }
+  }
+
   async function eliminarDoc(doc: DocEntrada): Promise<void> {
     setError(null);
     setAviso(null);
@@ -292,15 +398,30 @@ export function RevisarView({ initialCodigoProceso }: RevisarViewProps) {
       : modeloPorDefecto(infoIA?.modelos ?? []);
   const iaRemotaActual = leerIaRemota();
 
+  const hayPliegoCotejo = cotejoDocs.some((d) => d.tipo === "Pliego");
+  const hayReferenciaCotejo = cotejoDocs.some((d) =>
+    TIPOS_REFERENCIA_COTEJO.includes(d.tipo),
+  );
+  const cotejoHabilitado =
+    cotejoDocs.length >= 2 && hayPliegoCotejo && hayReferenciaCotejo;
+  const motivoCotejo =
+    cotejoDocs.length === 0
+      ? "Agrega al menos el pliego y un documento de referencia para cotejarlos."
+      : !hayPliegoCotejo
+        ? "Falta marcar al menos un documento como Pliego."
+        : !hayReferenciaCotejo
+          ? "Falta al menos un documento de referencia (Informe de Necesidad, Estudio de Mercado, Especificaciones Técnicas o Términos de Referencia)."
+          : null;
+
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       <div className="px-6 pt-5">
-        <h2 className="text-xl font-semibold text-slate-900">
-          Revisar documentos
-        </h2>
+        <h2 className="text-xl font-semibold text-slate-900">Documentos</h2>
         <p className="mt-1 text-sm text-slate-600">
-          Analiza pliegos y documentos del proceso localmente con IA (Qwen en
-          tu PC vía Ollama). Nada sale de tu equipo.
+          Revisa documentos del proceso localmente con IA (Qwen en tu PC vía
+          Ollama) y coteja el pliego contra el Informe de Necesidad, el
+          Estudio de Mercado, las Especificaciones Técnicas y los Términos
+          de Referencia. Nada sale de tu equipo.
         </p>
       </div>
 
@@ -562,6 +683,112 @@ export function RevisarView({ initialCodigoProceso }: RevisarViewProps) {
           </div>
         </div>
       ) : null}
+
+      {/* Cotejo multi-documento */}
+      <div className="px-6 pt-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="text-base font-semibold text-slate-900">
+            Cotejar documentos
+          </h3>
+          <button
+            type="button"
+            disabled={agregandoCotejo || cargando}
+            onClick={() => void agregarCotejo()}
+            className={`${CLASE_BOTON_SECUNDARIO} ${FOCO}`}
+          >
+            {agregandoCotejo ? "Agregando…" : "Agregar documentos"}
+          </button>
+        </div>
+        <p className="mt-1 text-sm text-slate-600">
+          Elige el pliego y los documentos de referencia desde tu disco para
+          contrastarlos (presupuesto, plazos, objeto, especificaciones y
+          requisitos). Los archivos no se copian ni se modifican.
+        </p>
+
+        {errorCotejo !== null ? (
+          <div className="mt-3">
+            <StateBanner tipo="error" mensaje={errorCotejo.mensaje} />
+          </div>
+        ) : null}
+
+        {cotejoDocs.length > 0 ? (
+          <ul className="mt-3 divide-y divide-slate-100 overflow-hidden rounded-lg border border-slate-200">
+            {cotejoDocs.map((doc) => (
+              <li
+                key={doc.ruta}
+                className="flex flex-wrap items-center gap-3 px-4 py-3"
+              >
+                <span
+                  title={doc.nombre}
+                  className="min-w-0 flex-1 truncate text-sm font-medium text-slate-800"
+                >
+                  {doc.nombre}
+                </span>
+                <label className="sr-only" htmlFor={`tipo-cotejo-${doc.ruta}`}>
+                  Tipo de {doc.nombre}
+                </label>
+                <select
+                  id={`tipo-cotejo-${doc.ruta}`}
+                  value={doc.tipo}
+                  disabled={cotejando}
+                  onChange={(e) =>
+                    cambiarTipoCotejo(
+                      doc.ruta,
+                      e.currentTarget.value as TipoDocumento,
+                    )
+                  }
+                  className="rounded-md border border-slate-300 px-2 py-1.5 text-sm text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100"
+                >
+                  {TIPOS_COTEJO.map((t) => (
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={cotejando}
+                  aria-label={`Quitar ${doc.nombre} de la lista`}
+                  onClick={() => quitarCotejo(doc.ruta)}
+                  className={`text-xs font-medium text-red-700 hover:underline disabled:cursor-not-allowed disabled:opacity-50 ${FOCO}`}
+                >
+                  Quitar
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={!cotejoHabilitado || cotejando}
+            onClick={() => void cotejar()}
+            className={`${CLASE_BOTON_PRIMARIO} ${FOCO}`}
+          >
+            {cotejando ? "Cotejando…" : "Cotejar documentos"}
+          </button>
+          {motivoCotejo !== null ? (
+            <span className="text-xs text-slate-500">{motivoCotejo}</span>
+          ) : null}
+        </div>
+
+        {cotejando ? (
+          <p role="status" className="mt-2 text-sm text-slate-600">
+            Cotejando documentos… puede tardar unos minutos en documentos
+            largos.
+          </p>
+        ) : null}
+
+        {resultadoCotejo !== null ? (
+          <div className="mt-4 rounded-lg border border-emerald-200 bg-white p-4 shadow-sm">
+            <h3 className="text-base font-semibold text-slate-900">
+              Cotejo de documentos
+            </h3>
+            <AnalisisPanel analisis={resultadoCotejo} />
+          </div>
+        ) : null}
+      </div>
 
       {/* Base legal opcional */}
       <div className="px-6 py-5">

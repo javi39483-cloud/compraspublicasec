@@ -4,6 +4,7 @@ import type {
   ItemProceso,
   NecesidadSoce,
   SearchParams,
+  TipoDocumento,
 } from "./types";
 
 /** Entradas crudas del formulario de búsqueda (tal como están en los inputs). */
@@ -187,6 +188,40 @@ export function normalizarClave(texto: string): string {
     .toLowerCase()
     .normalize("NFD")
     .replace(/[̀-ͯ]/g, "");
+}
+
+/**
+ * Sugiere el tipo de un documento de cotejo desde su nombre (espejo de
+ * `clasificar_tipo_documento` del backend, sin categoría): Estudio de
+ * Mercado → Especificaciones Técnicas → Informe de Necesidad →
+ * Términos de Referencia (incl. token `tdr` como segmento) → Pliego
+ * (o `.ushay`) → Otro. Puro.
+ */
+export function sugerirTipoDocumento(nombre: string): TipoDocumento {
+  const norm = normalizarClave(nombre);
+  if (norm.includes("estudio de mercado") || norm.includes("estudio_mercado")) {
+    return "Estudio de Mercado";
+  }
+  if (
+    norm.includes("especificaciones tecnicas") ||
+    norm.includes("especificacion tecnica")
+  ) {
+    return "Especificaciones Técnicas";
+  }
+  if (
+    norm.includes("informe de necesidad") ||
+    (norm.includes("informe") && norm.includes("necesidad"))
+  ) {
+    return "Informe de Necesidad";
+  }
+  if (
+    norm.includes("terminos de referencia") ||
+    norm.split(/[^a-z0-9]+/).includes("tdr")
+  ) {
+    return "Términos de Referencia";
+  }
+  if (norm.includes("pliego") || norm.includes("ushay")) return "Pliego";
+  return "Otro";
 }
 
 /** ¿El término parece un código CPC (solo dígitos ≥4, o dígitos con puntos)? */

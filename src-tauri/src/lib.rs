@@ -108,6 +108,7 @@ pub fn run() {
             commands::detectar_ia,
             commands::analizar_documento,
             commands::analizar_pliego,
+            commands::cotejar_documentos,
             commands::export_backup,
             commands::import_backup,
             commands::get_info_local,

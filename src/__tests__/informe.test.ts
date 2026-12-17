@@ -42,6 +42,9 @@ const base: AnalisisIA = {
     "Garantía de fiel cumplimiento: mencionada (10%)",
     "Plazo de ejecución: mencionado",
   ],
+  contraste_documentos: [
+    "Estudio de Mercado vs pliego: presupuesto difiere — Estudio de Mercado $120,000.00, pliego $100,000.00 (20%).",
+  ],
 };
 
 describe("generarInformeCompleto", () => {
@@ -97,6 +100,24 @@ describe("generarInformeCompleto", () => {
     const sinBien = generarInformeCompleto({ ...base, aspectos_correctos: [] });
     expect(sinBien).not.toContain("LO QUE ESTÁ BIEN");
     expect(sinBien).toContain("LO QUE ESTÁ MAL");
+  });
+
+  it("CONTRASTE DE DOCUMENTOS tras los hallazgos; se omite si está vacío", () => {
+    const informe = generarInformeCompleto(base);
+    expect(informe).toContain(
+      "CONTRASTE DE DOCUMENTOS\n- Estudio de Mercado vs pliego: presupuesto difiere — Estudio de Mercado $120,000.00, pliego $100,000.00 (20%).",
+    );
+    expect(informe.indexOf("CONTRASTE DE DOCUMENTOS")).toBeGreaterThan(
+      informe.indexOf("HALLAZGOS GRAVES"),
+    );
+    expect(informe.indexOf("CONTRASTE DE DOCUMENTOS")).toBeLessThan(
+      informe.indexOf("PUNTOS CLAVE"),
+    );
+    const sinContraste = generarInformeCompleto({
+      ...base,
+      contraste_documentos: [],
+    });
+    expect(sinContraste).not.toContain("CONTRASTE DE DOCUMENTOS");
   });
 
   it("sin hallazgos muestra la línea honesta y el veredicto derivado", () => {

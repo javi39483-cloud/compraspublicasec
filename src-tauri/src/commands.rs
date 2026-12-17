@@ -25,7 +25,9 @@ use tauri_plugin_opener::OpenerExt;
 use crate::alerts::{
     ConfigRevision, OutcomeRevision, SETTING_INTERVALO, SETTING_MAX_PAGINAS, SETTING_ULTIMA,
 };
-use crate::analisis::{AnalisisIA, DestinoAnalisis, DocEntrada, IaRemotaConfig, InfoIA};
+use crate::analisis::{
+    AnalisisIA, DestinoAnalisis, DocEntrada, DocumentoCotejo, IaRemotaConfig, InfoIA,
+};
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
 use crate::soce::{
     BusquedaInfimaSoce, DocumentoSorce, FichaSoce, InfimaSoce, NecesidadSoce, PreguntaRespuesta,
@@ -1061,6 +1063,26 @@ pub async fn analizar_documento(
         modelo.as_deref(),
         Some(&state.client),
         ocid.as_deref(),
+        ia_remota.as_ref(),
+    )
+    .await
+}
+
+/// Coteja documentos LOCALES (pliego + Informe de Necesidad, Estudio de
+/// Mercado, Especificaciones Técnicas y/o Términos de Referencia
+/// elegidos por el usuario en disco) sin persistir el resultado. La
+/// selección de archivos la hace el frontend con el diálogo del sistema.
+#[tauri::command]
+pub async fn cotejar_documentos(
+    state: State<'_, AppState>,
+    documentos: Vec<DocumentoCotejo>,
+    modelo: Option<String>,
+    ia_remota: Option<IaRemotaConfig>,
+) -> Result<AnalisisIA, CommandError> {
+    crate::analisis::cotejar_documentos(
+        &state.app_data,
+        &documentos,
+        modelo.as_deref(),
         ia_remota.as_ref(),
     )
     .await

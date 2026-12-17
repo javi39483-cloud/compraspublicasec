@@ -130,6 +130,10 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
         hallazgos={analisis.hallazgos.filter((h) => h.severidad === "leve")}
       />
       <SeccionAnalisis
+        titulo="Contraste de documentos"
+        items={analisis.contraste_documentos ?? []}
+      />
+      <SeccionAnalisis
         titulo="Riesgos y observaciones"
         items={analisis.riesgos}
         clase="text-amber-900"

@@ -381,6 +381,23 @@ export interface AnalisisIA {
   veredicto: string;
   /** Aspectos correctos detectados en el texto (vacío en resultados previos). */
   aspectos_correctos: string[];
+  /** Cotejo pliego vs documentos de referencia (vacío si no hay secciones). */
+  contraste_documentos: string[];
+}
+
+/** Tipo de documento para el cotejo (espejo de la clasificación Rust). */
+export type TipoDocumento =
+  | "Pliego"
+  | "Informe de Necesidad"
+  | "Estudio de Mercado"
+  | "Especificaciones Técnicas"
+  | "Términos de Referencia"
+  | "Otro";
+
+/** Documento local a cotejar (ruta + tipo), espejo de `DocumentoCotejo` Rust. */
+export interface DocumentoCotejo {
+  ruta: string;
+  tipo: TipoDocumento;
 }
 
 /** Vista previa de un documento del SOCE, espejo de `VistaPrevia` Rust. */

@@ -12,7 +12,31 @@ import {
   parsePaginaDestino,
   primerProductoCoincidente,
   resumenComparacionContrato,
+  sugerirTipoDocumento,
 } from "../lib/searchFilters";
+
+describe("sugerirTipoDocumento", () => {
+  it("clasifica por nombre con las mismas reglas del backend", () => {
+    expect(sugerirTipoDocumento("contratacion_pli_subinv.ushay")).toBe("Pliego");
+    expect(sugerirTipoDocumento("ESTUDIO DE MERCADO LAVADORA.pdf")).toBe(
+      "Estudio de Mercado",
+    );
+    expect(sugerirTipoDocumento("TDR SERVICIO LIMPIEZA.docx")).toBe(
+      "Términos de Referencia",
+    );
+    expect(sugerirTipoDocumento("ESPECIFICACIONES TECNICAS.pdf")).toBe(
+      "Especificaciones Técnicas",
+    );
+    expect(sugerirTipoDocumento("INFORME DE NECESIDAD 001.pdf")).toBe(
+      "Informe de Necesidad",
+    );
+    expect(sugerirTipoDocumento("ANEXO 1.pdf")).toBe("Otro");
+    // Sin tildes también funciona.
+    expect(sugerirTipoDocumento("terminos de referencia final.pdf")).toBe(
+      "Términos de Referencia",
+    );
+  });
+});
 
 describe("construirParams", () => {
   const base = {

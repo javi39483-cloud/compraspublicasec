@@ -17,7 +17,7 @@ const ITEMS: ReadonlyArray<{ id: Vista; label: string }> = [
   { id: "infimas", label: "Ínfimas" },
   { id: "alertas", label: "Mis CPC y alertas" },
   { id: "pipeline", label: "Pipeline" },
-  { id: "revisar", label: "Revisar pliegos" },
+  { id: "revisar", label: "Documentos" },
   { id: "ajustes", label: "Ajustes" },
 ];
 

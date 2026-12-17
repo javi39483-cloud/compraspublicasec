@@ -75,6 +75,8 @@ export function generarInformeCompleto(a: AnalisisIA): string {
     }
   }
 
+  seccion(lineas, "CONTRASTE DE DOCUMENTOS", a.contraste_documentos ?? []);
+
   seccion(lineas, "PUNTOS CLAVE", a.puntos_clave);
   seccion(lineas, "PLAZOS", a.plazos);
   seccion(lineas, "MONTOS", a.montos);
