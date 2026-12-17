@@ -98,6 +98,23 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
         titulo="Requisitos mínimos"
         items={analisis.requisitos_minimos}
       />
+      {analisis.aspectos_correctos.length > 0 ? (
+        <div className="mt-4">
+          <h4 className="text-sm font-semibold text-slate-900">
+            Lo que está bien
+          </h4>
+          <ul className="mt-1 space-y-1 text-sm text-green-900">
+            {analisis.aspectos_correctos.map((aspecto, i) => (
+              <li key={`${i}-${aspecto.slice(0, 24)}`}>✓ {aspecto}</li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+      {analisis.hallazgos.length > 0 ? (
+        <h4 className="mt-4 text-sm font-semibold text-slate-900">
+          Lo que está mal (hallazgos)
+        </h4>
+      ) : null}
       <SeccionHallazgos
         titulo="Hallazgos graves"
         hallazgos={analisis.hallazgos.filter((h) => h.severidad === "grave")}

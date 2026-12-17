@@ -379,6 +379,8 @@ export interface AnalisisIA {
   hallazgos: Hallazgo[];
   /** Veredicto derivado de los hallazgos (vacío en resultados previos). */
   veredicto: string;
+  /** Aspectos correctos detectados en el texto (vacío en resultados previos). */
+  aspectos_correctos: string[];
 }
 
 /** Vista previa de un documento del SOCE, espejo de `VistaPrevia` Rust. */

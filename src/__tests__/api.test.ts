@@ -349,6 +349,7 @@ describe("analizarPliego", () => {
     comparacion_contrato: [],
     hallazgos: [],
     veredicto: "SIN ERRORES GRAVES DETECTADOS",
+    aspectos_correctos: [],
   };
 
   it("sin modelo envía null explícito; con modelo lo pasa tal cual", async () => {
@@ -986,6 +987,7 @@ describe("IA local (detectar/analizar)", () => {
       comparacion_contrato: [],
       hallazgos: [],
       veredicto: "SIN ERRORES GRAVES DETECTADOS",
+      aspectos_correctos: [],
     };
     mockInvoke.mockResolvedValue(analisis);
 

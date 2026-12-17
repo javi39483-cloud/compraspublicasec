@@ -1233,8 +1233,21 @@ fn item_desde(item: &Value) -> ItemProceso {
                 .and_then(|c| texto_en(c, &["id"]))
         })
         .or_else(|| texto(item.get("codigo_cpc")));
+    let cantidad = numero_no_negativo(item.get("quantity"))
+        .or_else(|| numero_no_negativo(item.get("cantidad")));
+    // Precio unitario: `unit.value.amount` → `unit.valueBreakdown[0].amount`
+    // → `valueBreakdown` "Precio unitario" del ítem → total del ítem
+    // (`value.amount`) dividido por la cantidad → campo `precio_unitario`.
+    // (Antes `value.amount` se tomaba crudo como unitario: con cantidad
+    // >1 inflaba el precio y rompía la comparación pliego↔contrato.)
     let precio_unitario = numero_en_no_negativo(item, &["unit", "value", "amount"])
-        .or_else(|| numero_en_no_negativo(item, &["value", "amount"]))
+        .or_else(|| {
+            item.get("unit")
+                .and_then(|u| u.get("valueBreakdown"))
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|e| numero_en_no_negativo(e, &["value", "amount"]))
+        })
         .or_else(|| {
             item.get("valueBreakdown")
                 .and_then(|v| v.as_array())
@@ -1247,13 +1260,18 @@ fn item_desde(item: &Value) -> ItemProceso {
                 })
                 .and_then(|e| numero_en_no_negativo(e, &["value", "amount"]))
         })
+        .or_else(
+            || match (numero_en_no_negativo(item, &["value", "amount"]), cantidad) {
+                (Some(total), Some(c)) if c > 0.0 => Some(total / c),
+                _ => None,
+            },
+        )
         .or_else(|| numero_no_negativo(item.get("precio_unitario")));
     ItemProceso {
         id: texto_recortado(item.get("id")),
         codigo_cpc,
         descripcion: texto(item.get("description")).or_else(|| texto(item.get("descripcion"))),
-        cantidad: numero_no_negativo(item.get("quantity"))
-            .or_else(|| numero_no_negativo(item.get("cantidad"))),
+        cantidad,
         precio_unitario,
     }
 }
@@ -2581,6 +2599,31 @@ mod tests {
         assert_eq!(c.facturas[0].estado.as_deref(), Some("paid"));
         assert_eq!(c.facturas[1].id, None);
         assert_eq!(c.facturas[1].monto, Some(50.0));
+    }
+
+    #[test]
+    fn item_precio_desde_total_entre_cantidad() {
+        // Solo trae el total del ítem: el unitario es total/cantidad.
+        let uno = item_desde(&serde_json::json!({
+            "id": "1", "quantity": 1, "value": {"amount": 170000}
+        }));
+        assert_eq!(uno.precio_unitario, Some(170000.0));
+        let cuatro = item_desde(&serde_json::json!({
+            "id": "2", "quantity": 4, "value": {"amount": 1000}
+        }));
+        assert_eq!(cuatro.precio_unitario, Some(250.0));
+        // Sin cantidad no hay derivación (no se toma el total crudo).
+        let sin_cant = item_desde(&serde_json::json!({
+            "id": "3", "value": {"amount": 1000}
+        }));
+        assert_eq!(sin_cant.precio_unitario, None);
+        // unit.valueBreakdown[0] manda sobre el total dividido.
+        let vb = item_desde(&serde_json::json!({
+            "id": "4", "quantity": 2,
+            "unit": {"valueBreakdown": [{"value": {"amount": 33.5}}]},
+            "value": {"amount": 1000}
+        }));
+        assert_eq!(vb.precio_unitario, Some(33.5));
     }
 
     #[test]

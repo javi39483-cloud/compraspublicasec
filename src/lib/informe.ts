@@ -26,10 +26,11 @@ function seccion(lineas: string[], titulo: string, items: string[]): void {
 
 /**
  * Informe completo en texto plano de un análisis: resumen, requisitos,
- * hallazgos agrupados por severidad (grave → medio → leve, orden estable
- * dentro de cada grupo), puntos, plazos, montos, riesgos y comparación
- * con el contrato. Las secciones vacías se omiten, excepto RESUMEN y
- * HALLAZGOS, que siempre aparecen. Puro y determinista.
+ * LO QUE ESTÁ BIEN, LO QUE ESTÁ MAL (hallazgos agrupados por severidad
+ * grave → medio → leve, orden estable dentro de cada grupo), puntos,
+ * plazos, montos, riesgos y comparación con el contrato. Las secciones
+ * vacías se omiten, excepto RESUMEN y LO QUE ESTÁ MAL, que siempre
+ * aparecen. Puro y determinista.
  */
 export function generarInformeCompleto(a: AnalisisIA): string {
   const lineas: string[] = [
@@ -43,7 +44,9 @@ export function generarInformeCompleto(a: AnalisisIA): string {
 
   seccion(lineas, "REQUISITOS MÍNIMOS", a.requisitos_minimos);
 
-  lineas.push("", "HALLAZGOS");
+  seccion(lineas, "LO QUE ESTÁ BIEN", a.aspectos_correctos ?? []);
+
+  lineas.push("", "LO QUE ESTÁ MAL");
   const hallazgos = [...(a.hallazgos ?? [])].sort(
     (x, y) =>
       (ORDEN_SEVERIDAD[x.severidad] ?? 1) - (ORDEN_SEVERIDAD[y.severidad] ?? 1),

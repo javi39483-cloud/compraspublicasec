@@ -38,6 +38,10 @@ const base: AnalisisIA = {
     },
   ],
   veredicto: "CON ERRORES GRAVES",
+  aspectos_correctos: [
+    "Garantía de fiel cumplimiento: mencionada (10%)",
+    "Plazo de ejecución: mencionado",
+  ],
 };
 
 describe("generarInformeCompleto", () => {
@@ -79,6 +83,20 @@ describe("generarInformeCompleto", () => {
     expect(informe).toContain(
       "COMPARACIÓN PLIEGO VS CONTRATO\n- Ítem X: pliego $90 → contrato $95",
     );
+  });
+
+  it("LO QUE ESTÁ BIEN va antes que LO QUE ESTÁ MAL y se omite si está vacío", () => {
+    const informe = generarInformeCompleto(base);
+    const iBien = informe.indexOf("LO QUE ESTÁ BIEN");
+    const iMal = informe.indexOf("LO QUE ESTÁ MAL");
+    expect(iBien).toBeGreaterThanOrEqual(0);
+    expect(iMal).toBeGreaterThan(iBien);
+    expect(informe).toContain(
+      "LO QUE ESTÁ BIEN\n- Garantía de fiel cumplimiento: mencionada (10%)",
+    );
+    const sinBien = generarInformeCompleto({ ...base, aspectos_correctos: [] });
+    expect(sinBien).not.toContain("LO QUE ESTÁ BIEN");
+    expect(sinBien).toContain("LO QUE ESTÁ MAL");
   });
 
   it("sin hallazgos muestra la línea honesta y el veredicto derivado", () => {

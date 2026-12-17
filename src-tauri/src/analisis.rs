@@ -230,6 +230,10 @@ pub struct AnalisisIA {
     /// [`veredicto_desde_hallazgos`]); vacío en resultados previos.
     #[serde(default)]
     pub veredicto: String,
+    /// Aspectos del pliego que cumplen (menciones correctas detectadas
+    /// en el texto); vacío en resultados previos al campo.
+    #[serde(default)]
+    pub aspectos_correctos: Vec<String>,
 }
 
 /// Destino de almacenamiento de un documento agregado.
@@ -512,19 +516,21 @@ fn leer_entrada_zip(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, nombre: &str) -> O
 }
 
 /// ¿`token` es un valor base64 del `proceso.xml` USHAY que se puede
-/// reemplazar por su texto decodificado? Reglas: longitud ≥8, alfabeto
+/// reemplazar por su texto decodificado? Reglas: longitud ≥4, alfabeto
 /// base64 con relleno `=` solo al final (máx. 2) y longitud total
-/// múltiplo de 4; el decodificado debe ser UTF-8 válido, sin caracteres
-/// de control, ≥90 % imprimible, ≥1 carácter y distinto del token.
-/// Los códigos reales (RUC de 13 dígitos, códigos con guiones) no
-/// cumplen el conjunto y quedan intactos.
+/// múltiplo de 4; para longitud <8 se exige relleno presente (las
+/// palabras cortas del español sin `=` no se tocan: `MA==`→"0",
+/// `MQ==`→"1", `MDM=`→"03"). El decodificado debe ser UTF-8 válido,
+/// sin caracteres de control, ≥90 % imprimible, ≥1 carácter y distinto
+/// del token. Los códigos reales (RUC de 13 dígitos, códigos con
+/// guiones) no cumplen el conjunto y quedan intactos.
 fn valor_base64_decodificado(token: &str) -> Option<String> {
-    if token.len() < 8 || token.len() % 4 != 0 {
+    if token.len() < 4 || token.len() % 4 != 0 {
         return None;
     }
     let bytes = token.as_bytes();
     let pad = bytes.iter().rev().take_while(|&&b| b == b'=').count();
-    if pad > 2 {
+    if pad > 2 || (token.len() < 8 && pad == 0) {
         return None;
     }
     let nucleo = &bytes[..bytes.len() - pad];
@@ -1021,14 +1027,13 @@ fn oraciones(texto: &str) -> Vec<String> {
 }
 
 /// ¿`token` parece basura base64/binaria sin decodificar (blob largo)?
-/// Criterio simple: longitud ≥24 con alfabeto base64 y relleno `=` al
-/// final, o longitud ≥40 totalmente alfanumérica (ninguna palabra real
-/// del español llega a tanto sin espacios). Se ignora puntuación final.
+/// Criterio simple: longitud ≥24 con alfabeto base64 (con o sin `=`), o
+/// longitud ≥40 totalmente alfanumérica (ninguna palabra real del
+/// español llega a tanto sin espacios). Se ignora puntuación final.
 fn token_parece_basura(token: &str) -> bool {
     let token = token.trim_end_matches(['.', ',', ';', ':']);
     let largo = token.chars().count();
     if largo >= 24
-        && token.ends_with('=')
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
@@ -1038,12 +1043,123 @@ fn token_parece_basura(token: &str) -> bool {
     largo >= 40 && token.chars().all(|c| c.is_alphanumeric())
 }
 
-/// Oraciones sin tokens basura: la cabeza de un USHAY sin decodificar
-/// (o de un DOCX con blobs embebidos) no debe contaminar el extractivo.
+/// Token hexadecimal largo (≥16 dígitos hex: hashes md5 y similares
+/// que sobreviven como chatarra del `proceso.xml`).
+fn token_es_hex_largo(token: &str) -> bool {
+    let token = token.trim_end_matches(['.', ',', ';', ':']);
+    token.chars().count() >= 16 && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Token corto con relleno base64 (`MA==`, `MQ==`, `MDM=`…): alfabeto
+/// base64 de 4..=11 caracteres terminado en `=`/`==`.
+fn token_es_corto_con_relleno(token: &str) -> bool {
+    let token = token.trim_end_matches(['.', ',', ';', ':']);
+    let largo = token.chars().count();
+    (4..=11).contains(&largo)
+        && token.ends_with('=')
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+}
+
+/// Limpia artefactos tipográficos de DOCX: los glifos de uso privado
+/// (U+E000..U+F8FF, p. ej. el bullet `` de Wingdings) se vuelven
+/// "- ", los espacios se colapsan a uno solo y se quitan los
+/// encabezados de sección `== … ==` pegados al inicio de la oración.
+fn limpiar_glifos(texto: &str) -> String {
+    let mut salida = String::with_capacity(texto.len());
+    for c in texto.chars() {
+        if ('\u{E000}'..='\u{F8FF}').contains(&c) {
+            salida.push_str("- ");
+        } else {
+            salida.push(c);
+        }
+    }
+    // Quita encabezados `== título ==` / `=== título ===` pegados al
+    // inicio (uno o varios, saltando corridas completas de '=').
+    let mut limpia: &str = &salida;
+    loop {
+        let t = limpia.trim_start();
+        if !t.starts_with('=') {
+            limpia = t;
+            break;
+        }
+        let tras_apertura = t.trim_start_matches('=');
+        match tras_apertura.find("==") {
+            Some(pos) => {
+                limpia = tras_apertura[pos..].trim_start_matches('=');
+            }
+            None => {
+                limpia = tras_apertura;
+                break;
+            }
+        }
+    }
+    limpia.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Quita la sección `proceso.xml` de un texto de USHAY/bundle (desde su
+/// encabezado `== proceso.xml ==` hasta el siguiente encabezado `==`):
+/// es metadato del sistema, no prosa del pliego, y no debe contar ni
+/// como resumen ni como menciones en las comprobaciones.
+fn sin_seccion_proceso_xml(texto: &str) -> String {
+    let mut fuera = false;
+    let mut salida: Vec<&str> = Vec::new();
+    for linea in texto.lines() {
+        if linea.contains("proceso.xml") && linea.contains("==") {
+            fuera = true;
+            continue;
+        }
+        if fuera {
+            if linea.trim_start().starts_with("==") {
+                fuera = false;
+            } else {
+                continue;
+            }
+        }
+        salida.push(linea);
+    }
+    salida.join("\n")
+}
+
+/// Una oración es basura si trae un token largo/hex, ≥2 tokens cortos
+/// con relleno base64, o ≥3 tokens cortos que decodifican a texto
+/// imprimible (restos de blobs sin decodificar).
+fn oracion_es_basura(oracion: &str) -> bool {
+    let tokens: Vec<&str> = oracion.split_whitespace().collect();
+    if tokens
+        .iter()
+        .any(|t| token_parece_basura(t) || token_es_hex_largo(t))
+    {
+        return true;
+    }
+    if tokens
+        .iter()
+        .filter(|t| token_es_corto_con_relleno(t))
+        .count()
+        >= 2
+    {
+        return true;
+    }
+    tokens
+        .iter()
+        .filter(|t| {
+            let t = t.trim_end_matches(['.', ',', ';', ':']);
+            (4..=11).contains(&t.chars().count()) && valor_base64_decodificado(t).is_some()
+        })
+        .count()
+        >= 3
+}
+
+/// Oraciones legibles y limpias (sin glifos privados): la cabeza de un
+/// USHAY sin decodificar (o de un DOCX con blobs embebidos) no debe
+/// contaminar el extractivo.
 fn oraciones_legibles(texto: &str) -> Vec<String> {
     oraciones(texto)
         .into_iter()
-        .filter(|o| !o.split_whitespace().any(token_parece_basura))
+        .filter(|o| !oracion_es_basura(o))
+        .map(|o| limpiar_glifos(&o))
+        .filter(|o| !o.is_empty())
         .collect()
 }
 
@@ -1097,11 +1213,16 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
     // Antes: primeros dos párrafos crudos (la cabeza de un USHAY era
     // basura base64). Ahora: primeras oraciones legibles de todo el
     // texto (ver [`resumen_legible`]).
+    // La sección proceso.xml (metadato USHAY) no es prosa: fuera del
+    // resumen, de los puntos y de las comprobaciones de presencia.
+    let texto = sin_seccion_proceso_xml(texto);
+    let texto = texto.as_str();
     let resumen = resumen_legible(texto);
 
     let todas = oraciones_legibles(texto);
     let requisitos_minimos = requisitos_basicos(texto);
     let hallazgos = hallazgos_basicos(texto, &[], &requisitos_minimos);
+    let aspectos_correctos = aspectos_basicos(texto, &requisitos_minimos);
     AnalisisIA {
         resumen,
         puntos_clave: oraciones_con(
@@ -1143,6 +1264,7 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
         requisitos_minimos,
         comparacion_contrato: Vec::new(),
         hallazgos,
+        aspectos_correctos,
     }
 }
 
@@ -1192,19 +1314,94 @@ fn veredicto_desde_hallazgos(hallazgos: &[Hallazgo]) -> String {
     }
 }
 
+/// Fragmento de `texto` centrado en la primera aparición de `termino`
+/// (buscado sobre la versión sin tildes/minúsculas; el recorte sale del
+/// texto ORIGINAL): `antes`/`despues` caracteres alrededor, ≤`max_chars`.
+fn snippet_centrado(
+    texto: &str,
+    termino: &str,
+    antes: usize,
+    despues: usize,
+    max_chars: usize,
+) -> Option<String> {
+    let norm_chars: Vec<char> = crate::sercop::sin_tildes(texto)
+        .to_lowercase()
+        .chars()
+        .collect();
+    let term_chars: Vec<char> = termino.chars().collect();
+    if term_chars.is_empty() || norm_chars.len() < term_chars.len() {
+        return None;
+    }
+    let pos = norm_chars
+        .windows(term_chars.len())
+        .position(|w| w == term_chars.as_slice())?;
+    let orig: Vec<char> = texto.chars().collect();
+    let ini = pos.saturating_sub(antes).min(orig.len());
+    let fin = (pos + term_chars.len() + despues).min(orig.len());
+    if ini >= fin {
+        return None;
+    }
+    let frag: String = orig[ini..fin].iter().collect();
+    Some(truncar_en(frag.trim(), max_chars))
+}
+
+/// Nombre del archivo entre paréntesis al inicio de un pasaje formateado
+/// (`[P1] (nombre) texto…`); `""` si no trae ese formato.
+fn nombre_pasaje(pasaje: &str) -> &str {
+    match (pasaje.find('('), pasaje.find(") ")) {
+        (Some(a), Some(b)) if b > a => pasaje[a + 1..b].trim(),
+        _ => "",
+    }
+}
+
+/// Puntaje de relevancia de contratación del pasaje por su nombre de
+/// archivo: 2 = típico de compras públicas (RGLOSNCP, reglamento,
+/// SERCOP…), 0 = ajeno típico (monetario, seguros, tributario…), 1 = otro.
+fn puntaje_pasaje(pasaje: &str) -> i32 {
+    let n = crate::sercop::sin_tildes(nombre_pasaje(pasaje)).to_lowercase();
+    if [
+        "rg losncp",
+        "reglamento",
+        "contratacion",
+        "sercop",
+        "ley organica del sistema nacional de contratacion",
+    ]
+    .iter()
+    .any(|t| n.contains(t))
+    {
+        2
+    } else if ["monetario", "valores", "seguros", "tributario"]
+        .iter()
+        .any(|t| n.contains(t))
+    {
+        0
+    } else {
+        1
+    }
+}
+
+/// Referencia legal útil para un tema: entre los pasajes que lo
+/// mencionan, prefiere los de nombre de compras públicas y devuelve el
+/// fragmento CENTRADO en el término (≤240 chars), no la cabeza del chunk.
+fn referencia_tema(pasajes: &[String], tema: &str) -> Option<String> {
+    let mejor = pasajes
+        .iter()
+        .filter(|p| crate::sercop::sin_tildes(p).to_lowercase().contains(tema))
+        .max_by_key(|p| puntaje_pasaje(p))?;
+    snippet_centrado(mejor, tema, 100, 100, 240)
+}
+
 /// Comprobaciones deterministas de presencia en el texto (normalizado
 /// sin tildes): son chequeos de mención, NO conclusiones legales.
 /// `requisitos` es la lista ya calculada (extractiva o del modelo).
 /// Cada hallazgo cita como `referencia` el primer pasaje legal cuyo
 /// texto normalizado contenga el tema, si existe.
 fn hallazgos_basicos(texto: &str, pasajes: &[String], requisitos: &[String]) -> Vec<Hallazgo> {
+    // El metadato proceso.xml no cuenta como mención en la prosa.
+    let texto_sin_xml = sin_seccion_proceso_xml(texto);
+    let texto = texto_sin_xml.as_str();
     let normalizado = crate::sercop::sin_tildes(texto).to_lowercase();
-    let referencia_para = |tema: &str| -> Option<String> {
-        pasajes
-            .iter()
-            .find(|p| crate::sercop::sin_tildes(p).to_lowercase().contains(tema))
-            .map(|p| truncar_en(p.trim(), 240))
-    };
+    let referencia_para = |tema: &str| -> Option<String> { referencia_tema(pasajes, tema) };
     let mut salida: Vec<Hallazgo> = Vec::new();
     let mut hallazgo =
         |severidad: &str, titulo: &str, detalle: &str, tema: &str, evidencia: Option<String>| {
@@ -1233,6 +1430,21 @@ fn hallazgos_basicos(texto: &str, pasajes: &[String], requisitos: &[String]) -> 
             .to_lowercase()
             .contains("anticipo")
     });
+    // Evidencia centrada en "anticipo" (±120 chars) y sin tokens basura.
+    let evidencia_anticipo = oracion_anticipo.as_deref().and_then(|o| {
+        let frag = snippet_centrado(o, "anticipo", 120, 120, 240)
+            .unwrap_or_else(|| truncar_en(o.trim(), 240));
+        Some(
+            frag.split_whitespace()
+                .filter(|t| {
+                    !token_parece_basura(t)
+                        && !token_es_hex_largo(t)
+                        && !token_es_corto_con_relleno(t)
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    });
     if oracion_anticipo.is_some()
         && !normalizado.contains("garantia de anticipo")
         && !normalizado.contains("garantia del anticipo")
@@ -1242,7 +1454,7 @@ fn hallazgos_basicos(texto: &str, pasajes: &[String], requisitos: &[String]) -> 
             "Anticipo sin garantía de anticipo",
             "El texto menciona un anticipo pero no exige garantía de anticipo en el texto analizado. Un anticipo sin respaldo deja a la entidad sin cobertura si el contratista incumple.",
             "anticipo",
-            oracion_anticipo.map(|o| truncar_en(o.trim(), 240)),
+            evidencia_anticipo,
         );
     }
     if !normalizado.contains("plazo de ejecucion")
@@ -1275,11 +1487,16 @@ fn hallazgos_basicos(texto: &str, pasajes: &[String], requisitos: &[String]) -> 
             None,
         );
     }
-    if !normalizado.contains("presupuesto referencial") {
+    // Ausente solo si no aparece presupuesto (referencial o a secas) ni
+    // un monto total equivalente en la prosa.
+    if !normalizado.contains("presupuesto")
+        && !normalizado.contains("monto total")
+        && !normalizado.contains("valor total")
+    {
         hallazgo(
             "medio",
             "Presupuesto referencial no mencionado",
-            "El texto analizado no menciona el presupuesto referencial.",
+            "El texto analizado no menciona el presupuesto referencial ni un monto total equivalente.",
             "presupuesto",
             None,
         );
@@ -1329,6 +1546,85 @@ fn hallazgos_basicos(texto: &str, pasajes: &[String], requisitos: &[String]) -> 
             None,
         );
     }
+    salida
+}
+
+/// Aspectos correctos deterministas: por cada chequeo de presencia que
+/// SÍ aparece en el texto normalizado (sin la sección proceso.xml), una
+/// línea breve en español. `requisitos` es la lista ya calculada.
+fn aspectos_basicos(texto: &str, requisitos: &[String]) -> Vec<String> {
+    let texto_sin_xml = sin_seccion_proceso_xml(texto);
+    let texto = texto_sin_xml.as_str();
+    let normalizado = crate::sercop::sin_tildes(texto).to_lowercase();
+    let mut salida: Vec<String> = Vec::new();
+    if normalizado.contains("garantia de fiel cumplimiento") {
+        let pct = oraciones_legibles(texto)
+            .iter()
+            .find(|o| {
+                crate::sercop::sin_tildes(o)
+                    .to_lowercase()
+                    .contains("garantia de fiel cumplimiento")
+            })
+            .and_then(|o| {
+                o.split_whitespace()
+                    .find(|t| t.contains('%'))
+                    .map(|t| t.trim_end_matches(['.', ',', ';', ':']).to_string())
+            });
+        match pct {
+            Some(p) => salida.push(format!("Garantía de fiel cumplimiento: mencionada ({p})")),
+            None => {
+                salida.push("Garantía de fiel cumplimiento: mencionada en el texto".to_string())
+            }
+        }
+    }
+    if normalizado.contains("plazo de ejecucion")
+        || normalizado.contains("plazo para la ejecucion")
+        || normalizado.contains("tiempo de ejecucion")
+    {
+        salida.push("Plazo de ejecución: mencionado".to_string());
+    }
+    if normalizado.contains("forma de pago") {
+        salida.push("Forma de pago: mencionada".to_string());
+    }
+    if normalizado.contains("multa") || normalizado.contains("penalidad") {
+        salida.push("Multas/penalidades: mencionadas".to_string());
+    }
+    if normalizado.contains("presupuesto")
+        || normalizado.contains("monto total")
+        || normalizado.contains("valor total")
+    {
+        salida.push("Presupuesto referencial: mencionado".to_string());
+    }
+    if !requisitos.is_empty() {
+        salida.push(format!(
+            "Requisitos mínimos: identificados ({} fragmentos)",
+            requisitos.len()
+        ));
+    }
+    if normalizado.contains("vigencia de la oferta") || normalizado.contains("vigencia de oferta") {
+        salida.push("Vigencia de la oferta: mencionada".to_string());
+    }
+    if [
+        "criterio de evaluacion",
+        "criterios de evaluacion",
+        "parametros de evaluacion",
+        "metodologia de evaluacion",
+    ]
+    .iter()
+    .any(|t| normalizado.contains(t))
+    {
+        salida.push("Criterios de evaluación: mencionados".to_string());
+    }
+    if normalizado.contains("cronograma") {
+        salida.push("Cronograma: mencionado".to_string());
+    }
+    if normalizado.contains("anticipo")
+        && (normalizado.contains("garantia de anticipo")
+            || normalizado.contains("garantia del anticipo"))
+    {
+        salida.push("Anticipo: con garantía de anticipo mencionada".to_string());
+    }
+    salida.truncate(10);
     salida
 }
 
@@ -1504,6 +1800,8 @@ struct AnalisisParcial {
     comparacion_contrato: Vec<String>,
     #[serde(default)]
     hallazgos: Vec<HallazgoParcial>,
+    #[serde(default)]
+    aspectos_correctos: Vec<String>,
 }
 
 /// Limpia una lista del modelo: recorta, descarta vacíos, tope 10.
@@ -1571,6 +1869,41 @@ fn numero_contexto(valor: f64) -> String {
     format!("{valor}")
 }
 
+/// Dinero para los resúmenes de contexto: `$` + entero agrupado por
+/// miles con dos decimales (`$170,000.00`), sin dependencia de locale.
+fn formato_dinero(valor: f64) -> String {
+    let negativo = valor < 0.0;
+    let centavos = (valor.abs() * 100.0).round() as u64;
+    let entero = (centavos / 100).to_string();
+    let decimales = centavos % 100;
+    let mut agrupado = String::with_capacity(entero.len() + entero.len() / 3);
+    for (i, c) in entero.chars().enumerate() {
+        if i > 0 && (entero.len() - i) % 3 == 0 {
+            agrupado.push(',');
+        }
+        agrupado.push(c);
+    }
+    format!(
+        "{}{}.{:02}",
+        if negativo { "-$" } else { "$" },
+        agrupado,
+        decimales
+    )
+}
+
+/// Recorta a `max` caracteres por borde de palabra, con `…` si cortó.
+fn truncar_palabra(texto: &str, max: usize) -> String {
+    if texto.chars().count() <= max {
+        return texto.to_string();
+    }
+    let corte: String = texto.chars().take(max).collect();
+    let recortado = match corte.rfind(' ') {
+        Some(i) if i > 0 => &corte[..i],
+        _ => corte.as_str(),
+    };
+    format!("{}…", recortado.trim_end())
+}
+
 /// Contexto oficial del proceso listo para el prompt y para el fallback.
 struct ContextoProceso {
     /// Resumen acotado (≤2500 caracteres) para la sección DATOS DEL PROCESO.
@@ -1629,20 +1962,20 @@ fn comparacion_desde_detalle(detalle: &ProcesoDetalle) -> Vec<String> {
             if (cm - pm).abs() / pm > 0.005 {
                 let pct = ((cm - pm) / pm * 1000.0).round() / 10.0;
                 Some(format!(
-                    "Monto contrato ${} vs presupuesto referencial ${} ({}%)",
-                    numero_contexto(cm),
-                    numero_contexto(pm),
+                    "Monto contrato {} vs presupuesto referencial {} ({}%)",
+                    formato_dinero(cm),
+                    formato_dinero(pm),
                     numero_contexto(pct)
                 ))
             } else {
                 Some(format!(
-                    "Monto contrato ${} (sin variación frente al presupuesto referencial ${})",
-                    numero_contexto(cm),
-                    numero_contexto(pm)
+                    "Monto contrato {} (sin variación frente al presupuesto referencial {})",
+                    formato_dinero(cm),
+                    formato_dinero(pm)
                 ))
             }
         }
-        (Some(cm), _) => Some(format!("Monto contrato ${}", numero_contexto(cm))),
+        (Some(cm), _) => Some(format!("Monto contrato {}", formato_dinero(cm))),
         _ => None,
     };
     let tope_items = if linea_monto.is_some() { 9 } else { 10 };
@@ -1699,11 +2032,27 @@ fn comparacion_desde_detalle(detalle: &ProcesoDetalle) -> Vec<String> {
             };
             usados[idx] = true;
             let del_contrato = &contrato_items[idx];
-            let precio_difiere = match (pliego.precio_unitario, del_contrato.precio_unitario) {
-                (Some(a), Some(b)) => a != b,
-                (Some(_), None) | (None, Some(_)) => true,
-                (None, None) => false,
+            // Precio del contrato: el del ítem; si falta y el contrato
+            // tiene UN solo ítem con monto explícito, se deriva
+            // monto/cantidad. Sin precio del contrato NO hay línea de
+            // diferencia para este ítem (jamás un "contrato $— xN").
+            let precio_contrato = del_contrato.precio_unitario.or_else(|| {
+                if contrato_items.len() == 1 {
+                    match (contrato.monto, del_contrato.cantidad) {
+                        (Some(m), Some(c)) if c > 0.0 => Some(m / c),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
+            let Some(precio_contrato) = precio_contrato else {
+                continue;
             };
+            let precio_difiere = pliego
+                .precio_unitario
+                .map(|a| a != precio_contrato)
+                .unwrap_or(true);
             let cantidad_difiere = match (pliego.cantidad, del_contrato.cantidad) {
                 (Some(a), Some(b)) => a != b,
                 (Some(_), None) | (None, Some(_)) => true,
@@ -1715,14 +2064,17 @@ fn comparacion_desde_detalle(detalle: &ProcesoDetalle) -> Vec<String> {
             let desc = pliego
                 .descripcion
                 .as_deref()
-                .map(|d| truncar_en(d.trim(), 60))
+                .map(|d| {
+                    let limpio = d.split_whitespace().collect::<Vec<_>>().join(" ");
+                    truncar_palabra(&limpio, 70)
+                })
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "Ítem".to_string());
             lineas.push(format!(
                 "{}: pliego {} → contrato {}",
                 desc,
                 fmt_pc(pliego.precio_unitario, pliego.cantidad),
-                fmt_pc(del_contrato.precio_unitario, del_contrato.cantidad)
+                fmt_pc(Some(precio_contrato), del_contrato.cantidad)
             ));
         }
     }
@@ -1775,7 +2127,7 @@ fn contexto_desde_detalle(detalle: &ProcesoDetalle) -> ContextoProceso {
         lineas.push(format!("Tipo/Método: {}", tipo.trim()));
     }
     if let Some(monto) = detalle.monto_usd {
-        lineas.push(format!("Monto: {}", numero_contexto(monto)));
+        lineas.push(format!("Monto: {}", formato_dinero(monto)));
     }
     if let Some(estado) = detalle.estado.as_deref().filter(|s| !s.trim().is_empty()) {
         lineas.push(format!("Estado: {}", estado.trim()));
@@ -1819,7 +2171,7 @@ fn contexto_desde_detalle(detalle: &ProcesoDetalle) -> ContextoProceso {
         segmentos.push(tipo.trim().to_string());
     }
     if let Some(monto) = detalle.monto_usd {
-        segmentos.push(format!("Monto {}", numero_contexto(monto)));
+        segmentos.push(format!("Monto {}", formato_dinero(monto)));
     }
     let prefijo = if codigo.is_empty() && segmentos.is_empty() {
         String::new()
@@ -1919,7 +2271,7 @@ fn construir_prompt(
     } else {
         pasajes.join("\n\n")
     };
-    let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array), requisitos_minimos (array: requisitos mínimos o habilitantes exigidos en el pliego — experiencia, patrimonio, personal, certificaciones, equipo, plazos mínimos — solo lo que el texto diga), comparacion_contrato (array: SOLO si el contexto trae contrato firmado, divergencias concretas pliego vs contrato en precios, cantidades, montos o plazos; vacío si no hay contrato), hallazgos (array de objetos {severidad: \"grave\"|\"medio\"|\"leve\", titulo, detalle, evidencia (fragmento textual del documento, si aplica), referencia (pasaje [P#] relacionado, si aplica)}: errores u omisiones del pliego frente a la normativa vigente y a sus propios requisitos — graves: omisiones críticas como garantías ausentes, anticipo sin garantía que lo respalde, plazos imposibles o ausentes, requisitos imposibles de cumplir o excluyentes sin sustento, criterios de evaluación ausentes o discriminatorios, multas desproporcionadas; medios: garantía de fiel cumplimiento, plazo de ejecución, forma de pago, multas o presupuesto referencial no mencionados; leves: vigencia de la oferta, criterios de evaluación o cronograma no mencionados. Cita la evidencia textual exacta cuando exista; no afirmes incumplimientos que el texto no sustente). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
+    let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array), requisitos_minimos (array: requisitos mínimos o habilitantes exigidos en el pliego — experiencia, patrimonio, personal, certificaciones, equipo, plazos mínimos — solo lo que el texto diga), comparacion_contrato (array: SOLO si el contexto trae contrato firmado, divergencias concretas pliego vs contrato en precios, cantidades, montos o plazos; vacío si no hay contrato), hallazgos (array de objetos {severidad: \"grave\"|\"medio\"|\"leve\", titulo, detalle, evidencia (fragmento textual del documento, si aplica), referencia (pasaje [P#] relacionado, si aplica)}: errores u omisiones del pliego frente a la normativa vigente y a sus propios requisitos — graves: omisiones críticas como garantías ausentes, anticipo sin garantía que lo respalde, plazos imposibles o ausentes, requisitos imposibles de cumplir o excluyentes sin sustento, criterios de evaluación ausentes o discriminatorios, multas desproporcionadas; medios: garantía de fiel cumplimiento, plazo de ejecución, forma de pago, multas o presupuesto referencial no mencionados; leves: vigencia de la oferta, criterios de evaluación o cronograma no mencionados. Cita la evidencia textual exacta cuando exista; no afirmes incumplimientos que el texto no sustente), aspectos_correctos (array: aspectos del pliego que cumplen lo exigible según el propio texto — garantías, plazos, forma de pago, presupuesto, requisitos y demás menciones correctas — solo lo que el texto diga). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
     let contenido_usuario = match contexto {
         Some(ctx) => {
             instruccion_sistema.push_str(
@@ -1972,6 +2324,7 @@ fn analisis_desde_contenido(
     let comparacion_modelo = limpiar_lista_modelo(parcial.comparacion_contrato);
     let hallazgos = hallazgos_desde_modelo(parcial.hallazgos);
     let veredicto = veredicto_desde_hallazgos(&hallazgos);
+    let aspectos_correctos = limpiar_lista_modelo(parcial.aspectos_correctos);
     Ok(AnalisisIA {
         resumen: parcial.resumen,
         puntos_clave: parcial.puntos_clave,
@@ -1993,6 +2346,7 @@ fn analisis_desde_contenido(
         },
         hallazgos,
         veredicto,
+        aspectos_correctos,
     })
 }
 
@@ -2130,6 +2484,9 @@ async fn analizar_texto(
         if resultado.hallazgos.is_empty() {
             resultado.hallazgos = hallazgos_basicos(texto, &pasajes, &resultado.requisitos_minimos);
         }
+        if resultado.aspectos_correctos.is_empty() {
+            resultado.aspectos_correctos = aspectos_basicos(texto, &resultado.requisitos_minimos);
+        }
         resultado.veredicto = veredicto_desde_hallazgos(&resultado.hallazgos);
         return Ok(resultado);
     }
@@ -2212,6 +2569,9 @@ async fn analizar_texto(
     let mut resultado = resultado;
     if resultado.hallazgos.is_empty() {
         resultado.hallazgos = hallazgos_basicos(texto, &pasajes, &resultado.requisitos_minimos);
+    }
+    if resultado.aspectos_correctos.is_empty() {
+        resultado.aspectos_correctos = aspectos_basicos(texto, &resultado.requisitos_minimos);
     }
     resultado.veredicto = veredicto_desde_hallazgos(&resultado.hallazgos);
     Ok(resultado)
@@ -2770,6 +3130,127 @@ mod tests {
     }
 
     #[test]
+    fn legibles_rechaza_hex_y_scraps_cortos() {
+        let texto = "El codigo 3af2000fd065e2d7e14275a4e247a09e MA== MQ== fue \
+                     registrado en el sistema. \
+                     La garantía de fiel cumplimiento será del diez por ciento.";
+        let leg = oraciones_legibles(texto);
+        assert_eq!(leg.len(), 1, "{leg:?}");
+        assert!(leg[0].contains("garantía"), "{leg:?}");
+    }
+
+    #[test]
+    fn decodificar_tokens_cortos_con_relleno() {
+        let t = decodificar_tokens_base64("valores MA== MQ== MDM= fin");
+        assert!(t.contains(" 0 "), "{t}");
+        assert!(t.contains(" 1 "), "{t}");
+        assert!(t.contains("03 fin"), "{t}");
+        assert!(!t.contains("MA=="), "{t}");
+    }
+
+    #[test]
+    fn resumen_basico_sin_scraps_ni_glifos() {
+        let texto = "=== x.ushay (Archivo Pliego USHAY) ===\n== proceso.xml ==\n\
+                     1.16.0 3af2000fd065e2d7e14275a4e247a09e MA== MQ== 0360007590001 \
+                     DIRECCIÓN PROVINCIAL DE COMPRAS\n\n== anexo.docx ==\n\
+                     \u{F0D8} La garantía de fiel cumplimiento será equivalente al diez \
+                     por ciento (10%) del monto total del contrato. \
+                     El plazo de ejecución es de treinta días.";
+        let a = resumen_basico(texto);
+        assert!(
+            !a.resumen.contains("3af2000fd065e2d7e14275a4e247a09e"),
+            "{}",
+            a.resumen
+        );
+        assert!(!a.resumen.contains("=="), "{}", a.resumen);
+        assert!(
+            !a.resumen
+                .chars()
+                .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c)),
+            "{}",
+            a.resumen
+        );
+        assert!(
+            a.resumen.to_lowercase().contains("garantía"),
+            "{}",
+            a.resumen
+        );
+        assert!(
+            a.puntos_clave.iter().any(|p| p.contains("garantía")),
+            "{:?}",
+            a.puntos_clave
+        );
+    }
+
+    #[test]
+    fn referencia_centrada_y_por_nombre_de_archivo() {
+        let relleno =
+            "Antecedente general aplicable a todos los procedimientos de contratación pública. "
+                .repeat(6);
+        let mono = format!(
+            "[P1] (CÓDIGO ORGÁNICO MONETARIO Y FINANCIERO) {relleno}\
+             La Junta Bancaria continuará regulando la garantía exigida a las entidades. Fin."
+        );
+        let rg = format!(
+            "[P2] (REGLAMENTO GENERAL A LA LOSNCP) {relleno}\
+             En el procedimiento de contratación, la garantía de fiel cumplimiento \
+             cubre el monto adjudicado. Fin."
+        );
+        let pasajes = vec![mono, rg];
+        let hs = hallazgos_basicos("Un pliego breve sin las menciones buscadas.", &pasajes, &[]);
+        let g = hs
+            .iter()
+            .find(|h| h.titulo.starts_with("Garantía"))
+            .expect("hallazgo de garantía");
+        let referencia = g.referencia.as_deref().unwrap_or("");
+        assert!(
+            referencia.to_lowercase().contains("garantía"),
+            "{referencia}"
+        );
+        assert!(
+            referencia.contains("procedimiento de contratación"),
+            "{referencia}"
+        );
+        assert!(!referencia.starts_with("[P"), "{referencia}");
+        assert!(referencia.chars().count() <= 240, "{referencia}");
+    }
+
+    #[test]
+    fn aspectos_basicos_positivos() {
+        let texto = "La garantía de fiel cumplimiento será del 10% del monto total. \
+                     El plazo de ejecución es de 90 días. \
+                     La forma de pago es contra entrega total. \
+                     Se impondrán multas por atraso en la entrega. \
+                     El presupuesto referencial es de USD 5000. \
+                     La vigencia de la oferta será de 90 días. \
+                     Los criterios de evaluación incluyen el precio. \
+                     El cronograma está publicado en el portal. \
+                     Se entregará un anticipo con garantía de anticipo equivalente.";
+        let req = vec!["a".to_string(), "b".to_string()];
+        let asp = aspectos_basicos(texto, &req);
+        assert!(
+            asp.iter()
+                .any(|a| a.contains("Garantía de fiel cumplimiento") && a.contains("10%")),
+            "{asp:?}"
+        );
+        assert!(
+            asp.iter().any(|a| a == "Plazo de ejecución: mencionado"),
+            "{asp:?}"
+        );
+        assert!(
+            asp.iter()
+                .any(|a| a.contains("Requisitos mínimos: identificados (2 fragmentos)")),
+            "{asp:?}"
+        );
+        assert!(
+            asp.iter()
+                .any(|a| a.contains("Anticipo: con garantía de anticipo mencionada")),
+            "{asp:?}"
+        );
+        assert!(asp.len() <= 10, "{asp:?}");
+    }
+
+    #[test]
     fn hallazgos_basicos_texto_completo_sin_ausencias() {
         let texto = "La garantía de fiel cumplimiento será del 10% del monto total. \
                      El plazo de ejecución es de 90 días. \
@@ -3314,6 +3795,55 @@ mod tests {
     }
 
     #[test]
+    fn comparacion_precio_contrato_derivado_del_monto() {
+        let mut d = detalle_para_comparacion();
+        d.items = vec![item_prueba(
+            "X",
+            "MAQUINAS PARA LAVAR ROPA INDUSTRIAL",
+            1.0,
+            100.0,
+        )];
+        let mut it = item_prueba("X", "MAQUINAS PARA LAVAR ROPA INDUSTRIAL", 1.0, 0.0);
+        it.precio_unitario = None;
+        d.contratos = vec![contrato_prueba(Some(170000.0), vec![it])];
+        let ctx = contexto_desde_detalle(&d);
+        assert!(
+            ctx.comparacion
+                .iter()
+                .any(|l| l.contains("contrato $170000 x1")),
+            "{:?}",
+            ctx.comparacion
+        );
+        assert!(
+            !ctx.comparacion.iter().any(|l| l.contains("$—")),
+            "{:?}",
+            ctx.comparacion
+        );
+    }
+
+    #[test]
+    fn comparacion_sin_precio_contrato_no_emite_diferencia() {
+        let mut d = detalle_para_comparacion();
+        d.items = vec![item_prueba("X", "LAVADORA INDUSTRIAL", 1.0, 90.0)];
+        let mut it = item_prueba("X", "LAVADORA INDUSTRIAL", 1.0, 0.0);
+        it.precio_unitario = None;
+        d.contratos = vec![contrato_prueba(None, vec![it])];
+        let ctx = contexto_desde_detalle(&d);
+        assert!(
+            !ctx.comparacion.iter().any(|l| l.contains("→ contrato")),
+            "{:?}",
+            ctx.comparacion
+        );
+        assert!(
+            ctx.comparacion
+                .iter()
+                .any(|l| l.contains("Existe contrato firmado")),
+            "{:?}",
+            ctx.comparacion
+        );
+    }
+
+    #[test]
     fn comparacion_sin_contrato_vacia_y_contrato_sin_datos_honesta() {
         let d = detalle_para_comparacion();
         assert!(contexto_desde_detalle(&d).comparacion.is_empty());
@@ -3384,7 +3914,7 @@ mod tests {
             "{cuerpo}"
         );
         assert!(cuerpo.contains("ENTIDAD DE PRUEBA"), "{cuerpo}");
-        assert!(cuerpo.contains("12345"), "{cuerpo}");
+        assert!(cuerpo.contains("$12,345"), "{cuerpo}");
         assert!(cuerpo.contains("Insumo médico A"), "{cuerpo}");
         assert!(
             cuerpo.contains("Contrasta el documento contra los datos del proceso"),
@@ -3470,7 +4000,7 @@ mod tests {
             analisis.resumen
         );
         assert!(
-            analisis.resumen.contains("Monto 12345"),
+            analisis.resumen.contains("Monto $12,345"),
             "{}",
             analisis.resumen
         );
@@ -3643,9 +4173,10 @@ mod tests {
 
     #[test]
     fn resumen_basico_ignora_basura_base64() {
-        let texto = "== proceso.xml == MS4xNi4w \
+        let texto = "== proceso.xml ==\nMS4xNi4w \
             OTIzNjE2NjdhODYxNTMzOWYzYzkyOTRjNjQ4ODMwNTc= MA== MQ== \
-            QU1PUiBQT1IgQ1VFTkNBIEVNVVJQTEFHLmpwZw== R0VSRU5URSBHRU5FUkFM. \
+            QU1PUiBQT1IgQ1VFTkNBIEVNVVJQTEFHLmpwZw== R0VSRU5URSBHRU5FUkFM.\n\n\
+            == anexo.docx ==\n\
             La garantía de fiel cumplimiento será equivalente al diez por ciento (10%) \
             del monto total del contrato. \
             El plazo de entrega es de treinta días calendario desde la firma.";
@@ -3794,6 +4325,7 @@ mod tests {
             "plazos": [],
             "montos": [],
             "requisitos_minimos": ["Experiencia mínima de 3 años"],
+            "aspectos_correctos": [" Garantía de fiel cumplimiento mencionada "],
             "hallazgos": [
                 {"severidad": "grave", "titulo": "Anticipo sin garantía", "detalle": "Anticipo del 50% sin respaldo.", "evidencia": "anticipo del 50%", "referencia": "[P1] garantía de anticipo"},
                 {"severidad": "ALTA", "titulo": "Sin cronograma", "detalle": "No hay cronograma en el texto."},
@@ -3833,6 +4365,10 @@ mod tests {
         );
         assert_eq!(analisis.hallazgos[1].severidad, "medio");
         assert_eq!(analisis.veredicto, "CON ERRORES GRAVES");
+        assert_eq!(
+            analisis.aspectos_correctos,
+            vec!["Garantía de fiel cumplimiento mencionada".to_string()]
+        );
         let recibidas = server.received_requests().await.unwrap();
         let chat = recibidas
             .iter()
