@@ -27,3 +27,6 @@ dist/
 *.sqlite3
 /COMPRASPUBLICASEC.exe
 /COMPRASPUBLICASEC_*_x64-setup.exe
+/COMPRASPUBLICASEC_*.apk
+# Respaldos locales del agente (.context/respaldo-agente-*): no se versionan
+.context/

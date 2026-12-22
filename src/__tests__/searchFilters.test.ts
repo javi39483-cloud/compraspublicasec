@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   coincideEstado,
+  construirConsultaNic,
+  hayCriterioNic,
   coincidePalabraClave,
   coincideTerminoNic,
   compararPrecios,
@@ -14,6 +16,56 @@ import {
   resumenComparacionContrato,
   sugerirTipoDocumento,
 } from "../lib/searchFilters";
+
+describe("construirConsultaNic / hayCriterioNic", () => {
+  const vacio = { texto: "", entidad: "", provincia: "", canton: "", estado: "todos" };
+
+  it("todo vacío (estado=todos) ⇒ null y sin criterio", () => {
+    expect(construirConsultaNic(vacio)).toBeNull();
+    expect(hayCriterioNic(construirConsultaNic(vacio))).toBe(false);
+    expect(hayCriterioNic(null)).toBe(false);
+  });
+
+  it("solo texto: recorta y el resto va null", () => {
+    expect(construirConsultaNic({ ...vacio, texto: "  LIMPIEZA " })).toEqual({
+      texto: "LIMPIEZA",
+      entidad: null,
+      provincia: null,
+      canton: null,
+      estado: null,
+    });
+  });
+
+  it("solo empresa habilita la búsqueda", () => {
+    const consulta = construirConsultaNic({ ...vacio, entidad: " MONTUBIAS " });
+    expect(consulta).toEqual({
+      texto: null,
+      entidad: "MONTUBIAS",
+      provincia: null,
+      canton: null,
+      estado: null,
+    });
+    expect(hayCriterioNic(consulta)).toBe(true);
+  });
+
+  it("provincia + cantón + estado concreto", () => {
+    expect(
+      construirConsultaNic({
+        texto: "",
+        entidad: "",
+        provincia: "Guayas",
+        canton: "Daule",
+        estado: "En Curso",
+      }),
+    ).toEqual({
+      texto: null,
+      entidad: null,
+      provincia: "Guayas",
+      canton: "Daule",
+      estado: "En Curso",
+    });
+  });
+});
 
 describe("sugerirTipoDocumento", () => {
   it("clasifica por nombre con las mismas reglas del backend", () => {
@@ -35,6 +87,12 @@ describe("sugerirTipoDocumento", () => {
     expect(sugerirTipoDocumento("terminos de referencia final.pdf")).toBe(
       "Términos de Referencia",
     );
+    expect(sugerirTipoDocumento("CERTIFICACION PRESUPUESTARIA 2026.pdf")).toBe(
+      "Certificación Presupuestaria",
+    );
+    expect(sugerirTipoDocumento("PLAN ANUAL DE CONTRATACION.pdf")).toBe("PAC");
+    expect(sugerirTipoDocumento("certificacion_pac.pdf")).toBe("PAC");
+    expect(sugerirTipoDocumento("RESOLUCION DE INICIO.pdf")).toBe("Resolución");
   });
 });
 

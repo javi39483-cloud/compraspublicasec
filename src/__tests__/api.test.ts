@@ -211,7 +211,7 @@ describe("preguntasRespuestas", () => {
 });
 
 describe("buscarNecesidadesSoce / buscarInfimasSoce (SOCE NCO e IC)", () => {
-  it("buscarNecesidadesSoce llama a buscar_necesidades_soce con { descripcion }", async () => {
+  it("buscarNecesidadesSoce llama a buscar_necesidades_soce con { consulta }", async () => {
     const filas = [
       {
         codigo: "NIC-0968503790001-2026-12345",
@@ -229,11 +229,17 @@ describe("buscarNecesidadesSoce / buscarInfimasSoce (SOCE NCO e IC)", () => {
     ];
     mockInvoke.mockResolvedValue(filas);
 
-    const result = await buscarNecesidadesSoce("SERVICIO");
+    const result = await buscarNecesidadesSoce({
+      texto: "SERVICIO",
+      entidad: null,
+      provincia: null,
+      canton: null,
+      estado: null,
+    });
 
     expect(result).toEqual(filas);
     expect(mockInvoke).toHaveBeenCalledWith("buscar_necesidades_soce", {
-      descripcion: "SERVICIO",
+      consulta: { texto: "SERVICIO", entidad: null, provincia: null, canton: null, estado: null },
     });
   });
 
@@ -275,9 +281,9 @@ describe("buscarNecesidadesSoce / buscarInfimasSoce (SOCE NCO e IC)", () => {
       codigo: "SOCE_ERROR",
       mensaje: "No se pudo buscar en el SOCE. Inténtalo de nuevo.",
     });
-    await expect(buscarNecesidadesSoce("SERVICIO")).rejects.toMatchObject({
-      codigo: "SOCE_ERROR",
-    });
+    await expect(
+      buscarNecesidadesSoce({ texto: "SERVICIO", entidad: null, provincia: null, canton: null, estado: null }),
+    ).rejects.toMatchObject({ codigo: "SOCE_ERROR" });
     await expect(
       buscarInfimasSoce({ factura: null, cpc: null, objeto: "X", tipo_compra: null }),
     ).rejects.toMatchObject({ codigo: "SOCE_ERROR" });
@@ -353,6 +359,7 @@ describe("analizarPliego", () => {
     veredicto: "SIN ERRORES GRAVES DETECTADOS",
     aspectos_correctos: [],
     contraste_documentos: [],
+    checklist_faltantes: [],
   };
 
   it("sin modelo envía null explícito; con modelo lo pasa tal cual", async () => {
@@ -992,6 +999,7 @@ describe("IA local (detectar/analizar)", () => {
       veredicto: "SIN ERRORES GRAVES DETECTADOS",
       aspectos_correctos: [],
       contraste_documentos: [],
+      checklist_faltantes: [],
     };
     mockInvoke.mockResolvedValue(analisis);
 
@@ -1069,7 +1077,7 @@ describe("seleccionarDocumentosAnalisis", () => {
     expect(mockDialogOpen).toHaveBeenCalledWith({
       multiple: true,
       filters: [
-        { name: "Documentos", extensions: ["pdf", "docx", "xlsx", "txt"] },
+        { name: "Documentos", extensions: ["pdf", "docx", "doc", "xlsx", "xls", "txt"] },
       ],
     });
   });
@@ -1112,7 +1120,7 @@ describe("seleccionarDocumentosRevision + cotejarDocumentos", () => {
       filters: [
         {
           name: "Documentos",
-          extensions: ["pdf", "docx", "xlsx", "txt", "ushay"],
+          extensions: ["pdf", "docx", "doc", "xlsx", "xls", "txt", "ushay"],
         },
       ],
     });

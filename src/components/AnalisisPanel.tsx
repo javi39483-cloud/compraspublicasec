@@ -1,6 +1,10 @@
 import { useState } from "react";
 import { formatearFechaHora } from "../lib/format";
-import { generarInformeCompleto, veredictoDe } from "../lib/informe";
+import {
+  generarInformeCompleto,
+  semaforoDe,
+  veredictoDe,
+} from "../lib/informe";
 import type { AnalisisIA, Hallazgo } from "../lib/types";
 import { CLASE_BOTON_SECUNDARIO } from "./clases";
 
@@ -65,7 +69,18 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
         </button>
       </div>
       <p className={`mt-2 text-sm font-semibold ${claseVeredicto}`}>
-        Veredicto: {veredicto}
+        Veredicto: {veredicto}{" "}
+        <span
+          className={`ml-1 inline-block rounded-full px-2 py-0.5 text-xs font-semibold ${
+            semaforoDe(analisis) === "Riesgo Alto"
+              ? "bg-red-100 text-red-900"
+              : semaforoDe(analisis) === "Con Observaciones"
+                ? "bg-amber-100 text-amber-900"
+                : "bg-green-100 text-green-900"
+          }`}
+        >
+          Semáforo: {semaforoDe(analisis)}
+        </span>
       </p>
       {mostrarInforme ? (
         <div className="mt-3">
@@ -97,6 +112,22 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
       <SeccionAnalisis
         titulo="Requisitos mínimos"
         items={analisis.requisitos_minimos}
+      />
+      <SeccionAnalisis
+        titulo="Garantías exigidas"
+        items={analisis.garantias_exigidas ?? []}
+      />
+      <SeccionAnalisis
+        titulo="Parámetros de calificación"
+        items={analisis.parametros_calificacion ?? []}
+      />
+      <SeccionAnalisis
+        titulo="Equipo mínimo/técnico"
+        items={analisis.equipo_tecnico ?? []}
+      />
+      <SeccionAnalisis
+        titulo="Experiencia del equipo"
+        items={analisis.experiencia_equipo ?? []}
       />
       {analisis.aspectos_correctos.length > 0 ? (
         <div className="mt-4">
@@ -130,8 +161,24 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
         hallazgos={analisis.hallazgos.filter((h) => h.severidad === "leve")}
       />
       <SeccionAnalisis
-        titulo="Contraste de documentos"
+        titulo="Matriz de trazabilidad y consistencia"
         items={analisis.contraste_documentos ?? []}
+      />
+      <SeccionAnalisis
+        titulo="Documentos faltantes"
+        items={analisis.checklist_faltantes ?? []}
+      />
+      <SeccionAnalisis
+        titulo="Criterios de análisis"
+        items={analisis.criterios_analisis ?? []}
+      />
+      <SeccionAnalisis
+        titulo="Caras del proceso revisadas"
+        items={analisis.caras_analisis ?? []}
+      />
+      <SeccionAnalisis
+        titulo="Fases del proceso"
+        items={analisis.fases_proceso ?? []}
       />
       <SeccionAnalisis
         titulo="Riesgos y observaciones"
@@ -144,6 +191,35 @@ export function AnalisisPanel({ analisis }: { analisis: AnalisisIA }) {
         titulo="Comparación pliego vs contrato"
         items={analisis.comparacion_contrato}
       />
+      {(analisis.comparativa_items ?? []).length > 0 ? (
+        <div className="mt-4">
+          <h4 className="text-sm font-semibold text-slate-900">
+            Comparativa de ítems entre documentos
+          </h4>
+          {analisis.comparativa_resumen !== undefined &&
+          analisis.comparativa_resumen !== "" ? (
+            <p className="mt-1 text-sm text-slate-700">
+              {analisis.comparativa_resumen}
+            </p>
+          ) : null}
+          <ul className="mt-1 list-disc space-y-1 pl-5 text-sm text-slate-800">
+            {(analisis.comparativa_items ?? []).map((it, i) => (
+              <li key={`${i}-${it.detalle.slice(0, 20)}`}>
+                <span className="font-medium">{it.detalle}</span>
+                {it.cpc !== null ? ` · CPC ${it.cpc}` : ""}
+                {it.diferencia_valor !== null
+                  ? ` · diferencia ${it.diferencia_valor.toFixed(2)} (${
+                      it.diferencia_pct?.toFixed(1) ?? "0"
+                    }%)`
+                  : ""}
+                {it.cpc_faltante_en.length > 0
+                  ? ` · CPC faltante en ${it.cpc_faltante_en.join(", ")}`
+                  : ""}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
     </>
   );
 }
@@ -174,6 +250,16 @@ function SeccionHallazgos({ titulo, hallazgos, clase }: SeccionHallazgosProps) {
             {h.referencia != null && h.referencia !== "" ? (
               <span className="block text-xs text-slate-500">
                 Referencia: “{h.referencia}”
+              </span>
+            ) : null}
+            {h.base_legal != null && h.base_legal !== "" ? (
+              <span className="block text-xs text-slate-600">
+                Base legal: “{h.base_legal}”
+              </span>
+            ) : null}
+            {h.correccion != null && h.correccion !== "" ? (
+              <span className="block text-xs text-slate-700">
+                Corrección: {h.correccion}
               </span>
             ) : null}
           </li>

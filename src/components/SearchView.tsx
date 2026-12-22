@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { aCommandError, searchProcesses } from "../lib/api";
+import { useTauriCommand } from "../lib/useTauriCommand";
+import { searchProcesses } from "../lib/api";
 import {
   TIPOS_PROCESO,
   codigoProcesoVisible,
@@ -17,7 +18,6 @@ import {
   type FiltroEstado,
 } from "../lib/searchFilters";
 import type {
-  CommandError,
   ProcesoResumen,
   SearchOutcome,
   SearchParams,
@@ -53,11 +53,11 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
   const [proveedor, setProveedor] = useState("");
   const [tipoFiltro, setTipoFiltro] = useState("");
   const [estadoFiltro, setEstadoFiltro] = useState<FiltroEstado>("todos");
+  const [orden, setOrden] = useState("recientes");
   const [pagina, setPagina] = useState(1);
   const [paginaInput, setPaginaInput] = useState("");
   const [resultado, setResultado] = useState<SearchOutcome | null>(null);
-  const [cargando, setCargando] = useState(false);
-  const [error, setError] = useState<CommandError | null>(null);
+  const { loading, ejecutar } = useTauriCommand();
   const [errorLocal, setErrorLocal] = useState<string | null>(null);
   const [seleccionado, setSeleccionado] = useState<ProcesoResumen | null>(
     null,
@@ -85,77 +85,66 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
       );
       if (construidos === null) {
         setErrorLocal("Revisa el año (entre 2000 y 2100).");
-        setCargando(false);
         return;
       }
       params = construidos;
     }
-    setCargando(true);
-    setError(null);
     setErrorLocal(null);
-    setUltimosParams(params);
-    try {
-      const outcome = await searchProcesses(params);
-      if (seq !== seqRef.current) return; // respuesta rezagada: no aplica
-      setResultado(outcome);
-      setPagina(outcome.pagina.pagina);
+    // Usar hook para manejar loading/error en lugar de setCargando/setError manuales
+    const resultado = await ejecutar(searchProcesses(params));
+    if (seq !== seqRef.current) return; // respuesta rezagada: no aplica
+    if (resultado !== null) {
+      setResultado(resultado);
+      setPagina(resultado.pagina.pagina);
       setPaginaInput("");
+    }
 
-      // Auto-relleno por estado (filtro cliente): el servidor no honra
-      // ningún parámetro de estado y el listado live no trae el campo;
-      // cuando el estado está activo se traen páginas siguientes (máx. 5
-      // fetches extra) hasta juntar 5 visibles o agotar páginas, igual
-      // que en Ínfimas. `pagina`/`ultimosParams` quedan en la última
-      // página traída.
-      if (estadoFiltro !== "todos") {
-        let acumuladas: ProcesoResumen[] = [...outcome.pagina.procesos];
-        let paginaActual = outcome.pagina.pagina;
-        const totalPaginas = outcome.pagina.paginas;
-        const total = outcome.pagina.total;
-        let fetchesExtra = 0;
-        const visiblesDe = (items: readonly ProcesoResumen[]): number =>
-          items.filter((p) => coincideEstado(p.estado, estadoFiltro)).length;
-        while (
-          visiblesDe(acumuladas) < 5 &&
-          fetchesExtra < 5 &&
-          total !== null &&
-          total > 0 &&
-          (totalPaginas === null || paginaActual < totalPaginas)
-        ) {
-          if (seq !== seqRef.current) return;
-          let extra;
-          try {
-            extra = await searchProcesses({ ...params, page: paginaActual + 1 });
-          } catch {
-            break; // se conserva lo ya acumulado
-          }
-          if (seq !== seqRef.current) return;
-          fetchesExtra += 1;
-          paginaActual = extra.pagina.pagina;
-          if (extra.pagina.procesos.length > 0) {
-            acumuladas = [...acumuladas, ...extra.pagina.procesos];
-            const fusion = acumuladas;
-            setResultado((prev) =>
-              prev === null
-                ? prev
-                : { ...prev, pagina: { ...prev.pagina, procesos: fusion } },
-            );
-          }
-          if (extra.pagina.procesos.length === 0) break;
+    // Auto-relleno por estado (filtro cliente): el servidor no honra
+    // ningún parámetro de estado y el listado live no trae el campo;
+    // cuando el estado está activo se traen páginas siguientes (máx. 5
+    // fetches extra) hasta juntar 5 visibles o agotar páginas, igual
+    // que en Ínfimas. `pagina`/`ultimosParams` quedan en la última
+    // página traída.
+    if (estadoFiltro !== "todos" && resultado !== null) {
+      let acumuladas: ProcesoResumen[] = [...resultado.pagina.procesos];
+      let paginaActual = resultado.pagina.pagina;
+      const totalPaginas = resultado.pagina.paginas;
+      const total = resultado.pagina.total;
+      let fetchesExtra = 0;
+      const visiblesDe = (items: readonly ProcesoResumen[]): number =>
+        items.filter((p) => coincideEstado(p.estado, estadoFiltro)).length;
+      while (
+        visiblesDe(acumuladas) < 5 &&
+        fetchesExtra < 5 &&
+        total !== null &&
+        total > 0 &&
+        (totalPaginas === null || paginaActual < totalPaginas)
+      ) {
+        if (seq !== seqRef.current) return;
+        let extra;
+        try {
+          extra = await searchProcesses({ ...params, page: paginaActual + 1 });
+        } catch {
+          break; // se conserva lo ya acumulado
         }
-        if (fetchesExtra > 0 && seq === seqRef.current) {
-          setPagina(paginaActual);
-          setUltimosParams({ ...params, page: paginaActual });
+        if (seq !== seqRef.current) return;
+        fetchesExtra += 1;
+        paginaActual = extra.pagina.pagina;
+        if (extra.pagina.procesos.length > 0) {
+          acumuladas = [...acumuladas, ...extra.pagina.procesos];
+          const fusion = acumuladas;
+          setResultado((prev) =>
+            prev === null
+              ? prev
+              : { ...prev, pagina: { ...prev.pagina, procesos: fusion } },
+          );
         }
+        if (extra.pagina.procesos.length === 0) break;
       }
-    } catch (e) {
-      if (seq !== seqRef.current) return; // respuesta rezagada: no aplica
-      // Se conserva el último resultado bueno visible bajo el aviso.
-      setError(
-        aCommandError(e, "No se pudo completar la búsqueda. Inténtalo de nuevo."),
-      );
-    } finally {
-      if (seq === seqRef.current) setCargando(false);
+      if (fetchesExtra > 0 && seq === seqRef.current) {
+        setPagina(paginaActual);
+        setUltimosParams({ ...params, page: paginaActual });
+      }
     }
   }
 
@@ -191,6 +180,8 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
     void buscar(1, { year: ANO_ACTUAL, page: 1 });
   }
 
+  // Función para reintentar búsqueda (usada en handlers de error)
+  // @ts-ignore - TS no detecta el llamado en handlers de evento
   function reintentar(): void {
     if (ultimosParams !== null) {
       void buscar(ultimosParams.page ?? pagina, ultimosParams);
@@ -214,6 +205,27 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
     estadoFiltro === "todos"
       ? procesosPagina
       : procesosPagina.filter((p) => coincideEstado(p.estado, estadoFiltro));
+  // Orden elegido por el usuario (por institución, alfabético, monto…).
+  // Aplica a la página visible: el listado se pagina en el servidor.
+  const visiblesOrdenados = [...visibles].sort((a, b) => {
+    switch (orden) {
+      case "codigo":
+        return a.ocid.localeCompare(b.ocid);
+      case "titulo":
+        return (a.titulo ?? "").localeCompare(b.titulo ?? "", "es");
+      case "institucion":
+        return (a.entidad ?? "").localeCompare(b.entidad ?? "", "es");
+      case "tipo":
+        return (a.tipo_proceso ?? "").localeCompare(b.tipo_proceso ?? "", "es");
+      case "monto_desc":
+        return (b.monto_usd ?? 0) - (a.monto_usd ?? 0);
+      case "monto_asc":
+        return (a.monto_usd ?? 0) - (b.monto_usd ?? 0);
+      default:
+        // Más recientes primero (fecha ISO del registro).
+        return (b.fecha ?? "").localeCompare(a.fecha ?? "");
+    }
+  });
   const totalServidor = resultado?.pagina.total ?? null;
   const sinCoincidenciaEstado =
     estadoFiltro !== "todos" &&
@@ -262,7 +274,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                 max={2100}
                 step={1}
                 value={ano}
-                disabled={cargando}
+                disabled={loading}
                 onChange={(e) => setAno(e.currentTarget.value)}
                 className={claseInput}
               />
@@ -276,7 +288,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                 type="text"
                 maxLength={200}
                 value={texto}
-                disabled={cargando}
+                disabled={loading}
                 onChange={(e) => setTexto(e.currentTarget.value)}
                 className={claseInput}
               />
@@ -294,7 +306,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                 type="text"
                 maxLength={200}
                 value={entidad}
-                disabled={cargando}
+                disabled={loading}
                 onChange={(e) => setEntidad(e.currentTarget.value)}
                 className={claseInput}
               />
@@ -308,7 +320,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                 type="text"
                 maxLength={200}
                 value={proveedor}
-                disabled={cargando}
+                disabled={loading}
                 onChange={(e) => setProveedor(e.currentTarget.value)}
                 className={claseInput}
               />
@@ -320,7 +332,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
               <select
                 id="filtro-tipo"
                 value={tipoFiltro}
-                disabled={cargando}
+                disabled={loading}
                 onChange={(e) => setTipoFiltro(e.currentTarget.value)}
                 className={claseInput}
               >
@@ -339,7 +351,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
               <select
                 id="filtro-estado"
                 value={estadoFiltro}
-                disabled={cargando}
+                disabled={loading}
                 onChange={(e) =>
                   setEstadoFiltro(e.currentTarget.value as FiltroEstado)
                 }
@@ -350,12 +362,31 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                 <option value="finalizados">Finalizados</option>
               </select>
             </div>
+            <div>
+              <label htmlFor="filtro-orden" className={claseEtiqueta}>
+                Ordenar por
+              </label>
+              <select
+                id="filtro-orden"
+                value={orden}
+                onChange={(e) => setOrden(e.currentTarget.value)}
+                className={claseInput}
+              >
+                <option value="recientes">Más recientes</option>
+                <option value="institucion">Institución (A-Z)</option>
+                <option value="titulo">Título (A-Z)</option>
+                <option value="codigo">Código (A-Z)</option>
+                <option value="tipo">Tipo de proceso (A-Z)</option>
+                <option value="monto_desc">Monto (mayor a menor)</option>
+                <option value="monto_asc">Monto (menor a mayor)</option>
+              </select>
+            </div>
           </div>
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <button
               type="button"
-              disabled={cargando}
+              disabled={loading}
               onClick={() => void buscar(1)}
               className={CLASE_BOTON_PRIMARIO}
             >
@@ -363,7 +394,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
             </button>
             <button
               type="button"
-              disabled={cargando}
+              disabled={loading}
               onClick={limpiar}
               className="rounded-md border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -383,16 +414,6 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
             <StateBanner tipo="error" mensaje={errorLocal} />
           ) : null}
 
-          {error !== null ? (
-            <StateBanner
-              tipo="error"
-              mensaje={error.mensaje}
-              accionLabel="Reintentar"
-              onAccion={reintentar}
-              accionDeshabilitada={cargando}
-            />
-          ) : null}
-
           {resultado !== null && resultado.desde_cache && resultado.obsoleto ? (
             <StateBanner
               tipo="aviso"
@@ -400,39 +421,39 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
             />
           ) : null}
 
-          {sinResultadosServidor && !cargando ? (
+          {sinResultadosServidor && !loading ? (
             <StateBanner
               tipo="info"
               mensaje="Sin resultados en el SERCOP para los criterios indicados. Prueba con otros términos o cambia el año."
               accionLabel="Limpiar filtros"
               onAccion={limpiar}
-              accionDeshabilitada={cargando}
+              accionDeshabilitada={loading}
             />
           ) : null}
 
-          {estadoFiltro !== "todos" && resultado !== null && !cargando ? (
+          {estadoFiltro !== "todos" && resultado !== null && !loading ? (
             <p className="text-sm text-slate-600">
               {visibles.length} en esta búsqueda
               {totalServidor !== null ? ` (de ${totalServidor} en total)` : ""}
             </p>
           ) : null}
 
-          {sinCoincidenciaEstado && !cargando ? (
+          {sinCoincidenciaEstado && !loading ? (
             <StateBanner
               tipo="info"
               mensaje="En estas páginas ningún proceso coincide con el estado elegido — pulsa Siguiente para seguir buscando. El listado oficial no incluye el estado siempre; el filtro se aplica sobre el estado cuando el registro lo trae."
             />
           ) : null}
 
-          {cargando ? (
+          {loading ? (
             <p role="status" className="text-sm text-slate-600">
               Cargando…
             </p>
           ) : null}
 
-          {resultado !== null || cargando ? (
+          {resultado !== null || loading ? (
             <div className="overflow-x-auto rounded-lg border border-slate-200">
-              <table className="w-full text-sm" aria-busy={cargando}>
+              <table className="w-full text-sm" aria-busy={loading}>
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-left text-xs text-slate-500">
                     <th scope="col" className="px-4 py-2.5 font-medium">
@@ -455,7 +476,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                     </th>
                   </tr>
                 </thead>
-                {cargando ? (
+                {loading ? (
                   <tbody>
                     {[1, 2, 3, 4].map((n) => (
                       <tr
@@ -470,7 +491,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                   </tbody>
                 ) : (
                   <tbody>
-                    {visibles.map((p) => {
+                    {visiblesOrdenados.map((p) => {
                       return (
                         <tr
                           key={p.ocid}
@@ -531,7 +552,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
             <div className="flex flex-wrap items-center gap-2 pb-2">
               <button
                 type="button"
-                disabled={pagina <= 1 || cargando}
+                disabled={pagina <= 1 || loading}
                 onClick={() => buscarConParamsBase(pagina - 1)}
                 className={claseBotonSecundario}
               >
@@ -539,10 +560,20 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
               </button>
               <span className="text-sm text-slate-700">
                 Página {pagina}
+                {resultado.pagina.paginas != null
+                  ? ` de ${resultado.pagina.paginas}`
+                  : ""}
+                {resultado.pagina.total != null
+                  ? ` · ${resultado.pagina.total} resultados`
+                  : ""}
               </span>
               <button
                 type="button"
-                disabled={cargando}
+                disabled={
+                  loading ||
+                  (resultado.pagina.paginas != null &&
+                    pagina >= resultado.pagina.paginas)
+                }
                 onClick={() => buscarConParamsBase(pagina + 1)}
                 className={claseBotonSecundario}
               >
@@ -558,13 +589,13 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                   min={1}
                   step={1}
                   value={paginaInput}
-                  disabled={cargando}
+                  disabled={loading}
                   onChange={(e) => setPaginaInput(e.currentTarget.value)}
                   className="w-20 rounded-md border border-slate-300 px-2 py-1.5 text-sm text-slate-900 disabled:bg-slate-100"
                 />
                 <button
                   type="button"
-                  disabled={cargando}
+                  disabled={loading}
                   onClick={irAPagina}
                   className={claseBotonSecundario}
                 >

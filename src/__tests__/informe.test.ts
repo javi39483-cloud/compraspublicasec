@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { generarInformeCompleto, veredictoDe } from "../lib/informe";
+import {
+  generarInformeCompleto,
+  semaforoDe,
+  veredictoDe,
+} from "../lib/informe";
 import type { AnalisisIA } from "../lib/types";
 
 const base: AnalisisIA = {
@@ -21,6 +25,8 @@ const base: AnalisisIA = {
       detalle: "Sin cronograma.",
       evidencia: null,
       referencia: null,
+      base_legal: null,
+      correccion: null,
     },
     {
       severidad: "grave",
@@ -28,6 +34,8 @@ const base: AnalisisIA = {
       detalle: "Anticipo del 50% sin respaldo.",
       evidencia: "anticipo del 50%",
       referencia: "[P1] garantía de anticipo",
+      base_legal: "RGLOSNCP (pasaje P1)",
+      correccion: "Exigir garantía de anticipo por el monto anticipado.",
     },
     {
       severidad: "medio",
@@ -35,6 +43,8 @@ const base: AnalisisIA = {
       detalle: "Sin forma de pago.",
       evidencia: null,
       referencia: null,
+      base_legal: null,
+      correccion: null,
     },
   ],
   veredicto: "CON ERRORES GRAVES",
@@ -45,6 +55,9 @@ const base: AnalisisIA = {
   contraste_documentos: [
     "Estudio de Mercado vs pliego: presupuesto difiere — Estudio de Mercado $120,000.00, pliego $100,000.00 (20%).",
   ],
+  checklist_faltantes: [
+    "No se encontró entre los documentos analizados: PAC.",
+  ],
 };
 
 describe("generarInformeCompleto", () => {
@@ -53,6 +66,7 @@ describe("generarInformeCompleto", () => {
     expect(informe).toContain("INFORME COMPLETO DE REVISIÓN DEL PLIEGO");
     expect(informe).toContain("Modelo: extractivo (sin IA)");
     expect(informe).toContain("VEREDICTO: CON ERRORES GRAVES");
+    expect(informe).toContain("SEMÁFORO: Riesgo Alto");
     expect(informe).toContain("RESUMEN\nResumen del pliego de prueba.");
     expect(informe).toContain(
       "Informe automático generado localmente; no sustituye la revisión legal ni la verificación en el portal.",
@@ -72,6 +86,10 @@ describe("generarInformeCompleto", () => {
     );
     expect(informe).toContain("Evidencia: “anticipo del 50%”");
     expect(informe).toContain("Referencia: “[P1] garantía de anticipo”");
+    expect(informe).toContain("Base legal: “RGLOSNCP (pasaje P1)”");
+    expect(informe).toContain(
+      "Corrección: Exigir garantía de anticipo por el monto anticipado.",
+    );
     expect(informe).toContain("- Forma de pago no mencionada: Sin forma de pago.");
     expect(informe).toContain("- Cronograma no mencionado: Sin cronograma.");
   });
@@ -102,22 +120,27 @@ describe("generarInformeCompleto", () => {
     expect(sinBien).toContain("LO QUE ESTÁ MAL");
   });
 
-  it("CONTRASTE DE DOCUMENTOS tras los hallazgos; se omite si está vacío", () => {
+  it("MATRIZ DE TRAZABILIDAD tras los hallazgos + DOCUMENTOS FALTANTES; se omiten si están vacíos", () => {
     const informe = generarInformeCompleto(base);
     expect(informe).toContain(
-      "CONTRASTE DE DOCUMENTOS\n- Estudio de Mercado vs pliego: presupuesto difiere — Estudio de Mercado $120,000.00, pliego $100,000.00 (20%).",
+      "MATRIZ DE TRAZABILIDAD Y CONSISTENCIA\n- Estudio de Mercado vs pliego: presupuesto difiere — Estudio de Mercado $120,000.00, pliego $100,000.00 (20%).",
     );
-    expect(informe.indexOf("CONTRASTE DE DOCUMENTOS")).toBeGreaterThan(
+    expect(informe).toContain(
+      "DOCUMENTOS FALTANTES\n- No se encontró entre los documentos analizados: PAC.",
+    );
+    expect(informe.indexOf("MATRIZ DE TRAZABILIDAD")).toBeGreaterThan(
       informe.indexOf("HALLAZGOS GRAVES"),
     );
-    expect(informe.indexOf("CONTRASTE DE DOCUMENTOS")).toBeLessThan(
+    expect(informe.indexOf("DOCUMENTOS FALTANTES")).toBeLessThan(
       informe.indexOf("PUNTOS CLAVE"),
     );
     const sinContraste = generarInformeCompleto({
       ...base,
       contraste_documentos: [],
+      checklist_faltantes: [],
     });
-    expect(sinContraste).not.toContain("CONTRASTE DE DOCUMENTOS");
+    expect(sinContraste).not.toContain("MATRIZ DE TRAZABILIDAD");
+    expect(sinContraste).not.toContain("DOCUMENTOS FALTANTES");
   });
 
   it("sin hallazgos muestra la línea honesta y el veredicto derivado", () => {
@@ -145,7 +168,7 @@ describe("veredictoDe", () => {
       veredictoDe({
         veredicto: "",
         hallazgos: [
-          { severidad: "medio", titulo: "t", detalle: "d", evidencia: null, referencia: null },
+          { severidad: "medio", titulo: "t", detalle: "d", evidencia: null, referencia: null, base_legal: null, correccion: null },
         ],
       }),
     ).toBe("CON OBSERVACIONES");
@@ -156,9 +179,37 @@ describe("veredictoDe", () => {
       veredictoDe({
         veredicto: "",
         hallazgos: [
-          { severidad: "leve", titulo: "t", detalle: "d", evidencia: null, referencia: null },
+          { severidad: "leve", titulo: "t", detalle: "d", evidencia: null, referencia: null, base_legal: null, correccion: null },
         ],
       }),
     ).toBe("SIN ERRORES GRAVES DETECTADOS");
+  });
+});
+
+describe("semaforoDe", () => {
+  it("mapea veredicto/hallazgos a Riesgo Alto / Con Observaciones / Sin errores graves", () => {
+    expect(semaforoDe(base)).toBe("Riesgo Alto");
+    expect(
+      semaforoDe({
+        veredicto: "",
+        hallazgos: [
+          {
+            severidad: "medio",
+            titulo: "t",
+            detalle: "d",
+            evidencia: null,
+            referencia: null,
+            base_legal: null,
+            correccion: null,
+          },
+        ],
+      }),
+    ).toBe("Con Observaciones");
+    expect(semaforoDe({ veredicto: "", hallazgos: [] })).toBe(
+      "Sin errores graves",
+    );
+    expect(
+      semaforoDe({ ...base, veredicto: "SIN ERRORES GRAVES DETECTADOS", hallazgos: [] }),
+    ).toBe("Sin errores graves");
   });
 });

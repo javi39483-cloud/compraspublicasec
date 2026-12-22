@@ -164,6 +164,15 @@ export interface FichaSoce {
   presupuesto_referencial: number | null;
 }
 
+/** Criterios de búsqueda NIC (argumento del comando `buscar_necesidades_soce`). */
+export interface BusquedaNecesidadSoce {
+  texto: string | null;
+  entidad: string | null;
+  provincia: string | null;
+  canton: string | null;
+  estado: string | null;
+}
+
 /** Criterios de búsqueda IC (argumento del comando `buscar_infimas_soce`). */
 export interface BusquedaInfimaSoce {
   factura: string | null;
@@ -171,6 +180,262 @@ export interface BusquedaInfimaSoce {
   objeto: string | null;
   /** Valor del select de tipo de compra (`""`/null = TODOS). */
   tipo_compra: string | null;
+}
+
+/** Criterios de búsqueda PAC ejecutado por ente. */
+export interface BusquedaPacEjecutado {
+  /** Nombre o RUC del ente (se busca como comprador en el SERCOP). */
+  ente: string;
+  /** RUC del ente para afinar la búsqueda (opcional). */
+  ruc: string | null;
+  /** Fecha desde (YYYY-MM-DD). Si no se indica, todo lo disponible. */
+  fecha_desde: string | null;
+  /** Fecha hasta (YYYY-MM-DD). */
+  fecha_hasta: string | null;
+  /** Tipo de procedimiento para filtrar (opcional). */
+  tipo_procedimiento: string | null;
+  /** Año del SERCOP a consultar (si se indica, manda sobre las fechas). */
+  anio?: number | null;
+  /** Monto planificado del PAC del ente (opcional) para medir el avance. */
+  monto_planificado?: number | null;
+  /** Tope de detalles NIC para verificar la orden de compra (defecto 60). */
+  max_ordenes_compra?: number | null;
+  /** Tope de documentos de OC descargados para extraer su valor (defecto 30). */
+  max_valores_oc?: number | null;
+}
+
+/** CAPTCHA del Catálogo Electrónico pendiente de resolver por la persona. */
+export interface CaptchaCe {
+  token: string;
+  imagen_png_base64: string;
+}
+
+/** Criterios de la consulta de órdenes de catálogo (un período). */
+export interface BusquedaOrdenesCe {
+  entidad?: string | null;
+  ruc?: string | null;
+  estado?: string | null;
+  tipo?: string | null;
+  codigo?: string | null;
+  desde: string;
+  hasta: string;
+}
+
+/** Una orden de compra del Catálogo Electrónico. */
+export interface OrdenCompraCe {
+  codigo: string;
+  entidad: string;
+  ruc_entidad: string | null;
+  tipo_catalogo: string;
+  estado: string;
+  proveedor: string;
+  ruc_proveedor: string | null;
+  monto: number | null;
+  fecha_emision: string;
+}
+
+/** Una fila del PAC ejecutado: un proceso/contrato desglosado. */
+export interface PacItemEjecutado {
+  nro: number;
+  partida_presupuestaria: string | null;
+  cpc: string | null;
+  tipo_compra: string | null;
+  tipo_regimen: string | null;
+  fondo_bid: string | null;
+  tipo_presupuesto: string | null;
+  tipo_producto: string | null;
+  /** Objeto de la contratación del proceso (título oficial). */
+  objeto_proceso?: string | null;
+  /** Código del proceso/necesidad del ítem (OCID o NIC). */
+  codigo_proceso?: string | null;
+  catalogo_electronico: boolean;
+  procedimiento: string | null;
+  descripcion: string | null;
+  cantidad: number | null;
+  unidad_medida: string | null;
+  costo_unitario: number | null;
+  valor_total: number | null;
+  periodo: string | null;
+}
+
+/** Ejecución del PAC de un ente en el rango de fechas. */
+export interface PacEjecutadoEntidad {
+  ente: string;
+  ruc: string | null;
+  items: PacItemEjecutado[];
+  items_infima_cuantia: PacItemEjecutado[];
+  total_ejecutado: number;
+  total_infima_cuantia: number;
+  total_items: number;
+  total_items_infima: number;
+}
+
+/** Métricas de la consulta PAC: qué se barrió, qué se leyó y qué falló. */
+export interface PacMetricas {
+  anios_consultados: number[];
+  paginas_barridas: number;
+  procesos_encontrados: number;
+  procesos_consultados: number;
+  procesos_con_error: number;
+  contratos_leidos: number;
+  items_regulares: number;
+  items_infima: number;
+  monto_regular: number;
+  monto_infima: number;
+  duracion_ms: number;
+  advertencias: string[];
+}
+
+/** Certificación presupuestaria encontrada en un proceso del PAC. */
+export interface CertificacionPac {
+  /** Código del proceso donde consta. */
+  proceso: string;
+  /** Título del documento. */
+  titulo: string;
+  /** URL oficial del documento. */
+  url: string;
+}
+
+/** Respuesta completa del PAC ejecutado. */
+export interface PacEjecutadoRespuesta {
+  entidades: PacEjecutadoEntidad[];
+  total_general: number;
+  total_infima_cuantia: number;
+  fecha_desde: string | null;
+  fecha_hasta: string | null;
+  /** Métricas de la consulta (ausente en respuestas antiguas). */
+  metricas?: PacMetricas;
+  /** Avance del PAC: ejecutado frente al monto planificado (si se indicó). */
+  cumplimiento?: CumplimientoPac | null;
+  /** Certificaciones presupuestarias halladas en los procesos. */
+  certificaciones?: CertificacionPac[];
+}
+
+/** Una entrada interna de un archivo comprimido (RAR/ZIP/USHAY). */
+export interface EntradaArchivo {
+  nombre: string;
+  tamano: number;
+}
+
+/** Entrada extraída y preparada para previsualizar en la interfaz. */
+export interface EntradaExtraida {
+  nombre: string;
+  /** Texto extraído (DOCX/XLSX/TXT/XML…). */
+  texto: string | null;
+  /** PDF en base64 para renderizarlo con pdf.js. */
+  pdf_base64: string | null;
+  /** Imagen como data URL. */
+  imagen_data_url: string | null;
+}
+
+/** Un criterio revisado en el perfil de integridad del oferente. */
+export interface ItemIntegridad {
+  criterio: string;
+  ok: boolean;
+  detalle: string;
+}
+
+/** Certificado de integridad de un oferente (revisión determinista). */
+export interface CertificadoIntegridad {
+  aprobado: boolean;
+  veredicto: string;
+  items: ItemIntegridad[];
+}
+
+/** Datos públicos del SRI de un proveedor (consulta por RUC). */
+export interface DatosSri {
+  ruc: string;
+  name: string;
+  status: string;
+  statusReason: string | null;
+  type: string;
+  regime: string;
+  category: string | null;
+  activity: string;
+  keepsAccounts: boolean;
+  withholdingAgent: boolean;
+  specialTaxpayer: boolean;
+  ghostTaxpayer: boolean;
+  nonexistentTransactions: boolean;
+  legalRepresentatives: { id: string; name: string }[];
+  dates: {
+    started: string | null;
+    ceased: string | null;
+    restarted: string | null;
+    updated: string | null;
+  };
+  branches: {
+    total: number;
+    open: number;
+    headOffice: { name: string; location: string } | null;
+    openByProvince: Record<string, number>;
+    list: {
+      number: string;
+      name: string;
+      type: string;
+      status: string;
+      headOffice: boolean;
+      address: string;
+    }[];
+  };
+  url: string;
+  fetchedAt: string;
+}
+
+/** Resultado de firmar un contenido con un certificado `.p12`. */
+export interface ResultadoFirma {
+  firmante: string;
+  emisor: string;
+  serial: string;
+  valido_desde: string;
+  valido_hasta: string;
+  vigente: boolean;
+  algoritmo: string;
+  firma_base64: string;
+  certificado_base64: string;
+  huella_sha256: string;
+}
+
+/** Documento interno extraído de un `.ushay` a disco (para cotejarlo). */
+export interface DocumentoUshay {
+  /** Ruta absoluta del archivo extraído (texto plano). */
+  ruta: string;
+  /** Nombre interno dentro del ZIP (`proceso.xml`, `12-Anexo-TDR.docx`…). */
+  nombre: string;
+}
+
+/** Evento de progreso del PAC emitido por el backend mientras consulta. */
+export type EventoPac =
+  | {
+      tipo: "pagina";
+      anio: number;
+      pagina: number;
+      paginas_totales: number | null;
+    }
+  | {
+      tipo: "busqueda";
+      anios: number[];
+      paginas: number;
+      procesos_encontrados: number;
+    }
+  | {
+      tipo: "progreso";
+      procesos_encontrados: number;
+      procesos_consultados: number;
+      procesos_con_error: number;
+      monto_regular: number;
+      monto_infima: number;
+      entidades: PacEjecutadoEntidad[];
+    };
+
+/** Niveles de cumplimiento del PAC. */
+export interface CumplimientoPac {
+  ente: string;
+  planificado: number | null;
+  ejecutado: number;
+  porcentaje_cumplimiento: number | null;
+  items_planificados: number;
+  items_ejecutados: number;
 }
 
 /** Participante de un proceso (oferente o proveedor adjudicado). */
@@ -358,6 +623,20 @@ export interface Hallazgo {
   detalle: string;
   evidencia: string | null;
   referencia: string | null;
+  base_legal: string | null;
+  correccion: string | null;
+}
+
+/** Un ítem comparado entre documentos (ET/TDR, Pliego y Contrato). */
+export interface ItemComparativo {
+  detalle: string;
+  cpc: string | null;
+  valor_et_tdr: number | null;
+  valor_pliego: number | null;
+  valor_contrato: number | null;
+  diferencia_valor: number | null;
+  diferencia_pct: number | null;
+  cpc_faltante_en: string[];
 }
 
 /** Análisis de un documento (IA local/remota o extractivo), espejo de `AnalisisIA` Rust. */
@@ -383,15 +662,40 @@ export interface AnalisisIA {
   aspectos_correctos: string[];
   /** Cotejo pliego vs documentos de referencia (vacío si no hay secciones). */
   contraste_documentos: string[];
+  /** Documentos del expediente no encontrados entre los analizados. */
+  checklist_faltantes: string[];
+  /** Criterios de análisis detectados en el documento (vacío en resultados previos). */
+  criterios_analisis?: string[];
+  /** Aspectos/caras del proceso revisados (vacío en resultados previos). */
+  caras_analisis?: string[];
+  /** Fases del proceso de contratación evaluadas (vacío en resultados previos). */
+  fases_proceso?: string[];
+  /** Garantías exigidas en el documento (vacío en resultados previos). */
+  garantias_exigidas?: string[];
+  /** Parámetros de calificación (puntajes/ponderaciones). */
+  parametros_calificacion?: string[];
+  /** Equipo mínimo/técnico exigido, con su detalle. */
+  equipo_tecnico?: string[];
+  /** Experiencia del equipo técnico del oferente. */
+  experiencia_equipo?: string[];
+  /** Comparativa de ítems entre documentos (vacía si no hay secciones). */
+  comparativa_items?: ItemComparativo[];
+  /** Resumen de la comparativa de ítems. */
+  comparativa_resumen?: string;
 }
 
 /** Tipo de documento para el cotejo (espejo de la clasificación Rust). */
 export type TipoDocumento =
   | "Pliego"
+  | "PAC"
   | "Informe de Necesidad"
   | "Estudio de Mercado"
   | "Especificaciones Técnicas"
   | "Términos de Referencia"
+  | "Certificación Presupuestaria"
+  | "Resolución"
+  | "Garantía"
+  | "Oferta"
   | "Otro";
 
 /** Documento local a cotejar (ruta + tipo), espejo de `DocumentoCotejo` Rust. */

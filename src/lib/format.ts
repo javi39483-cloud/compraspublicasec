@@ -272,6 +272,9 @@ export const TIPOS_PROCESO: readonly string[] = [
   "Catálogo electrónico - Gran compra puja",
   "Catálogo electrónico - Mejor oferta",
   "Menor Cuantía",
+  "Ínfima Cuantía",
+  "Régimen Especial",
+  "Procedimiento Especial",
 ];
 
 /**

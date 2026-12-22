@@ -311,10 +311,13 @@ describe("etiquetaTipoProceso", () => {
     expect(etiquetaTipoProceso({ tipo_proceso: null, metodo: null })).toBe("—");
   });
 
-  it("TIPOS_PROCESO trae los 27 oficiales exactos", () => {
-    expect(TIPOS_PROCESO).toHaveLength(27);
+  it("TIPOS_PROCESO trae los oficiales exactos (con régimen, especial e ínfima)", () => {
+    expect(TIPOS_PROCESO).toHaveLength(30);
     expect(TIPOS_PROCESO).toContain("Subasta Inversa Electrónica");
     expect(TIPOS_PROCESO).toContain("Catálogo electrónico - Compra directa");
+    expect(TIPOS_PROCESO).toContain("Régimen Especial");
+    expect(TIPOS_PROCESO).toContain("Procedimiento Especial");
+    expect(TIPOS_PROCESO).toContain("Ínfima Cuantía");
     expect(TIPOS_PROCESO).not.toContain("all");
   });
 });

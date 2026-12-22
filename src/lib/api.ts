@@ -8,7 +8,7 @@
  * Errores: `invoke` rechaza con un `CommandError` (`{ codigo, mensaje }`)
  * ya serializado por el backend — no se parsea ningún string de error.
  */
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke as invokeTauri } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   isPermissionGranted,
@@ -20,18 +20,27 @@ import type {
   Alert,
   AnalisisIA,
   Attachment,
+  CertificadoIntegridad,
   CommandError,
   CpcSettings,
+  DatosSri,
   DocEntrada,
   DocumentoCotejo,
   DocumentoSorce,
+  DocumentoUshay,
   ExportOutcome,
+  EntradaArchivo,
+  EntradaExtraida,
+  EventoPac,
   Favorite,
   ImportOutcome,
   InfoIA,
   InfoLocal,
   BusquedaInfimaSoce,
+  BusquedaNecesidadSoce,
+  BusquedaPacEjecutado,
   FichaSoce,
+  PacEjecutadoRespuesta,
   IaRemotaConfig,
   InfimaSoce,
   ProductoSoce,
@@ -41,9 +50,57 @@ import type {
   PipelineCard,
   PreguntaRespuesta,
   RecordOutcome,
+  ResultadoFirma,
   SearchOutcome,
   SearchParams,
+  BusquedaOrdenesCe,
+  CaptchaCe,
+  OrdenCompraCe,
 } from "./types";
+
+/** En un navegador SIN Tauri (versión web) se usa el servidor HTTP; en la
+ * app nativa -o en pruebas de node, que simulan Tauri- se usa `invoke`. */
+const USAR_SERVIDOR_WEB =
+  typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window);
+
+/** Base del servidor web local (bin `servidor_web` de src-tauri). */
+const BASE_WEB: string =
+  (import.meta.env.VITE_WEB_API as string | undefined) ??
+  "http://127.0.0.1:8787";
+
+/** Espejo HTTP de `invoke` para la versión web: POST /api/{comando} con
+ * body JSON (el servidor también acepta el GET histórico `?args=…`). */
+async function invokeWeb<T>(
+  comando: string,
+  args?: Record<string, unknown>,
+): Promise<T> {
+  const url = new URL(`${BASE_WEB}/api/${encodeURIComponent(comando)}`);
+  const respuesta = await fetch(url.toString(), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(args ?? {}),
+  });
+  if (!respuesta.ok) {
+    let cuerpo: unknown = null;
+    try {
+      cuerpo = await respuesta.json();
+    } catch {
+      // Sin cuerpo JSON: error genérico.
+    }
+    throw (
+      cuerpo ?? {
+        codigo: "HTTP_ERROR",
+        mensaje: "El servidor web no respondió correctamente.",
+      }
+    );
+  }
+  return (await respuesta.json()) as T;
+}
+
+/** `invoke` nativo dentro de Tauri; HTTP contra el servidor web en navegador. */
+const invoke: typeof invokeTauri = USAR_SERVIDOR_WEB
+  ? (invokeWeb as typeof invokeTauri)
+  : invokeTauri;
 
 /** Entrada para crear una tarjeta. `montoUsd` (JS) → `monto_usd` (Rust). */
 export interface CreateCardInput {
@@ -82,11 +139,11 @@ export function preguntasRespuestas(
   return invoke<PreguntaRespuesta[]>("preguntas_respuestas", { codigo });
 }
 
-/** Necesidades de contratación (NIC) del listado público NCO del SOCE por descripción (backend: POST DataTables legado). */
+/** Necesidades de contratación (NIC) del listado público NCO del SOCE con criterios combinados (texto, entidad, provincia, cantón, estado). */
 export function buscarNecesidadesSoce(
-  descripcion: string,
+  consulta: BusquedaNecesidadSoce,
 ): Promise<NecesidadSoce[]> {
-  return invoke<NecesidadSoce[]>("buscar_necesidades_soce", { descripcion });
+  return invoke<NecesidadSoce[]>("buscar_necesidades_soce", { consulta });
 }
 
 /** Ínfimas cuantía del buscador público IC del SOCE por factura/CPC/objeto/tipo (backend pagina de 20 en 20, tope 500). */
@@ -94,6 +151,21 @@ export function buscarInfimasSoce(
   consulta: BusquedaInfimaSoce,
 ): Promise<InfimaSoce[]> {
   return invoke<InfimaSoce[]>("buscar_infimas_soce", { consulta });
+}
+
+/** PAC ejecutado por ente: busca procesos adjudicados/contratados del SERCOP
+ * filtrados por ente y rango de fechas, y los construye en formato PAC.
+ * `onEvento` recibe el avance y los resultados parciales mientras consulta. */
+export function buscarPacEjecutadoPorEnte(
+  consulta: BusquedaPacEjecutado,
+  onEvento?: (evento: EventoPac) => void,
+): Promise<PacEjecutadoRespuesta> {
+  const canal = new Channel<EventoPac>();
+  if (onEvento) canal.onmessage = onEvento;
+  return invoke<PacEjecutadoRespuesta>("buscar_pac_ejecutado_por_ente", {
+    consulta,
+    onEvento: canal,
+  });
 }
 
 /**
@@ -189,6 +261,22 @@ export function checkAlerts(): Promise<OutcomeRevision> {
  */
 export async function notificarNovedades(n: number): Promise<void> {
   try {
+    // En la versión web (navegador) no hay plugin de notificaciones del SO:
+    // se usa la Notification API del navegador, si está disponible.
+    if (USAR_SERVIDOR_WEB) {
+      if (typeof window !== "undefined" && "Notification" in window) {
+        const permiso = await Notification.requestPermission();
+        if (permiso === "granted") {
+          new Notification("COMPRASPUBLICASEC", {
+            body:
+              n === 1
+                ? "1 contrato nuevo coincide con tus CPC."
+                : `${n} contratos nuevos coinciden con tus CPC.`,
+          });
+        }
+      }
+      return;
+    }
     let concedido = await isPermissionGranted();
     if (!concedido) {
       concedido = (await requestPermission()) === "granted";
@@ -357,7 +445,7 @@ export async function seleccionarDocumentosAnalisis(): Promise<string[]> {
   const seleccionado: unknown = await open({
     multiple: true,
     filters: [
-      { name: "Documentos", extensions: ["pdf", "docx", "xlsx", "txt"] },
+      { name: "Documentos", extensions: ["pdf", "docx", "doc", "xlsx", "xls", "txt"] },
     ],
   });
   if (typeof seleccionado === "string") return [seleccionado];
@@ -391,7 +479,7 @@ export async function seleccionarDocumentosRevision(): Promise<string[]> {
   const seleccionado: unknown = await open({
     multiple: true,
     filters: [
-      { name: "Documentos", extensions: ["pdf", "docx", "xlsx", "txt", "ushay"] },
+      { name: "Documentos", extensions: ["pdf", "docx", "doc", "xlsx", "xls", "txt", "ushay"] },
     ],
   });
   if (typeof seleccionado === "string") return [seleccionado];
@@ -416,6 +504,107 @@ export function verTextoDocumento(id: string): Promise<string> {
   return invoke<string>("ver_texto_documento", { id });
 }
 
+/** Revisa el perfil de integridad del documento y devuelve el certificado. */
+export function verificarIntegridad(id: string): Promise<CertificadoIntegridad> {
+  return invoke<CertificadoIntegridad>("verificar_integridad", { id });
+}
+
+/** Genera el Perfil de Integridad (LICO-2026-001) prellenado desde un
+ * código de proceso del SERCOP y los datos del oferente. */
+export function generarPerfilIntegridad(
+  codigo: string,
+  oferente: string,
+  ruc: string,
+  calidad: string,
+): Promise<string> {
+  return invoke<string>("generar_perfil_integridad", {
+    codigo,
+    oferente,
+    ruc,
+    calidad,
+  });
+}
+
+/** Guarda texto en la ruta indicada. */
+export function guardarTextoArchivo(
+  ruta: string,
+  contenido: string,
+): Promise<void> {
+  return invoke<void>("guardar_texto_archivo", { ruta, contenido });
+}
+
+/** Firma un contenido con un certificado `.p12` (la clave no se guarda). */
+export function firmarDocumentoP12(
+  rutaP12: string,
+  password: string,
+  contenido: string,
+): Promise<ResultadoFirma> {
+  return invoke<ResultadoFirma>("firmar_documento_p12", {
+    rutaP12,
+    password,
+    contenido,
+  });
+}
+
+/** Verifica una firma con su certificado (sin validar la cadena). */
+export function verificarFirmaP12(
+  contenido: string,
+  firmaBase64: string,
+  certificadoBase64: string,
+): Promise<boolean> {
+  return invoke<boolean>("verificar_firma_p12", {
+    contenido,
+    firmaBase64,
+    certificadoBase64,
+  });
+}
+
+/** Selector de certificado `.p12`/`.pfx` del disco. */
+export async function seleccionarCertificadoP12(): Promise<string | null> {
+  const seleccionado: unknown = await open({
+    multiple: false,
+    filters: [{ name: "Certificado PKCS#12", extensions: ["p12", "pfx"] }],
+  });
+  return typeof seleccionado === "string" ? seleccionado : null;
+}
+
+/** Guarda el certificado firmado (JSON) donde elija el usuario. Devuelve la ruta. */
+export async function guardarCertificadoFirmado(
+  contenido: string,
+): Promise<string | null> {
+  const seleccionado: unknown = await save({
+    defaultPath: "certificado-integridad-firmado.json",
+    filters: [{ name: "Certificado firmado", extensions: ["json", "txt"] }],
+  });
+  if (typeof seleccionado !== "string") return null;
+  await invoke<void>("guardar_texto_archivo", {
+    ruta: seleccionado,
+    contenido,
+  });
+  return seleccionado;
+}
+
+/** Desempaqueta uno o varios `.ushay` (partes en orden): registra sus
+ * documentos internos como entradas independientes. Args `ids`; devuelve
+ * las entradas nuevas. */
+export function desempaquetarUshay(ids: string[]): Promise<DocEntrada[]> {
+  return invoke<DocEntrada[]>("desempaquetar_ushay", { ids });
+}
+
+/** Tipos del expediente que faltan entre los nombres dados (p. ej. los
+ * internos de un USHAY desempaquetado), según el checklist del backend. */
+export function checklistUshay(nombres: string[]): Promise<string[]> {
+  return invoke<string[]>("checklist_ushay", { nombres });
+}
+
+/** Desempaqueta un `.ushay` de una ruta local a textos temporales y devuelve
+ * sus rutas (para cotejarlos como documentos de referencia). */
+export function desempaquetarUshayRutas(
+  ruta: string,
+): Promise<DocumentoUshay[]> {
+  return invoke<DocumentoUshay[]>("desempaquetar_ushay_rutas", { ruta });
+}
+
 /** Agrega documentos normativos a la base legal local. Arg `rutas`. */
 export function agregarDocumentosLegales(
   rutas: string[],
@@ -431,6 +620,92 @@ export function listarDocumentosLegales(): Promise<DocEntrada[]> {
 /** Elimina un documento de la base legal. Arg `id`. */
 export function eliminarDocumentoLegal(id: string): Promise<void> {
   return invoke<void>("eliminar_documento_legal", { id });
+}
+
+/** Texto extraído de un documento de la base legal (acotado). Arg `id`. */
+export function verTextoDocumentoLegal(id: string): Promise<string> {
+  return invoke<string>("ver_texto_documento_legal", { id });
+}
+
+/** Lista el contenido de un archivo comprimido (RAR/ZIP/USHAY) del SOCE;
+ * con varias URLs se unen en orden (partes). */
+export function explorarArchivo(urls: string[]): Promise<EntradaArchivo[]> {
+  return invoke<EntradaArchivo[]>("explorar_archivo", { urls });
+}
+
+/** Extrae una entrada del archivo comprimido (uniendo sus partes) y
+ * devuelve su preparación para previsualizar. */
+export function extraerEntradaArchivo(
+  urls: string[],
+  nombre: string,
+): Promise<EntradaExtraida> {
+  return invoke<EntradaExtraida>("extraer_entrada_archivo", { urls, nombre });
+}
+
+/** Documentos anexos de una necesidad (NIC/NC) por su URL de detalle del SOCE. */
+export function documentosNecesidad(url: string): Promise<DocumentoSorce[]> {
+  return invoke<DocumentoSorce[]>("documentos_necesidad", { url });
+}
+
+/** Datos públicos del SRI de un proveedor por RUC. */
+export function consultarProveedorSRI(ruc: string): Promise<DatosSri> {
+  return invoke<DatosSri>("consultar_proveedor_sri", { ruc });
+}
+
+/** Guarda un documento oficial del SOCE en la ruta elegida (corrige la
+ * extensión según el tipo real). Devuelve la ruta final. */
+export function guardarDocumentoSoce(
+  url: string,
+  rutaDestino: string,
+): Promise<string> {
+  return invoke<string>("guardar_documento_soce", { url, rutaDestino });
+}
+
+/** Selector «Guardar como…» para un documento descargado del SOCE. */
+export async function elegirRutaGuardadoDocumento(
+  nombreSugerido: string,
+): Promise<string | null> {
+  const seleccionado: unknown = await save({
+    defaultPath: nombreSugerido,
+    filters: [
+      {
+        name: "Documento",
+        extensions: ["rar", "zip", "pdf", "docx", "xlsx", "txt", "ushay"],
+      },
+    ],
+  });
+  return typeof seleccionado === "string" ? seleccionado : null;
+}
+
+/** Selector «Guardar como…» para el Excel del PAC ejecutado. */
+export async function elegirRutaGuardadoPacExcel(
+  nombreSugerido: string,
+): Promise<string | null> {
+  const seleccionado: unknown = await save({
+    defaultPath: nombreSugerido,
+    filters: [{ name: "Excel", extensions: ["xls"] }],
+  });
+  return typeof seleccionado === "string" ? seleccionado : null;
+}
+
+/** Abre una consulta al Catálogo Electrónico y devuelve su CAPTCHA
+ * (imagen) para que la resuelva la persona. Sin argumentos. */
+export function iniciarCaptchaCatalogo(): Promise<CaptchaCe> {
+  return invoke<CaptchaCe>("iniciar_captcha_catalogo");
+}
+
+/** Busca órdenes de catálogo con el texto del CAPTCHA escrito por la
+ * persona. Args `token`, `captcha` y `consulta` (período y filtros). */
+export function buscarOrdenesCatalogo(
+  token: string,
+  captcha: string,
+  consulta: BusquedaOrdenesCe,
+): Promise<OrdenCompraCe[]> {
+  return invoke<OrdenCompraCe[]>("buscar_ordenes_catalogo", {
+    token,
+    captcha,
+    consulta,
+  });
 }
 
 /** Detecta Ollama local (loopback). Sin argumentos; nunca rechaza por ausencia de IA. */
@@ -841,6 +1116,11 @@ function esUrlPermitida(url: string): boolean {
 export function abrirEnlace(url: string): Promise<void> {
   if (!esUrlPermitida(url)) {
     return Promise.reject(new Error("URL no permitida"));
+  }
+  // En la versión web no hay plugin-opener: se abre en una pestaña nueva.
+  if (USAR_SERVIDOR_WEB) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return Promise.resolve();
   }
   return openUrl(url);
 }

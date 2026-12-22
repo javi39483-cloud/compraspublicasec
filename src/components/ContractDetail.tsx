@@ -3,6 +3,7 @@ import {
   aCommandError,
   abrirEnlace,
   analizarPliego,
+  consultarProveedorSRI,
   createCard,
   documentosProceso,
   fichaSoce,
@@ -19,6 +20,7 @@ import {
 } from "../lib/api";
 import {
   compararPrecios,
+  normalizarClave,
   paginarEntradas,
   resumenComparacionContrato,
 } from "../lib/searchFilters";
@@ -41,6 +43,7 @@ import {
 import type {
   AnalisisIA,
   CommandError,
+  DatosSri,
   DocumentoSorce,
   FichaSoce,
   ItemProceso,
@@ -55,6 +58,7 @@ import {
   type DocumentoPrevisualizable,
 } from "./VistaPreviaDocumento";
 import { CLASE_BOTON_PRIMARIO, CLASE_BOTON_SECUNDARIO } from "./clases";
+import { agruparDocumentosPartes } from "../lib/agruparPartes";
 import { StateBanner } from "./StateBanner";
 
 interface ContractDetailProps {
@@ -121,6 +125,10 @@ export function ContractDetail({
   // Documentos anexos públicos del SOCE (null = aún no cargados para este
   // proceso); se piden cuando el detalle ya está disponible.
   const [docsSorce, setDocsSorce] = useState<DocumentoSorce[] | null>(null);
+  // Datos públicos del SRI del proveedor adjudicado (consulta por RUC).
+  const [datosSri, setDatosSri] = useState<DatosSri | null>(null);
+  const [cargandoSri, setCargandoSri] = useState(false);
+  const [errorSri, setErrorSri] = useState<string | null>(null);
   const [cargandoDocsSorce, setCargandoDocsSorce] = useState(false);
   const [errorDocsSorce, setErrorDocsSorce] = useState<string | null>(null);
   // Preguntas/respuestas públicas del SOCE (null = aún no cargadas para
@@ -356,7 +364,7 @@ export function ContractDetail({
       // aparece si sigue viendo ese mismo proceso.
       setGuardados((prev) => new Set(prev).add(ocidObjetivo));
       if (ocidActualRef.current === ocidObjetivo) {
-        setFeedback("Guardado en tu pipeline (columna Interesado).");
+        setFeedback("Guardado en tus oportunidades (columna Interesado).");
       }
     } catch (e) {
       if (ocidActualRef.current === ocidObjetivo) {
@@ -425,6 +433,22 @@ export function ContractDetail({
     }
   }
 
+  /** Consulta los datos públicos del SRI del proveedor adjudicado. */
+  async function consultarSri(): Promise<void> {
+    const ruc = detalle?.proveedor_ruc;
+    if (ruc == null || ruc === "" || cargandoSri) return;
+    setCargandoSri(true);
+    setErrorSri(null);
+    try {
+      setDatosSri(await consultarProveedorSRI(ruc));
+    } catch (e) {
+      setDatosSri(null);
+      setErrorSri(aCommandError(e, "No se pudo consultar el SRI.").mensaje);
+    } finally {
+      setCargandoSri(false);
+    }
+  }
+
   async function abrirDocumento(url: string): Promise<void> {
     if (abriendoDocUrl !== null) return;
     setAbriendoDocUrl(url);
@@ -450,6 +474,25 @@ export function ContractDetail({
   const esCatalogo = esCatalogoElectronico(
     detalle?.codigo_proceso ?? proceso.ocid,
     detalle?.tipo_proceso ?? proceso.tipo_proceso,
+  );
+
+  // Documentos de todo el proceso unificados (registro OCDS + anexos SOCE)
+  // para ubicar la certificación presupuestaria.
+  const documentosTodos: { titulo: string; url: string; fecha: string | null }[] =
+    [
+      ...(detalle?.documentos ?? []).map((d) => ({
+        titulo: d.titulo,
+        url: d.url,
+        fecha: d.fecha,
+      })),
+      ...(docsSorce ?? []).map((d) => ({
+        titulo: d.nombre,
+        url: d.url,
+        fecha: d.fecha,
+      })),
+    ];
+  const certificaciones = documentosTodos.filter((d) =>
+    normalizarClave(d.titulo).includes("certific"),
   );
 
   // Análisis del pliego completo: el backend descarga los anexos del
@@ -862,10 +905,10 @@ export function ContractDetail({
             className="rounded-md bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {yaGuardado
-              ? "Guardado en el pipeline"
+              ? "Guardado en oportunidades"
               : guardando
                 ? "Guardando…"
-                : "Guardar en pipeline"}
+                : "Guardar en oportunidades"}
           </button>
           {onAnalizarProceso != null ? (
             <button
@@ -942,6 +985,103 @@ export function ContractDetail({
                 >
                   Ver datos del pliego en SERCOP
                 </button>
+              ) : null}
+
+              {detalle.proveedor_ruc != null &&
+              detalle.proveedor_ruc !== "" ? (
+                <div className="mt-3 rounded-lg border border-slate-200 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-sm font-medium text-slate-700">
+                      Datos del proveedor en el SRI
+                    </h4>
+                    <button
+                      type="button"
+                      disabled={cargandoSri}
+                      onClick={() => void consultarSri()}
+                      className={CLASE_BOTON_SECUNDARIO}
+                    >
+                      {cargandoSri ? "Consultando…" : "Consultar SRI"}
+                    </button>
+                  </div>
+                  {errorSri !== null ? (
+                    <p className="mt-2 text-sm text-red-800">{errorSri}</p>
+                  ) : null}
+                  {datosSri !== null ? (
+                    <dl className="mt-2 grid gap-x-6 gap-y-2 text-sm sm:grid-cols-2">
+                      <div>
+                        <dt className={CLASE_ETIQUETA_CAMPO}>Razón social</dt>
+                        <dd className={CLASE_VALOR_CAMPO}>{datosSri.name}</dd>
+                      </div>
+                      <div>
+                        <dt className={CLASE_ETIQUETA_CAMPO}>RUC</dt>
+                        <dd className={CLASE_VALOR_CAMPO}>{datosSri.ruc}</dd>
+                      </div>
+                      <div>
+                        <dt className={CLASE_ETIQUETA_CAMPO}>Estado</dt>
+                        <dd className={CLASE_VALOR_CAMPO}>{datosSri.status}</dd>
+                      </div>
+                      <div>
+                        <dt className={CLASE_ETIQUETA_CAMPO}>Tipo · Régimen</dt>
+                        <dd className={CLASE_VALOR_CAMPO}>
+                          {datosSri.type} · {datosSri.regime}
+                        </dd>
+                      </div>
+                      <div className="sm:col-span-2">
+                        <dt className={CLASE_ETIQUETA_CAMPO}>Actividad</dt>
+                        <dd className={CLASE_VALOR_CAMPO}>{datosSri.activity}</dd>
+                      </div>
+                      <div>
+                        <dt className={CLASE_ETIQUETA_CAMPO}>
+                          Representantes legales
+                        </dt>
+                        <dd className={CLASE_VALOR_CAMPO}>
+                          {datosSri.legalRepresentatives
+                            .map((r) => r.name)
+                            .join(", ") || "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className={CLASE_ETIQUETA_CAMPO}>
+                          Inicio de actividades
+                        </dt>
+                        <dd className={CLASE_VALOR_CAMPO}>
+                          {datosSri.dates.started ?? "—"}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className={CLASE_ETIQUETA_CAMPO}>Sucursales</dt>
+                        <dd className={CLASE_VALOR_CAMPO}>
+                          {datosSri.branches.total} ({datosSri.branches.open}{" "}
+                          abiertas)
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className={CLASE_ETIQUETA_CAMPO}>Sede</dt>
+                        <dd className={CLASE_VALOR_CAMPO}>
+                          {datosSri.branches.headOffice?.location ?? "—"}
+                        </dd>
+                      </div>
+                      <div className="sm:col-span-2">
+                        <dt className={CLASE_ETIQUETA_CAMPO}>Marcas del SRI</dt>
+                        <dd className={CLASE_VALOR_CAMPO}>
+                          {[
+                            datosSri.ghostTaxpayer
+                              ? "Contribuyente fantasma"
+                              : null,
+                            datosSri.nonexistentTransactions
+                              ? "Transacciones inexistentes"
+                              : null,
+                            datosSri.specialTaxpayer
+                              ? "Contribuyente especial"
+                              : null,
+                          ]
+                            .filter((x) => x !== null)
+                            .join(", ") || "Sin marcas"}
+                        </dd>
+                      </div>
+                    </dl>
+                  ) : null}
+                </div>
               ) : null}
             </section>
 
@@ -1662,6 +1802,69 @@ export function ContractDetail({
                   <StateBanner tipo="error" mensaje={errorEnlace} />
                 </div>
               ) : null}
+              {/* Certificación presupuestaria: respaldo del monto del proceso. */}
+              {!esCatalogo ? (
+                <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 p-3">
+                  <h4 className="text-sm font-semibold text-emerald-950">
+                    Certificación presupuestaria
+                  </h4>
+                  <p className="mt-1 text-xs text-emerald-900">
+                    Afecta al presupuesto de{" "}
+                    {detalle?.entidad ?? proceso.entidad ?? "la entidad"} ·
+                    proceso {codigoSercop} · monto{" "}
+                    {formatearUSD(detalle?.monto_usd ?? proceso.monto_usd)}
+                  </p>
+                  {certificaciones.length > 0 ? (
+                    <ul className="mt-2 flex flex-col divide-y divide-emerald-100">
+                      {certificaciones.map((d) => (
+                        <li
+                          key={d.url}
+                          className="flex flex-wrap items-center gap-2 py-1"
+                        >
+                          <span
+                            title={d.url}
+                            className="min-w-0 flex-1 truncate text-sm text-emerald-950"
+                          >
+                            {d.titulo}
+                          </span>
+                          {d.fecha !== null && d.fecha !== "" ? (
+                            <span className="text-xs text-emerald-800">
+                              {formatearFecha(d.fecha)}
+                            </span>
+                          ) : null}
+                          {esUrlSoce(d.url) ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDocPrevio({ nombre: d.titulo, url: d.url })
+                              }
+                              className="text-xs font-semibold text-emerald-800 hover:underline"
+                            >
+                              Previsualizar
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            disabled={abriendoDocUrl === d.url}
+                            onClick={() => void abrirDocumento(d.url)}
+                            className="text-xs font-semibold text-emerald-800 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                          >
+                            {abriendoDocUrl === d.url
+                              ? "Abriendo…"
+                              : "Descargar"}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="mt-2 text-xs text-emerald-900">
+                      No se encontró entre los documentos publicados. Debe
+                      constar en el expediente antes de la convocatoria y
+                      respalda el monto del proceso.
+                    </p>
+                  )}
+                </div>
+              ) : null}
               {(detalle.documentos ?? []).length > 0 ? (
                   <ul className="mt-2 flex flex-col divide-y divide-slate-100">
                     {(detalle.documentos ?? []).map((doc) => (
@@ -1754,7 +1957,8 @@ export function ContractDetail({
                   </>
                 ) : docsSorce !== null ? (
                   <ul className="mt-2 flex flex-col divide-y divide-slate-100">
-                    {docsSorce.map((doc) => {
+                    {agruparDocumentosPartes(docsSorce).map((grupo) => {
+                      const doc = grupo[0];
                       const partesMeta = [
                         doc.categoria,
                         doc.fecha !== null && doc.fecha !== ""
@@ -1781,7 +1985,9 @@ export function ContractDetail({
                             className="min-w-0 flex-1"
                           >
                             <span className="block truncate text-sm text-slate-800">
-                              {doc.nombre}
+                              {grupo.length > 1
+                                ? `${doc.nombre} … ${grupo[grupo.length - 1].nombre} (${grupo.length} partes)`
+                                : doc.nombre}
                             </span>
                             {meta !== "" ? (
                               <span className="block text-xs text-slate-500">
@@ -1793,9 +1999,13 @@ export function ContractDetail({
                             type="button"
                             onClick={() =>
                               setDocPrevio({
-                                nombre: doc.nombre,
+                                nombre:
+                                  grupo.length > 1
+                                    ? `${doc.nombre} … (${grupo.length} partes)`
+                                    : doc.nombre,
                                 categoria: doc.categoria,
                                 url: doc.url,
+                                urls: grupo.map((d) => d.url),
                               })
                             }
                             className="text-xs font-semibold text-emerald-800 hover:underline"

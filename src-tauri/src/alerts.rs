@@ -6,12 +6,13 @@
 //! ante 429 ya reintentó con backoff) la revisión se detiene y devuelve lo
 //! encontrado hasta ahí con `detenido_por` codificado.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::sercop::{ErrorSercop, SearchParams, SercopClient};
+use crate::sercop::{ErrorSercop, ProcesoResumen, SearchParams, SercopClient};
 use crate::store::{Store, StoreError};
 
 pub const SETTING_MAX_PAGINAS: &str = "cpc_max_paginas";
@@ -60,6 +61,41 @@ pub fn codigo_detencion(e: &ErrorSercop) -> &'static str {
     }
 }
 
+/// Tope de fetches de `record` por respaldo (resúmenes SIN `cpc_codes`)
+/// en una corrida: en vivo el listado casi nunca trae códigos, así que
+/// sin tope se quemaría el presupuesto 429 en el barrido ciego.
+const TOPE_RECORD_SIN_CPC: usize = 40;
+
+/// Solo los dígitos de un código CPC (`"85330.00.1"` → `"85330001"`,
+/// `"35250"` → `"35250"`). Para comparar formatos con y sin puntos.
+fn solo_digitos(codigo: &str) -> String {
+    codigo.chars().filter(|c| c.is_ascii_digit()).collect()
+}
+
+/// ¿Alguno de los `cpc_codes` del resumen calza con un CPC del usuario
+/// (misma regla prefijo 5→9 de `matches_cpc`, sobre dígitos puros)?
+fn resumen_cpc_coincide(resumen: &ProcesoResumen, mis_cpcs_digitos: &[String]) -> bool {
+    resumen.cpc_codes.iter().any(|code| {
+        let código = solo_digitos(code);
+        mis_cpcs_digitos
+            .iter()
+            .any(|u| (u.len() == 5 || u.len() == 9) && código.starts_with(u.as_str()))
+    })
+}
+
+/// Término de búsqueda dirigida para un CPC del usuario: sus primeros
+/// 5 dígitos. Probado en vivo (2026-12): `search=<5 dígitos>` devuelve
+/// totales >0; el código completo (9–10 dígitos) y la forma punteada
+/// devuelven 0.
+fn termino_dirigido_cpc(cpc_usuario: &str) -> Option<String> {
+    let digitos = solo_digitos(cpc_usuario);
+    if digitos.len() >= 5 {
+        Some(digitos[..5].to_string())
+    } else {
+        None
+    }
+}
+
 /// Marca la última revisión. Lock breve: solo la escritura síncrona.
 fn marcar_revision(store: &Arc<Mutex<Store>>, ahora: DateTime<Utc>) -> Result<(), StoreError> {
     let store = store.lock().unwrap_or_else(|e| e.into_inner());
@@ -102,56 +138,51 @@ pub async fn revisar_novedades(
         });
     }
 
+    let mis_digitos: Vec<String> = mis_cpcs.iter().map(|c| solo_digitos(c)).collect();
+    // Búsquedas dirigidas: primeros 5 dígitos de cada CPC (máx. 20 CPC),
+    // deduplicados conservando orden.
+    let mut terminos_vistos: HashSet<String> = HashSet::new();
+    let terminos_dirigidos: Vec<String> = mis_cpcs
+        .iter()
+        .take(20)
+        .filter_map(|c| termino_dirigido_cpc(c))
+        .filter(|t| terminos_vistos.insert(t.clone()))
+        .collect();
+    let paginas_dirigidas = cfg.max_paginas.min(2);
+
     let mut nuevas: usize = 0;
     let mut revisados: usize = 0;
+    // Paginación inestable del portal: el mismo ocid puede repetirse
+    // entre páginas/fuentes; se examina una sola vez por corrida.
+    let mut vistos: HashSet<String> = HashSet::new();
+    let mut fetches_sin_cpc: usize = 0;
 
     for year in anios_a_revisar(ahora) {
-        for page in 1..=cfg.max_paginas {
-            // Nota: `search` puede devolver una outcome de caché obsoleta
-            // ante una caída de red (desde_cache/obsoleto). Se procede con
-            // ella: revisa lo último conocido en vez de nada.
-            let outcome = match client
-                .search(&SearchParams {
-                    year,
-                    page: Some(page),
-                    search: None,
-                    buyer: None,
-                    supplier: None,
-                    tipo: None,
-                    metodo: None,
-                })
-                .await
-            {
-                Ok(o) => o,
-                Err(e) => {
-                    let detenido_por = codigo_detencion(&e).to_string();
-                    marcar_revision(store, ahora)?;
-                    return Ok(OutcomeRevision {
-                        nuevas,
-                        revisados,
-                        motivo: None,
-                        detenido_por: Some(detenido_por),
-                    });
-                }
-            };
+        // Fuentes: primero las dirigidas por CPC, luego el barrido ciego.
+        let mut fuentes: Vec<(Option<String>, u32)> = terminos_dirigidos
+            .iter()
+            .map(|t| (Some(t.clone()), paginas_dirigidas))
+            .collect();
+        fuentes.push((None, cfg.max_paginas));
 
-            if outcome.pagina.procesos.is_empty() {
-                break;
-            }
-
-            for resumen in &outcome.pagina.procesos {
-                let pcpc = resumen.a_proceso_cpc();
-                // Ínfima Cuantía/Direct nunca alertan: ni siquiera se pide
-                // el record (ahorra presupuesto ante el 429).
-                if pcpc.metodo_es_directo_infima() {
-                    continue;
-                }
-
-                let detalle = match client.record(&resumen.ocid).await {
-                    Ok(o) => o.detalle,
-                    // Un 404 individual no detiene la corrida: el proceso
-                    // pudo salir del portal entre búsqueda y detalle.
-                    Err(ErrorSercop::HttpStatus(404)) => continue,
+        for (termino, paginas) in fuentes {
+            for page in 1..=paginas {
+                // Nota: `search` puede devolver una outcome de caché obsoleta
+                // ante una caída de red (desde_cache/obsoleto). Se procede con
+                // ella: revisa lo último conocido en vez de nada.
+                let outcome = match client
+                    .search(&SearchParams {
+                        year,
+                        page: Some(page),
+                        search: termino.clone(),
+                        buyer: None,
+                        supplier: None,
+                        tipo: None,
+                        metodo: None,
+                    })
+                    .await
+                {
+                    Ok(o) => o,
                     Err(e) => {
                         let detenido_por = codigo_detencion(&e).to_string();
                         marcar_revision(store, ahora)?;
@@ -164,32 +195,80 @@ pub async fn revisar_novedades(
                     }
                 };
 
-                // Solo cuenta como revisado tras obtener y examinar su detalle.
-                revisados += 1;
+                if outcome.pagina.procesos.is_empty() {
+                    break;
+                }
 
-                for item in &detalle.items {
-                    if let Some(cpc_item) = &item.codigo_cpc {
-                        if crate::cpc::genera_alerta(&pcpc, cpc_item, &mis_cpcs) {
-                            // Lock breve por inserción; jamás sobre un await.
-                            // El guard se suelta al cerrar el bloque ANTES de
-                            // marcar la revisión (marcar_revision toma su
-                            // propio lock: anidarlo sería autodeadlock).
-                            let resultado_insert = {
-                                let guard = store.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.insert_alert(&resumen.ocid, cpc_item)
-                            };
-                            let insertada = match resultado_insert {
-                                Ok(insertada) => insertada,
-                                Err(e) => {
-                                    // SEC-2: marca best-effort (se ignora su
-                                    // resultado) para acotar la frecuencia de
-                                    // reintento, y propaga el error original.
-                                    let _ = marcar_revision(store, ahora);
-                                    return Err(e);
+                for resumen in &outcome.pagina.procesos {
+                    if !vistos.insert(resumen.ocid.clone()) {
+                        continue;
+                    }
+                    let pcpc = resumen.a_proceso_cpc();
+                    // Ínfima Cuantía/Direct nunca alertan: ni siquiera se pide
+                    // el record (ahorra presupuesto ante el 429).
+                    if pcpc.metodo_es_directo_infima() {
+                        continue;
+                    }
+                    // B1 resumen-primero: si el resumen trae códigos y ninguno
+                    // calza, se descarta SIN pedir el record (cuenta como
+                    // examinado vía resumen). Sin códigos (lo habitual en
+                    // vivo) se pide el record, con tope por corrida.
+                    if !resumen.cpc_codes.is_empty() {
+                        if !resumen_cpc_coincide(resumen, &mis_digitos) {
+                            revisados += 1;
+                            continue;
+                        }
+                    } else {
+                        if fetches_sin_cpc >= TOPE_RECORD_SIN_CPC {
+                            continue;
+                        }
+                        fetches_sin_cpc += 1;
+                    }
+
+                    let detalle = match client.record(&resumen.ocid).await {
+                        Ok(o) => o.detalle,
+                        // Un 404 individual no detiene la corrida: el proceso
+                        // pudo salir del portal entre búsqueda y detalle.
+                        Err(ErrorSercop::HttpStatus(404)) => continue,
+                        Err(e) => {
+                            let detenido_por = codigo_detencion(&e).to_string();
+                            marcar_revision(store, ahora)?;
+                            return Ok(OutcomeRevision {
+                                nuevas,
+                                revisados,
+                                motivo: None,
+                                detenido_por: Some(detenido_por),
+                            });
+                        }
+                    };
+
+                    // Solo cuenta como revisado tras obtener y examinar su detalle.
+                    revisados += 1;
+
+                    for item in &detalle.items {
+                        if let Some(cpc_item) = &item.codigo_cpc {
+                            if crate::cpc::genera_alerta(&pcpc, cpc_item, &mis_cpcs) {
+                                // Lock breve por inserción; jamás sobre un await.
+                                // El guard se suelta al cerrar el bloque ANTES de
+                                // marcar la revisión (marcar_revision toma su
+                                // propio lock: anidarlo sería autodeadlock).
+                                let resultado_insert = {
+                                    let guard = store.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.insert_alert(&resumen.ocid, cpc_item)
+                                };
+                                let insertada = match resultado_insert {
+                                    Ok(insertada) => insertada,
+                                    Err(e) => {
+                                        // SEC-2: marca best-effort (se ignora su
+                                        // resultado) para acotar la frecuencia de
+                                        // reintento, y propaga el error original.
+                                        let _ = marcar_revision(store, ahora);
+                                        return Err(e);
+                                    }
+                                };
+                                if insertada {
+                                    nuevas += 1;
                                 }
-                            };
-                            if insertada {
-                                nuevas += 1;
                             }
                         }
                     }
@@ -554,5 +633,108 @@ mod tests {
         anios.sort();
         anios.dedup();
         assert_eq!(anios, vec!["2025".to_string(), "2026".to_string()]);
+    }
+
+    // --- B1/B2/B3: resumen-primero, dedupe y búsqueda dirigida ------------------
+
+    const SEARCH_CPC_OTRO: &str = r#"{"total":2,"page":1,"pages":1,"data":[{"ocid":"OCID-SIE-1","method":"subasta-inversa","title":"T1","cpc_codes":["999999999"]},{"ocid":"OCID-SIE-2","method":"subasta-inversa","title":"T3","cpc_codes":["888888888"]}]}"#;
+    const SEARCH_DUP: &str = r#"{"total":1,"page":1,"pages":1,"data":[{"ocid":"OCID-SIE-1","method":"subasta-inversa","title":"T1","cpc_codes":["3525011366"]}]}"#;
+
+    async fn montar_search_dirigida(server: &MockServer, termino: &str, cuerpo: &'static str) {
+        Mock::given(method("GET"))
+            .and(path("/search_ocds"))
+            .and(query_param("year", "2026"))
+            .and(query_param("page", "1"))
+            .and(query_param("search", termino))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(cuerpo.to_string(), "application/json"),
+            )
+            .mount(server)
+            .await;
+    }
+
+    #[test]
+    fn normalizacion_cpc_punteado() {
+        assert_eq!(solo_digitos("85330.00.1"), "85330001");
+        let r: ProcesoResumen =
+            serde_json::from_str(r#"{"ocid":"X","cpc_codes":["85330.00.1"]}"#).unwrap();
+        assert!(resumen_cpc_coincide(&r, &["85330".to_string()]));
+        assert!(!resumen_cpc_coincide(&r, &["99999".to_string()]));
+        assert_eq!(
+            termino_dirigido_cpc("3525011366"),
+            Some("35250".to_string())
+        );
+        assert_eq!(termino_dirigido_cpc("35250"), Some("35250".to_string()));
+        assert_eq!(termino_dirigido_cpc("123"), None);
+    }
+
+    #[tokio::test]
+    async fn resumen_sin_match_no_pide_record() {
+        let server = MockServer::start().await;
+        montar_search(&server, "2026", "1", SEARCH_CPC_OTRO).await;
+        let (_dir, arc) = tienda();
+        arc.lock().unwrap().add_cpc("35250").unwrap();
+        let cliente = cliente(&server, arc.clone());
+
+        let out = revisar_novedades(&cliente, &arc, &cfg(1), momento(2026, 6, 15))
+            .await
+            .unwrap();
+
+        assert_eq!(out.nuevas, 0, "{out:?}");
+        // Examinados vía resumen (con códigos, sin match): contados, sin record.
+        assert_eq!(out.revisados, 2, "{out:?}");
+        assert_eq!(ocids_en_record(&server).await.len(), 0);
+        assert!(alertas(&arc).is_empty());
+    }
+
+    #[tokio::test]
+    async fn duplicado_entre_paginas_se_examina_una_vez() {
+        let server = MockServer::start().await;
+        montar_search(&server, "2026", "1", SEARCH_DUP).await;
+        montar_search(&server, "2026", "2", SEARCH_DUP).await;
+        montar_record_ok(&server, "OCID-SIE-1", RECORD_SIE_1).await;
+        let (_dir, arc) = tienda();
+        arc.lock().unwrap().add_cpc("35250").unwrap();
+        let cliente = cliente(&server, arc.clone());
+
+        let out = revisar_novedades(&cliente, &arc, &cfg(2), momento(2026, 6, 15))
+            .await
+            .unwrap();
+
+        assert_eq!(out.nuevas, 1, "{out:?}");
+        assert_eq!(out.revisados, 1, "{out:?}");
+        assert_eq!(
+            ocids_en_record(&server).await,
+            vec!["OCID-SIE-1".to_string()]
+        );
+        assert_eq!(
+            alertas(&arc),
+            vec![("OCID-SIE-1".to_string(), "3525011366".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn busqueda_dirigida_encuentra_lo_que_el_barrido_no() {
+        let server = MockServer::start().await;
+        montar_search_dirigida(&server, "35250", SEARCH_DUP).await;
+        montar_search(&server, "2026", "1", SEARCH_CPC_OTRO).await;
+        montar_record_ok(&server, "OCID-SIE-1", RECORD_SIE_1).await;
+        let (_dir, arc) = tienda();
+        arc.lock().unwrap().add_cpc("35250").unwrap();
+        let cliente = cliente(&server, arc.clone());
+
+        let out = revisar_novedades(&cliente, &arc, &cfg(1), momento(2026, 6, 15))
+            .await
+            .unwrap();
+
+        assert_eq!(out.nuevas, 1, "{out:?}");
+        assert_eq!(
+            alertas(&arc),
+            vec![("OCID-SIE-1".to_string(), "3525011366".to_string())]
+        );
+        assert_eq!(
+            ocids_en_record(&server).await,
+            vec!["OCID-SIE-1".to_string()]
+        );
     }
 }

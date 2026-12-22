@@ -29,9 +29,10 @@ use crate::analisis::{
     AnalisisIA, DestinoAnalisis, DocEntrada, DocumentoCotejo, IaRemotaConfig, InfoIA,
 };
 use crate::sercop::{ErrorSercop, RecordOutcome, SearchOutcome, SearchParams, SercopClient};
+use crate::pac::{BusquedaPacEjecutado, PacEjecutadoRespuesta};
 use crate::soce::{
-    BusquedaInfimaSoce, DocumentoSorce, FichaSoce, InfimaSoce, NecesidadSoce, PreguntaRespuesta,
-    ProductoSoce, VistaPrevia,
+    BusquedaInfimaSoce, BusquedaNecesidadSoce, DocumentoSorce, FichaSoce, InfimaSoce,
+    NecesidadSoce, PreguntaRespuesta, ProductoSoce, VistaPrevia,
 };
 use crate::store::{Alert, Attachment, Favorite, NuevoFavorite, PipelineCard, Store, StoreError};
 
@@ -568,15 +569,15 @@ pub async fn preguntas_respuestas(
 }
 
 /// Busca necesidades de contratación (NIC) en el listado público NCO del
-/// SOCE por descripción del objeto (el frontend exige ≥5 caracteres,
-/// como la página oficial). Descripción vacía ⇒ lista vacía sin red.
-/// No usa el store.
+/// SOCE con criterios combinados (texto/código, empresa, provincia,
+/// cantón, estado) como en el portal. Sin ningún criterio ⇒ lista
+/// vacía sin red. No usa el store.
 #[tauri::command]
 pub async fn buscar_necesidades_soce(
     _state: State<'_, AppState>,
-    descripcion: String,
+    consulta: BusquedaNecesidadSoce,
 ) -> Result<Vec<NecesidadSoce>, CommandError> {
-    crate::soce::buscar_necesidades(&descripcion).await
+    crate::soce::buscar_necesidades(&consulta).await
 }
 
 /// Busca ínfimas cuantía registradas en el buscador público IC del SOCE
@@ -588,6 +589,31 @@ pub async fn buscar_infimas_soce(
     consulta: BusquedaInfimaSoce,
 ) -> Result<Vec<InfimaSoce>, CommandError> {
     crate::soce::buscar_infimas_soce(&consulta).await
+}
+
+/// Busca procesos ejecutados (adjudicados/contratados) de un ente en el
+/// SERCOP y construye el formato PAC ejecutado: partida, CPC, tipo de
+/// compra, régimen, fondo BID, tipo de presupuesto, tipo de producto,
+/// catálogo electrónico, procedimiento, descripción, cantidad, unidad de
+/// medida, costo unitario, valor total y período. Incluye apartado aparte
+/// para Ínfima Cuantía. Filtra por rango de fechas y tipo de procedimiento.
+/// Emite por `on_evento` el avance y los resultados parciales.
+#[tauri::command]
+pub async fn buscar_pac_ejecutado_por_ente(
+    state: State<'_, AppState>,
+    consulta: BusquedaPacEjecutado,
+    on_evento: tauri::ipc::Channel<crate::pac::EventoPac>,
+) -> Result<PacEjecutadoRespuesta, CommandError> {
+    crate::pac::buscar_pac_ejecutado_por_ente(&state.client, &consulta, 10, |ev| {
+        let _ = on_evento.send(ev);
+    })
+    .await
+    .map_err(|_| {
+        CommandError::nuevo(
+            "PAC_ERROR",
+            "No se pudo obtener el PAC ejecutado del SERCOP. Inténtalo de nuevo.",
+        )
+    })
 }
 
 /// URL directa de la ficha del proceso en el portal SOCE, resuelta por
@@ -997,6 +1023,300 @@ pub fn ver_texto_documento(state: State<'_, AppState>, id: String) -> Result<Str
     crate::analisis::leer_texto(&state.app_data, DestinoAnalisis::Analisis, &id)
 }
 
+/// Revisa el perfil de integridad de un documento y devuelve el certificado
+/// (aprobado u observado con lo que falta).
+#[tauri::command]
+pub fn verificar_integridad(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<crate::analisis::CertificadoIntegridad, CommandError> {
+    let texto = crate::analisis::leer_texto(&state.app_data, DestinoAnalisis::Analisis, &id)?;
+    Ok(crate::analisis::revisar_perfil_integridad(&texto))
+}
+
+/// Firma un contenido con un certificado `.p12` (ruta y contraseña elegidas
+/// por el usuario; no se guardan en ningún lado).
+#[tauri::command]
+pub fn firmar_documento_p12(
+    ruta_p12: String,
+    password: String,
+    contenido: String,
+) -> Result<crate::firma::ResultadoFirma, CommandError> {
+    crate::firma::firmar_con_p12(&ruta_p12, &password, &contenido)
+}
+
+/// Verifica una firma contra su certificado (sin validar la cadena).
+#[tauri::command]
+pub fn verificar_firma_p12(
+    contenido: String,
+    firma_base64: String,
+    certificado_base64: String,
+) -> Result<bool, CommandError> {
+    crate::firma::verificar_firma(&contenido, &firma_base64, &certificado_base64)
+}
+
+/// Genera el Perfil de Integridad (modelo LICO-2026-001) prellenado con los
+/// datos del proceso (buscado por código/OCID/NIC en el SERCOP) y del
+/// oferente. Devuelve el texto listo para revisar, guardar y firmar.
+#[tauri::command]
+pub async fn generar_perfil_integridad(
+    state: State<'_, AppState>,
+    codigo: String,
+    oferente: String,
+    ruc: String,
+    calidad: String,
+) -> Result<String, CommandError> {
+    use chrono::Datelike as _;
+
+    let codigo = codigo.trim().to_string();
+    // Busca el proceso por el código indicado en el año actual.
+    let (entidad, objeto, codigo_proceso) = if codigo.is_empty() {
+        (None, None, None)
+    } else {
+        let params = crate::sercop::SearchParams {
+            year: chrono::Utc::now().year().max(0) as u32,
+            page: Some(1),
+            search: Some(codigo.clone()),
+            buyer: None,
+            supplier: None,
+            tipo: None,
+            metodo: None,
+        };
+        match state.client.search(&params).await {
+            Ok(outcome) => match outcome.pagina.procesos.into_iter().next() {
+                Some(p) => {
+                    let detalle = state.client.record(&p.ocid).await.ok().map(|r| r.detalle);
+                    (
+                        detalle
+                            .as_ref()
+                            .and_then(|d| d.entidad.clone())
+                            .or(p.entidad.clone()),
+                        detalle
+                            .as_ref()
+                            .and_then(|d| d.titulo.clone())
+                            .or(p.titulo.clone()),
+                        detalle.as_ref().and_then(|d| d.codigo_proceso.clone()),
+                    )
+                }
+                None => (None, None, None),
+            },
+            Err(_) => (None, None, None),
+        }
+    };
+
+    let entidad = entidad.unwrap_or_else(|| "[ENTIDAD CONTRATANTE]".to_string());
+    let objeto = objeto.unwrap_or_else(|| "[OBJETO DE LA CONTRATACIÓN]".to_string());
+    let codigo_proc = codigo_proceso
+        .or_else(|| if codigo.is_empty() { None } else { Some(codigo.clone()) })
+        .unwrap_or_else(|| "[CÓDIGO DEL PROCEDIMIENTO]".to_string());
+    let oferente = if oferente.trim().is_empty() {
+        "[NOMBRE COMPLETO O RAZÓN SOCIAL]".to_string()
+    } else {
+        oferente.trim().to_string()
+    };
+    let ruc = if ruc.trim().is_empty() {
+        "[RUC]".to_string()
+    } else {
+        ruc.trim().to_string()
+    };
+    let calidad = if calidad.trim().is_empty() {
+        "por mis propios derechos".to_string()
+    } else {
+        calidad.trim().to_string()
+    };
+    let hoy = chrono::Utc::now().format("%Y-%m-%d").to_string();
+
+    Ok(format!(
+        "Licitación de Obra - Versión Modelo LICO-2026-001\n\
+         Entidad contratante: {entidad}\n\
+         Código del procedimiento: {codigo_proc}\n\
+         Objeto de la contratación: {objeto}\n\
+         Oferente: {oferente}\n\
+         Lugar y fecha: [LUGAR], {hoy}\n\n\
+         PERFIL DE INTEGRIDAD\n\n\
+         Yo, {oferente}, {calidad}, portador del RUC Nro. {ruc}, en atención a la convocatoria de {entidad} para la ejecución de {objeto}, código {codigo_proc}, declaro lo siguiente:\n\n\
+         Declaración 1: Conozco la Política Nacional de Integridad Pública y actúo conforme a ella.\n\
+         Declaración 2: No he ofrecido ni entregado dinero ni favores a servidores públicos para obtener esta contratación.\n\
+         Declaración 3: No mantengo conflicto de intereses con quienes califican o evalúan mi oferta.\n\
+         Declaración 4: Toda la información y documentación presentada es verdadera. La falsedad da lugar a rechazo del oferente, adjudicación fallida o incumplimiento, además de acciones administrativas, civiles y penales.\n\n\
+         Me comprometo a denunciar ante la Fiscalía, la SGIP o la máxima autoridad de la entidad cualquier acto de corrupción del que tenga conocimiento.\n\n\
+         Firma electrónica (FirmaEC): [FIRMA ELECTRÓNICA DEL OFERENTE]\n\
+         Nombre: {oferente}\n\
+         C.C./RUC: {ruc}\n\
+         Lugar y fecha: [LUGAR], {hoy}\n"
+    ))
+}
+/// Consulta los datos públicos del SRI de un proveedor por RUC (servicio de
+/// ecuadorabierto.com sobre la consulta pública del SRI). Devuelve el JSON.
+#[tauri::command]
+pub async fn consultar_proveedor_sri(ruc: String) -> Result<serde_json::Value, CommandError> {
+    let ruc = ruc.trim();
+    if ruc.len() != 13 || !ruc.chars().all(|c| c.is_ascii_digit()) {
+        return Err(CommandError::nuevo(
+            "INVALID_RUC",
+            "El RUC debe tener 13 dígitos.",
+        ));
+    }
+    let cliente = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent("COMPRASPUBLICASEC")
+        .build()
+        .map_err(|_| CommandError::nuevo("RED", "No se pudo preparar la consulta."))?;
+    let url = format!("https://ecuadorabierto.com/api/sri/taxpayers/{ruc}");
+    let respuesta = cliente
+        .get(&url)
+        .send()
+        .await
+        .map_err(|_| CommandError::nuevo("RED", "No se pudo consultar el SRI. Revisa tu conexión."))?;
+    if !respuesta.status().is_success() {
+        return Err(CommandError::nuevo(
+            "SRI",
+            "El SRI no devolvió datos para ese RUC.",
+        ));
+    }
+    let cuerpo = respuesta
+        .text()
+        .await
+        .map_err(|_| CommandError::nuevo("SRI", "Respuesta inválida del SRI."))?;
+    serde_json::from_str(&cuerpo)
+        .map_err(|_| CommandError::nuevo("SRI", "Respuesta inválida del SRI."))
+}
+
+/// Guarda texto (p. ej. el certificado firmado) en la ruta elegida.
+#[tauri::command]
+pub fn guardar_texto_archivo(ruta: String, contenido: String) -> Result<(), CommandError> {
+    std::fs::write(&ruta, contenido).map_err(|_| {
+        CommandError::nuevo(
+            "LOCAL_ERROR",
+            "No se pudo guardar el archivo en la ruta elegida.",
+        )
+    })
+}
+
+/// Desempaqueta un documento `.ushay` de revisión: cada entrada interna
+/// (xml/docx con texto) se registra como documento independiente,
+/// previsualizable y analizable por separado. Devuelve las entradas nuevas.
+#[tauri::command]
+pub fn desempaquetar_ushay(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<Vec<DocEntrada>, CommandError> {
+    crate::analisis::desempaquetar_ushay(&state.app_data, DestinoAnalisis::Analisis, &ids)
+}
+
+/// Desempaqueta un `.ushay` de una ruta local a textos temporales y devuelve
+/// sus rutas (para cotejarlos como documentos de referencia).
+#[tauri::command]
+pub fn desempaquetar_ushay_rutas(
+    state: State<'_, AppState>,
+    ruta: String,
+) -> Result<Vec<crate::analisis::DocumentoUshay>, CommandError> {
+    crate::analisis::desempaquetar_ushay_rutas(&state.app_data, std::path::Path::new(&ruta))
+}
+
+/// Abre una consulta nueva al Catálogo Electrónico y devuelve el CAPTCHA
+/// (imagen base64) que resuelve la persona usuaria. No usa el store.
+#[tauri::command]
+pub async fn iniciar_captcha_catalogo() -> Result<crate::catalogo::CaptchaCe, CommandError> {
+    crate::catalogo::iniciar_captcha().await
+}
+
+/// Envía una búsqueda de órdenes de catálogo con el texto del CAPTCHA que
+/// escribió la persona y devuelve las órdenes del período.
+#[tauri::command]
+pub async fn buscar_ordenes_catalogo(
+    token: String,
+    captcha: String,
+    consulta: crate::catalogo::BusquedaOrdenesCe,
+) -> Result<Vec<crate::catalogo::OrdenCompraCe>, CommandError> {
+    crate::catalogo::buscar_ordenes_ce(&token, &captcha, &consulta).await
+}
+
+/// Tipos de documento del expediente que faltan entre los nombres dados
+/// (p. ej. los internos de un USHAY desempaquetado), según la misma lista
+/// que el checklist determinista del análisis.
+#[tauri::command]
+pub async fn checklist_ushay(nombres: Vec<String>) -> Result<Vec<String>, CommandError> {
+    Ok(crate::analisis::checklist_ushay_faltantes(&nombres))
+}
+
+/// Lista el contenido de un archivo comprimido (RAR/ZIP/USHAY) descargado
+/// del SOCE por sus URLs oficiales; si son varias, se unen en orden (partes).
+#[tauri::command]
+pub async fn explorar_archivo(
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+) -> Result<Vec<crate::explorador::EntradaArchivo>, CommandError> {
+    let mut partes: Vec<Vec<u8>> = Vec::new();
+    for url in &urls {
+        partes.push(crate::soce::descargar_bytes(url).await?);
+    }
+    // RAR multiparte: los volúmenes no se concatenan; se parsea cada uno.
+    if partes.len() > 1 && crate::explorador::es_rar(&partes[0]) {
+        return crate::explorador::listar_entradas_volumenes(&partes);
+    }
+    let bytes = crate::analisis::unir_partes(&partes);
+    crate::explorador::listar_entradas(&state.app_data, &bytes)
+}
+
+/// Extrae UNA entrada del archivo comprimido (uniendo sus partes) y la
+/// prepara para la vista previa: PDF e imágenes renderizables, el resto texto.
+#[tauri::command]
+pub async fn extraer_entrada_archivo(
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+    nombre: String,
+) -> Result<crate::explorador::EntradaExtraida, CommandError> {
+    let mut partes: Vec<Vec<u8>> = Vec::new();
+    for url in &urls {
+        partes.push(crate::soce::descargar_bytes(url).await?);
+    }
+    let datos = if partes.len() > 1 && crate::explorador::es_rar(&partes[0]) {
+        crate::explorador::extraer_entrada_volumenes(&state.app_data, &partes, &nombre)?
+    } else {
+        let bytes = crate::analisis::unir_partes(&partes);
+        crate::explorador::extraer_entrada(&state.app_data, &bytes, &nombre)?
+    };
+    Ok(crate::explorador::preparar_entrada(&nombre, &datos))
+}
+
+/// Documentos anexos de una necesidad de contratación (NIC/NC) por su URL
+/// pública de detalle del SOCE.
+#[tauri::command]
+pub async fn documentos_necesidad(url: String) -> Result<Vec<DocumentoSorce>, CommandError> {
+    crate::soce::documentos_necesidad(&url).await
+}
+
+/// Descarga un documento oficial del SOCE y lo guarda en la ruta elegida.
+/// Si la extensión del destino no coincide con el tipo real (el SERCOP
+/// entrega nombres numéricos, p. ej. `8973862.rar`), se corrige. Devuelve
+/// la ruta final del archivo guardado.
+#[tauri::command]
+pub async fn guardar_documento_soce(
+    url: String,
+    ruta_destino: String,
+) -> Result<String, CommandError> {
+    let bytes = crate::soce::descargar_bytes(&url).await?;
+    let mut destino = std::path::PathBuf::from(&ruta_destino);
+    if let Some(ext) = crate::explorador::extension_detectada(&bytes) {
+        let actual = destino
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if actual != ext {
+            destino.set_extension(ext);
+        }
+    }
+    std::fs::write(&destino, &bytes).map_err(|_| {
+        CommandError::nuevo(
+            "LOCAL_ERROR",
+            "No se pudo guardar el archivo en la ruta elegida.",
+        )
+    })?;
+    Ok(destino.to_string_lossy().into_owned())
+}
+
 /// Agrega documentos normativos a la base legal local opcional.
 #[tauri::command]
 pub fn agregar_documentos_legales(
@@ -1025,6 +1345,15 @@ pub fn eliminar_documento_legal(
     id: String,
 ) -> Result<(), CommandError> {
     crate::analisis::eliminar(&state.app_data, DestinoAnalisis::Legal, &id)
+}
+
+/// Devuelve el texto extraído de un documento de la base legal (acotado).
+#[tauri::command]
+pub fn ver_texto_documento_legal(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, CommandError> {
+    crate::analisis::leer_texto(&state.app_data, DestinoAnalisis::Legal, &id)
 }
 
 /// Detecta Ollama en loopback (nunca es `Err`: sin IA se informa en el

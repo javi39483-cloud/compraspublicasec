@@ -17,6 +17,20 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# Usada en builds de producción para servir la interfaz integrada
+# (custom protocol) en vez del servidor de desarrollo. NO QUITAR.
+custom-protocol = ["tauri/custom-protocol"]
+# Servidor HTTP local para la versión web (bin `servidor_web`).
+servidor-web = ["dep:axum", "dep:tower-http"]
+
+# Bin opcional: servidor HTTP para usar la interfaz en el navegador.
+# Se compila con `cargo run --features servidor-web --bin servidor_web`.
+[[bin]]
+name = "servidor_web"
+path = "src/bin/servidor_web.rs"
+required-features = ["servidor-web"]
+
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6"
@@ -31,12 +45,25 @@ tauri-plugin-notification = "2"
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+base64 = "0.22"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-sha2 = "0.10"
+sha2 = { version = "0.10", features = ["oid"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "net", "macros", "rt-multi-thread"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rars = { version = "0.13", default-features = false }
 pdf-extract = "0.12.1"
 calamine = "0.40.0"
+# Contenedor OLE de los .doc (Word 97-2003) - comparte versión con calamine.
+cfb = "0.17"
+# Firma electrónica con certificado PKCS#12 (.p12), Rust puro (también Android).
+keystore-pkcs12 = "1.0"
+keystore-core = "1.0"
+x509-cert = "0.2"
+rsa = "0.9"
+# Solo para el bin `servidor_web` (feature servidor-web).
+axum = { version = "0.8", optional = true }
+tower-http = { version = "0.6", features = ["cors"], optional = true }
 
 # Escritorio únicamente: en Android el proceso es único por diseño del SO
 # y el crate no se necesita (su registro está gateado en lib.rs).

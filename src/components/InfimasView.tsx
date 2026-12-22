@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   aCommandError,
   abrirEnlace,
   buscarInfimasSoce,
   buscarNecesidadesSoce,
+  documentosNecesidad,
+  elegirRutaGuardadoDocumento,
+  guardarDocumentoSoce,
   listFavorites,
   toggleFavorite,
   URL_SOCE_IC,
@@ -19,12 +22,15 @@ import {
 } from "../lib/format";
 import { cantonesDeProvincia, PROVINCIAS_EC } from "../lib/geoEcuador";
 import {
+  construirConsultaNic,
   esTerminoCpc,
   filtrarNecesidades,
+  hayCriterioNic,
   normalizarClave,
 } from "../lib/searchFilters";
 import type {
   CommandError,
+  DocumentoSorce,
   Favorite,
   InfimaSoce,
   NecesidadSoce,
@@ -33,6 +39,11 @@ import type {
 import { CLASE_BOTON_PRIMARIO, CLASE_BOTON_SECUNDARIO } from "./clases";
 import { ContractDetail } from "./ContractDetail";
 import { StateBanner } from "./StateBanner";
+import {
+  VistaPreviaDocumento,
+  type DocumentoPrevisualizable,
+} from "./VistaPreviaDocumento";
+import { useTauriCommand } from "../lib/useTauriCommand";
 
 type Modo = "todos" | "favoritos";
 
@@ -91,6 +102,7 @@ interface InfimasViewProps {
 export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
   const [modo, setModo] = useState<Modo>("todos");
   const [segmento, setSegmento] = useState<SegmentoInfimas>("nic");
+  const { ejecutar } = useTauriCommand();
 
   // Filtros cliente NIC (dataset completo de provincias/cantones).
   const [provincia, setProvincia] = useState("");
@@ -106,7 +118,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
   );
   const [cargandoNic, setCargandoNic] = useState(false);
   const [errorNic, setErrorNic] = useState<CommandError | null>(null);
-  const nicSeqRef = useRef(0);
+  const [rucNicDetectado, setRucNicDetectado] = useState<string | null>(null);
 
   // Búsqueda IC (SOCE): palabra clave primaria + CPC/factura/entidad/fechas.
   const [palabraClaveIc, setPalabraClaveIc] = useState("");
@@ -119,25 +131,30 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
   const [resultadosIc, setResultadosIc] = useState<InfimaSoce[] | null>(null);
   const [cargandoIc, setCargandoIc] = useState(false);
   const [errorIc, setErrorIc] = useState<CommandError | null>(null);
-  const icSeqRef = useRef(0);
+  const [infimaSel, setInfimaSel] = useState<InfimaSoce | null>(null);
+  // Documentos anexos de las necesidades NIC/NC, por código (bajo demanda).
+  const [docsNic, setDocsNic] = useState<Record<string, DocumentoSorce[]>>(
+    {},
+  );
+  const [docsNicCargando, setDocsNicCargando] = useState<string | null>(null);
+  const [docPreview, setDocPreview] =
+    useState<DocumentoPrevisualizable | null>(null);
+  const [guardandoDoc, setGuardandoDoc] = useState<string | null>(null);
+  const [avisoDocs, setAvisoDocs] = useState<string | null>(null);
+  const [alternando, setAlternando] = useState<string | null>(null);
 
   // Favoritos locales (sin cuenta ni red).
   const [favoritos, setFavoritos] = useState<Favorite[]>([]);
   const [errorFav, setErrorFav] = useState<CommandError | null>(null);
-  const [alternando, setAlternando] = useState<string | null>(null);
-  const favSeqRef = useRef(0);
 
   const [seleccionado, setSeleccionado] = useState<ProcesoResumen | null>(
     null,
   );
 
   async function cargarFavoritos(): Promise<void> {
-    const seq = ++favSeqRef.current;
     try {
-      const lista = await listFavorites();
-      if (seq !== favSeqRef.current) return;
-      setFavoritos(lista);
-      setErrorFav(null);
+      const lista = await ejecutar(listFavorites());
+      if (lista !== null) setFavoritos(lista);
     } catch (e) {
       setErrorFav(
         aCommandError(e, "No se pudieron cargar tus favoritos. Inténtalo de nuevo."),
@@ -172,25 +189,55 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
     }
   }
 
-  /** Búsqueda NIC en el SOCE: cualquier palabra (código `NIC-…` parcial o texto). */
+  /** Búsqueda NIC en el SOCE con criterios combinados: texto, entidad, provincia, cantón y estado.
+   * Si se busca por empresa y no se indicó RUC, se detecta del código NIC del
+   * resultado y se completa con TODO lo del ente (prefijo `NIC-<RUC>-`). */
   async function buscarNic(): Promise<void> {
-    const descripcion = descNic.trim();
-    if (descripcion.length < 1 || cargandoNic) return;
-    const seq = ++nicSeqRef.current;
-    setCargandoNic(true);
-    setErrorNic(null);
+    const consulta = construirConsultaNic({
+      texto: descNic,
+      entidad: entidadNic,
+      provincia,
+      canton,
+      estado: estadoNic,
+    });
+    if (consulta === null || cargandoNic) return;
+    setRucNicDetectado(null);
     try {
-      const filas = await buscarNecesidadesSoce(descripcion);
-      if (seq !== nicSeqRef.current) return;
+      const resultado = await ejecutar(buscarNecesidadesSoce(consulta));
+      if (resultado === null) return;
+      let filas = resultado;
+      const esCodigo = (consulta.texto ?? "")
+        .trim()
+        .toUpperCase()
+        .startsWith("NIC-");
+      if (consulta.entidad !== null && !esCodigo) {
+        const ruc = filas
+          .map((f) => /^NIC-(\d{13})-/.exec(f.codigo)?.[1])
+          .find((r) => r !== undefined);
+        if (ruc !== undefined) {
+          setRucNicDetectado(ruc);
+          const porRuc = await ejecutar(
+            buscarNecesidadesSoce({
+              texto: `NIC-${ruc}-`,
+              entidad: null,
+              provincia: null,
+              canton: null,
+              estado: null,
+            }),
+          );
+          if (porRuc !== null) {
+            const vistos = new Set(filas.map((f) => f.codigo));
+            filas = [...filas, ...porRuc.filter((f) => !vistos.has(f.codigo))];
+          }
+        }
+      }
       setResultadosNic(filas);
     } catch (e) {
-      if (seq !== nicSeqRef.current) return;
-      setResultadosNic(null);
       setErrorNic(
         aCommandError(e, "No se pudo buscar en el SOCE. Inténtalo de nuevo."),
       );
     } finally {
-      if (seq === nicSeqRef.current) setCargandoNic(false);
+      setCargandoNic(false);
     }
   }
 
@@ -234,21 +281,62 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
       return;
     }
     if (cargandoIc) return;
-    const seq = ++icSeqRef.current;
-    setCargandoIc(true);
-    setErrorIc(null);
+    setInfimaSel(null);
     try {
-      const filas = await buscarInfimasSoce(consulta);
-      if (seq !== icSeqRef.current) return;
-      setResultadosIc(filas);
+      const resultado = await ejecutar(buscarInfimasSoce(consulta));
+      if (resultado !== null) setResultadosIc(resultado);
     } catch (e) {
-      if (seq !== icSeqRef.current) return;
-      setResultadosIc(null);
       setErrorIc(
         aCommandError(e, "No se pudo buscar en el SOCE. Inténtalo de nuevo."),
       );
     } finally {
-      if (seq === icSeqRef.current) setCargandoIc(false);
+      setCargandoIc(false);
+    }
+  }
+
+  /** Documentos anexos de una necesidad NIC/NC (se cargan bajo demanda). */
+  async function cargarDocsNic(n: NecesidadSoce): Promise<void> {
+    if (n.url_detalle === null || docsNicCargando !== null) return;
+    setDocsNicCargando(n.codigo);
+    setAvisoDocs(null);
+    try {
+      const docs = await documentosNecesidad(n.url_detalle);
+      setDocsNic((prev) => ({ ...prev, [n.codigo]: docs }));
+    } catch (e) {
+      setErrorNic(
+        aCommandError(
+          e,
+          "No se pudieron cargar los documentos de esta necesidad.",
+        ),
+      );
+    } finally {
+      setDocsNicCargando(null);
+    }
+  }
+
+  /** Guarda un anexo con nombre localizable: código NIC + nombre del portal. */
+  async function guardarDocNic(
+    n: NecesidadSoce,
+    d: DocumentoSorce,
+  ): Promise<void> {
+    if (guardandoDoc !== null) return;
+    const limpio = (t: string) =>
+      t
+        .replace(/[\\/:*?"<>|]+/g, "-")
+        .replace(/\s+/g, " ")
+        .trim();
+    const sugerido = `${limpio(n.codigo)} - ${limpio(d.nombre)}`;
+    try {
+      const destino = await elegirRutaGuardadoDocumento(sugerido);
+      if (destino === null) return; // Cancelado en el selector.
+      setGuardandoDoc(d.url);
+      setAvisoDocs(null);
+      const rutaFinal = await guardarDocumentoSoce(d.url, destino);
+      setAvisoDocs(`Guardado en: ${rutaFinal}`);
+    } catch (e) {
+      setErrorNic(aCommandError(e, "No se pudo guardar el documento."));
+    } finally {
+      setGuardandoDoc(null);
     }
   }
 
@@ -261,18 +349,16 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
 
   async function alternarFavorito(p: ProcesoResumen): Promise<void> {
     if (alternando !== null) return;
-    setAlternando(p.ocid);
-    setErrorFav(null);
     try {
-      const guardado = await toggleFavorite({
+      const guardado = await ejecutar(toggleFavorite({
         ocid: p.ocid,
         titulo: p.titulo,
         entidad: p.entidad,
         montoUsd: p.monto_usd,
         fecha: p.fecha,
         tipoProceso: p.tipo_proceso ?? etiquetaTipoProceso(p),
-      });
-      await cargarFavoritos();
+      }));
+      if (guardado !== null) await cargarFavoritos();
       if (!guardado && seleccionado?.ocid === p.ocid) {
         setSeleccionado(null);
       }
@@ -285,6 +371,13 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
     }
   }
 
+  const consultaNicActual = construirConsultaNic({
+    texto: descNic,
+    entidad: entidadNic,
+    provincia,
+    canton,
+    estado: estadoNic,
+  });
   const nicFiltradas = filtrarNecesidades(resultadosNic ?? [], {
     termino: descNic,
     provincia,
@@ -293,12 +386,17 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
     estado: estadoNic,
   });
   const estadosNic = [
-    ...new Set(
-      (resultadosNic ?? [])
+    ...new Set([
+      // Estados reales del listado NCO del SOCE (el portal los ofrece así).
+      "En Curso",
+      "Borrador",
+      "Inicial",
+      "Finalizada",
+      ...(resultadosNic ?? [])
         .map((n) => n.estado?.trim() ?? "")
         .filter((e) => e !== ""),
-    ),
-  ].sort((a, b) => a.localeCompare(b, "es"));
+    ]),
+  ];
   const icFiltradas = (resultadosIc ?? []).filter((f) => {
     const clave = normalizarClave(palabraClaveIc);
     if (clave === "") return true;
@@ -520,13 +618,15 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                         className={claseInput}
                       />
                       <p className="mt-1 text-xs text-slate-500">
-                        Escribe cualquier palabra del código, la descripción,
-                        la entidad o el lugar.
+                        Combina criterios como en el portal: palabra clave,
+                        empresa, provincia/cantón o estado.
                       </p>
                     </div>
                     <button
                       type="submit"
-                      disabled={cargandoNic || descNic.trim().length < 1}
+                      disabled={
+                        cargandoNic || !hayCriterioNic(consultaNicActual)
+                      }
                       className={CLASE_BOTON_PRIMARIO}
                     >
                       {cargandoNic ? "Buscando…" : "Buscar"}
@@ -536,13 +636,13 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                 <div className="mt-3 grid max-w-3xl grid-cols-2 gap-3 lg:grid-cols-4">
                   <div>
                     <label htmlFor="nic-entidad" className={claseEtiqueta}>
-                      Entidad (sobre lo cargado)
+                      Entidad o empresa
                     </label>
                     <input
                       id="nic-entidad"
                       type="text"
                       maxLength={200}
-                      placeholder="Filtrar por entidad…"
+                      placeholder="Escribe la empresa o entidad…"
                       value={entidadNic}
                       disabled={cargandoNic}
                       onChange={(e) => setEntidadNic(e.currentTarget.value)}
@@ -632,10 +732,16 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                     nicFiltradas.length === 0 ? (
                       <StateBanner
                         tipo="info"
-                        mensaje="Sin resultados para esa búsqueda en el SOCE. Prueba con otra palabra o quita los filtros de entidad, provincia, cantón o estado. Si buscas una compra ya realizada con factura, usa la pestaña Ínfima cuantía (IC)."
+                        mensaje="Sin resultados para esa búsqueda en el SOCE. Prueba con otra palabra o quita los filtros de entidad, provincia, cantón o estado. Si buscas una compra ya realizada con factura, usa la pestaña Ínfima cuantía (IC). Prueba con menos criterios o revisa la ortografía de la empresa."
                       />
                     ) : (
                       <>
+                        {rucNicDetectado !== null ? (
+                          <p className="text-xs text-emerald-800">
+                            RUC detectado: {rucNicDetectado} · se completó la
+                            búsqueda con todos los procesos del ente.
+                          </p>
+                        ) : null}
                         <p className="text-sm text-slate-600">
                           {nicFiltradas.length} necesidades en esta búsqueda
                         </p>
@@ -704,18 +810,109 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                                   </p>
                                 ) : null}
                               </dl>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void abrirPaginaSoce(
-                                    n.url_detalle ?? URL_SOCE_NCO,
-                                    setErrorNic,
-                                  )
-                                }
-                                className={`${CLASE_BOTON_SECUNDARIO} mt-3`}
-                              >
-                                Ver en SOCE
-                              </button>
+                              <div className="mt-3 flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    void abrirPaginaSoce(
+                                      n.url_detalle ?? URL_SOCE_NCO,
+                                      setErrorNic,
+                                    )
+                                  }
+                                  className={CLASE_BOTON_SECUNDARIO}
+                                >
+                                  Ver en SOCE
+                                </button>
+                                {n.url_detalle !== null ? (
+                                  <button
+                                    type="button"
+                                    disabled={docsNicCargando === n.codigo}
+                                    onClick={() => void cargarDocsNic(n)}
+                                    className={CLASE_BOTON_SECUNDARIO}
+                                  >
+                                    {docsNicCargando === n.codigo
+                                      ? "Cargando documentos…"
+                                      : "Documentos"}
+                                  </button>
+                                ) : null}
+                              </div>
+                              {avisoDocs !== null ? (
+                                <p className="mt-2 text-xs text-emerald-800">
+                                  {avisoDocs}
+                                </p>
+                              ) : null}
+                              {docsNic[n.codigo] !== undefined ? (
+                                docsNic[n.codigo].length === 0 ? (
+                                  <p className="mt-2 text-xs text-slate-500">
+                                    El SOCE no lista documentos anexos para
+                                    esta necesidad.
+                                  </p>
+                                ) : (
+                                  <ul className="mt-2 flex flex-col gap-2">
+                                    {docsNic[n.codigo].map((d, k) => (
+                                      <li
+                                        key={`${k}-${d.url}`}
+                                        className="rounded-md border border-slate-200 bg-slate-50 p-2"
+                                      >
+                                        <p className="text-xs font-medium text-slate-800">
+                                          {d.nombre}
+                                        </p>
+                                        <p className="text-xs text-slate-500">
+                                          {[
+                                            d.categoria,
+                                            d.fecha !== null
+                                              ? formatearFecha(d.fecha)
+                                              : null,
+                                          ]
+                                            .filter(
+                                              (v) => v !== null && v !== "",
+                                            )
+                                            .join(" · ")}
+                                        </p>
+                                        <div className="mt-1 flex flex-wrap gap-2">
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setDocPreview({
+                                                nombre: `${n.codigo} - ${d.nombre}`,
+                                                categoria: d.categoria,
+                                                url: d.url,
+                                              })
+                                            }
+                                            className="text-xs font-medium text-emerald-800 hover:underline"
+                                          >
+                                            Previsualizar
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={guardandoDoc === d.url}
+                                            onClick={() =>
+                                              void guardarDocNic(n, d)
+                                            }
+                                            className="text-xs font-medium text-emerald-800 hover:underline disabled:opacity-50"
+                                          >
+                                            {guardandoDoc === d.url
+                                              ? "Guardando…"
+                                              : "Guardar…"}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              void abrirPaginaSoce(
+                                                d.url,
+                                                setErrorNic,
+                                              )
+                                            }
+                                            className="text-xs font-medium text-emerald-800 hover:underline"
+                                          >
+                                            Abrir
+                                          </button>
+                                        </div>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                )
+                              ) : null}
                             </article>
                           );
                         })}
@@ -869,6 +1066,13 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                       «VEHÍCULOS».
                     </p>
                   </div>
+                  {entidadIc.trim() !== "" ? (
+                    <p className="mt-2 text-xs text-amber-800">
+                      Aviso: el listado público IC del SOCE no filtra por
+                      entidad; si escribes una, los resultados siguen siendo
+                      del listado general. Ubica tu compra por factura o CPC.
+                    </p>
+                  ) : null}
                 </form>
                 <div className="mt-4 flex flex-col gap-3">
                   {cargandoIc ? (
@@ -900,77 +1104,213 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
                           no aparece, refina con más palabras, factura, CPC
                           o fechas más cortas.
                         </p>
-                        {icFiltradas.map((f, i) => (
-                          <article
-                            key={`${f.numero_factura ?? "factura"}-${i}`}
-                            className="rounded-lg border border-slate-200 bg-white p-4"
-                          >
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-sm font-medium text-slate-900">
-                                {f.objeto_compra ?? "—"}
-                              </span>
-                              {f.tipo_compra !== null &&
-                              f.tipo_compra !== "" ? (
-                                <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900">
-                                  {f.tipo_compra}
-                                </span>
-                              ) : null}
-                            </div>
-                            <dl className="mt-2 flex flex-col gap-1 text-sm text-slate-700">
-                              {f.cpc !== null && f.cpc !== "" ? (
-                                <p>
-                                  CPC {f.cpc}
-                                  {f.descripcion_cpc !== null &&
-                                  f.descripcion_cpc !== ""
-                                    ? ` — ${f.descripcion_cpc}`
-                                    : ""}
-                                </p>
-                              ) : null}
-                              {f.numero_factura !== null &&
-                              f.numero_factura !== "" ? (
-                                <p>Factura: {f.numero_factura}</p>
-                              ) : null}
-                              {f.razon_social !== null &&
-                              f.razon_social !== "" ? (
-                                <p>Proveedor: {f.razon_social}</p>
-                              ) : null}
-                              {f.valor !== null ? (
-                                <p>
-                                  {f.cantidad === null
-                                    ? "—"
-                                    : f.cantidad.toLocaleString("en-US")}{" "}
-                                  × {formatearUSD(f.costo_unitario)} ={" "}
-                                  {formatearUSD(f.valor)}
-                                </p>
-                              ) : null}
-                              {f.fecha_factura !== null &&
-                              f.fecha_factura !== "" ? (
-                                <p>Fecha: {formatearFecha(f.fecha_factura)}</p>
-                              ) : null}
-                              {f.justificativo !== null &&
-                              f.justificativo !== "" ? (
-                                <p className="text-xs text-slate-500">
-                                  Justificativo: {f.justificativo}
-                                </p>
-                              ) : null}
-                              {f.responsable !== null &&
-                              f.responsable !== "" ? (
-                                <p className="text-xs text-slate-500">
-                                  Responsable: {f.responsable}
-                                </p>
-                              ) : null}
-                            </dl>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void abrirPaginaSoce(URL_SOCE_IC, setErrorIc)
-                              }
-                              className={`${CLASE_BOTON_SECUNDARIO} mt-3`}
-                            >
-                              Ver en SOCE
-                            </button>
-                          </article>
-                        ))}
+                        <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+                          <div className="flex min-w-0 flex-1 flex-col gap-3">
+                            {icFiltradas.map((f, i) => (
+                              <article
+                                key={`${f.numero_factura ?? "factura"}-${i}`}
+                                onClick={() => setInfimaSel(f)}
+                                className={`cursor-pointer rounded-lg border p-4 ${
+                                  infimaSel === f
+                                    ? "border-emerald-300 bg-emerald-50"
+                                    : "border-slate-200 bg-white"
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="text-sm font-medium text-slate-900">
+                                    {f.objeto_compra ?? "—"}
+                                  </span>
+                                  {f.tipo_compra !== null &&
+                                  f.tipo_compra !== "" ? (
+                                    <span className="rounded-full bg-amber-100 px-2.5 py-1 text-xs font-medium text-amber-900">
+                                      {f.tipo_compra}
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <dl className="mt-2 flex flex-col gap-1 text-sm text-slate-700">
+                                  {f.cpc !== null && f.cpc !== "" ? (
+                                    <p>
+                                      CPC {f.cpc}
+                                      {f.descripcion_cpc !== null &&
+                                      f.descripcion_cpc !== ""
+                                        ? ` — ${f.descripcion_cpc}`
+                                        : ""}
+                                    </p>
+                                  ) : null}
+                                  {f.numero_factura !== null &&
+                                  f.numero_factura !== "" ? (
+                                    <p>Factura: {f.numero_factura}</p>
+                                  ) : null}
+                                  {f.razon_social !== null &&
+                                  f.razon_social !== "" ? (
+                                    <p>Proveedor: {f.razon_social}</p>
+                                  ) : null}
+                                  {f.valor !== null ? (
+                                    <p>
+                                      {f.cantidad === null
+                                        ? "—"
+                                        : f.cantidad.toLocaleString("en-US")}{" "}
+                                      × {formatearUSD(f.costo_unitario)} ={" "}
+                                      {formatearUSD(f.valor)}
+                                    </p>
+                                  ) : null}
+                                  {f.fecha_factura !== null &&
+                                  f.fecha_factura !== "" ? (
+                                    <p>
+                                      Fecha: {formatearFecha(f.fecha_factura)}
+                                    </p>
+                                  ) : null}
+                                </dl>
+                                <div className="mt-3 flex flex-wrap gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setInfimaSel(f);
+                                    }}
+                                    className={CLASE_BOTON_SECUNDARIO}
+                                  >
+                                    Ver resumen
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void abrirPaginaSoce(
+                                        URL_SOCE_IC,
+                                        setErrorIc,
+                                      );
+                                    }}
+                                    className={CLASE_BOTON_SECUNDARIO}
+                                  >
+                                    Ver en SOCE
+                                  </button>
+                                </div>
+                              </article>
+                            ))}
+                          </div>
+                          {infimaSel !== null ? (
+                            <aside className="shrink-0 rounded-lg border border-emerald-200 bg-white p-4 shadow-sm lg:sticky lg:top-2 lg:w-96">
+                              <div className="flex items-start justify-between gap-2">
+                                <h4 className="text-sm font-semibold text-slate-900">
+                                  Resumen de la ínfima
+                                </h4>
+                                <button
+                                  type="button"
+                                  onClick={() => setInfimaSel(null)}
+                                  className="text-xs text-slate-500 hover:underline"
+                                >
+                                  Cerrar
+                                </button>
+                              </div>
+                              <p className="mt-2 text-sm font-medium text-slate-800">
+                                {infimaSel.objeto_compra ??
+                                  "Sin objeto registrado"}
+                              </p>
+                              <dl className="mt-3 flex flex-col gap-1.5 text-sm text-slate-700">
+                                <div>
+                                  <dt className="inline text-xs font-medium tracking-wide text-slate-500 uppercase">
+                                    Factura:{" "}
+                                  </dt>
+                                  <dd className="inline">
+                                    {infimaSel.numero_factura ?? "—"}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-xs font-medium tracking-wide text-slate-500 uppercase">
+                                    Fecha factura:{" "}
+                                  </dt>
+                                  <dd className="inline">
+                                    {formatearFecha(infimaSel.fecha_factura)}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-xs font-medium tracking-wide text-slate-500 uppercase">
+                                    Rango consultado:{" "}
+                                  </dt>
+                                  <dd className="inline">
+                                    {desdeIc !== "" || hastaIc !== ""
+                                      ? `${desdeIc || "inicio"} a ${hastaIc || "hoy"}`
+                                      : "últimos 2 años"}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-xs font-medium tracking-wide text-slate-500 uppercase">
+                                    CPC:{" "}
+                                  </dt>
+                                  <dd className="inline">
+                                    {infimaSel.cpc ?? "—"}
+                                    {infimaSel.descripcion_cpc !== null &&
+                                    infimaSel.descripcion_cpc !== ""
+                                      ? ` — ${infimaSel.descripcion_cpc}`
+                                      : ""}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-xs font-medium tracking-wide text-slate-500 uppercase">
+                                    Proveedor:{" "}
+                                  </dt>
+                                  <dd className="inline">
+                                    {infimaSel.razon_social ?? "—"}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-xs font-medium tracking-wide text-slate-500 uppercase">
+                                    Cantidad × costo:{" "}
+                                  </dt>
+                                  <dd className="inline">
+                                    {infimaSel.cantidad === null
+                                      ? "—"
+                                      : infimaSel.cantidad.toLocaleString(
+                                          "en-US",
+                                        )}{" "}
+                                    × {formatearUSD(infimaSel.costo_unitario)}{" "}
+                                    = {formatearUSD(infimaSel.valor)}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-xs font-medium tracking-wide text-slate-500 uppercase">
+                                    Tipo de compra:{" "}
+                                  </dt>
+                                  <dd className="inline">
+                                    {infimaSel.tipo_compra ?? "—"}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-xs font-medium tracking-wide text-slate-500 uppercase">
+                                    Justificativo:{" "}
+                                  </dt>
+                                  <dd className="inline">
+                                    {infimaSel.justificativo ?? "—"}
+                                  </dd>
+                                </div>
+                                <div>
+                                  <dt className="inline text-xs font-medium tracking-wide text-slate-500 uppercase">
+                                    Responsable:{" "}
+                                  </dt>
+                                  <dd className="inline">
+                                    {infimaSel.responsable ?? "—"}
+                                  </dd>
+                                </div>
+                              </dl>
+                              <p className="mt-3 text-xs text-slate-500">
+                                El portal público del SOCE no publica los
+                                documentos adjuntos de la ínfima ni el código
+                                del proceso o el RUC del ente contratante:
+                                consúltalos con «Ver en SOCE».
+                              </p>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void abrirPaginaSoce(URL_SOCE_IC, setErrorIc)
+                                }
+                                className={`${CLASE_BOTON_SECUNDARIO} mt-3`}
+                              >
+                                Ver en SOCE
+                              </button>
+                            </aside>
+                          ) : null}
+                        </div>
                       </>
                     )
                   ) : null}
@@ -1000,6 +1340,13 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
             </div>
           </div>
         )}
+        {docPreview !== null ? (
+          <VistaPreviaDocumento
+            doc={docPreview}
+            onCerrar={() => setDocPreview(null)}
+            onDescargar={(u) => void abrirPaginaSoce(u, setErrorNic)}
+          />
+        ) : null}
       </section>
     </div>
   );

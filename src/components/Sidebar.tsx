@@ -2,6 +2,8 @@
 export type Vista =
   | "buscar"
   | "infimas"
+  | "pac"
+  | "catalogos"
   | "alertas"
   | "pipeline"
   | "revisar"
@@ -15,8 +17,10 @@ interface SidebarProps {
 const ITEMS: ReadonlyArray<{ id: Vista; label: string }> = [
   { id: "buscar", label: "Buscar" },
   { id: "infimas", label: "Ínfimas" },
+  { id: "pac", label: "PAC ejecutado" },
+  { id: "catalogos", label: "Catálogos" },
   { id: "alertas", label: "Mis CPC y alertas" },
-  { id: "pipeline", label: "Pipeline" },
+  { id: "pipeline", label: "Oportunidades" },
   { id: "revisar", label: "Documentos" },
   { id: "ajustes", label: "Ajustes" },
 ];
@@ -28,7 +32,7 @@ const ITEMS: ReadonlyArray<{ id: Vista; label: string }> = [
  */
 export function Sidebar({ vista, onSelect }: SidebarProps) {
   return (
-    <aside className="flex shrink-0 flex-row items-center bg-emerald-950 text-white md:w-60 md:flex-col md:items-stretch">
+    <aside className="order-2 flex shrink-0 flex-row items-center border-t border-white/10 bg-emerald-950 text-white md:order-none md:w-60 md:flex-col md:items-stretch md:border-t-0">
       <div className="shrink-0 border-b-0 px-3 py-2 md:border-b md:border-white/10 md:px-5 md:py-5">
         <h1 className="text-sm font-semibold tracking-tight md:text-lg">
           COMPRASPUBLICASEC

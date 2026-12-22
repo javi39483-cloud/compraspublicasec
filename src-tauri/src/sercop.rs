@@ -66,7 +66,7 @@ pub(crate) const BASE_OFICIAL: &str = "https://datosabiertos.compraspublicas.gob
 pub(crate) const MAX_BYTES_PROD: usize = 5_000_000;
 
 const TTL_PROD: Duration = Duration::from_secs(300);
-const TIMEOUT_HTTP: Duration = Duration::from_secs(15);
+const TIMEOUT_HTTP: Duration = Duration::from_secs(45);
 const USER_AGENT: &str = "COMPRASPUBLICASEC/0.1";
 
 // ---------------------------------------------------------------------------
@@ -1396,6 +1396,30 @@ fn adjudicacion_desde(
             }
         }
     }
+    // Respaldo de la fecha de adjudicación cuando `awards[].date` no viene
+    // (habitual en Catálogo Electrónico): período de adjudicación del
+    // proceso y, en último término, la firma del contrato.
+    if fecha.is_none() {
+        fecha = release
+            .get("tender")
+            .and_then(|t| texto_en(t, &["awardPeriod", "endDate"]))
+            .or_else(|| {
+                release
+                    .get("tender")
+                    .and_then(|t| texto_en(t, &["awardPeriod", "startDate"]))
+            });
+    }
+    if fecha.is_none() {
+        fecha = release
+            .get("contracts")
+            .and_then(|v| v.as_array())
+            .and_then(|contratos| {
+                contratos.iter().find_map(|c| {
+                    texto_recortado(c.get("dateSigned"))
+                        .or_else(|| texto_en(c, &["period", "startDate"]))
+                })
+            });
+    }
     let proveedor = if nombres.is_empty() {
         None
     } else {
@@ -2599,6 +2623,35 @@ mod tests {
         assert_eq!(c.facturas[0].estado.as_deref(), Some("paid"));
         assert_eq!(c.facturas[1].id, None);
         assert_eq!(c.facturas[1].monto, Some(50.0));
+    }
+
+    #[test]
+    fn fecha_adjudicacion_con_respaldo_sin_award_date() {
+        // Catálogo Electrónico: el award no trae `date`; manda el período de
+        // adjudicación del proceso.
+        let valor = serde_json::json!({"releases": [{
+            "ocid": "ocds-5wno2w-CE-X-1",
+            "tender": {
+                "awardPeriod": {"startDate": "2026-05-01T00:00:00-05:00", "endDate": "2026-05-10T00:00:00-05:00"}
+            },
+            "awards": [{"suppliers": [{"name": "PROVEEDOR CE"}], "value": {"amount": 100}}]
+        }]});
+        let d = parsear_detalle(&valor.to_string(), "ocds-5wno2w-CE-X-1").unwrap();
+        assert_eq!(
+            d.fecha_adjudicacion.as_deref(),
+            Some("2026-05-10T00:00:00-05:00")
+        );
+        // Sin awardPeriod: último respaldo, la firma del contrato.
+        let valor2 = serde_json::json!({"releases": [{
+            "ocid": "ocds-5wno2w-CE-X-2",
+            "awards": [{"suppliers": [{"name": "PROVEEDOR CE"}]}],
+            "contracts": [{"dateSigned": "2026-06-01T00:00:00-05:00"}]
+        }]});
+        let d2 = parsear_detalle(&valor2.to_string(), "ocds-5wno2w-CE-X-2").unwrap();
+        assert_eq!(
+            d2.fecha_adjudicacion.as_deref(),
+            Some("2026-06-01T00:00:00-05:00")
+        );
     }
 
     #[test]

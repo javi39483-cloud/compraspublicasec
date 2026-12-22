@@ -36,8 +36,16 @@ const MAX_TEXTO_UI_CHARS: usize = 200_000;
 /// Un documento con menos texto legible que esto se rechaza (`SIN_TEXTO`):
 /// típicamente un PDF escaneado sin capa de texto.
 const MIN_TEXTO_CHARS: usize = 20;
+/// Mínimo de texto para dar por analizable un pliego COMPLETO (hasta 6
+/// anexos): con menos, el análisis afirmaría ausencias falsas (garantía,
+/// plazo, presupuesto…) sobre documentos que no se pudieron leer (caso
+/// real: 69 caracteres de ruido ⇒ todas las ausencias reportadas). Mejor
+/// el error honesto `SIN_TEXTO`.
+const MIN_TEXTO_PLIEGO: usize = 300;
+/// Tope de entradas internas extraídas de un anexo comprimido del SOCE.
+const MAX_ENTRADAS_ANEXO: usize = 30;
 /// Extensiones permitidas para documentos de análisis y de base legal.
-const EXTENSIONES: [&str; 4] = ["pdf", "docx", "xlsx", "txt"];
+const EXTENSIONES: [&str; 7] = ["pdf", "docx", "xlsx", "xls", "doc", "txt", "ushay"];
 
 // ---------------------------------------------------------------------------
 // Errores genéricos (sin eco de rutas/contenido)
@@ -108,10 +116,155 @@ pub struct DocEntrada {
     pub tiene_analisis: bool,
 }
 
+/// Documento interno extraído de un `.ushay` a disco (para cotejarlo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentoUshay {
+    /// Ruta absoluta del archivo extraído (texto plano `.txt`).
+    pub ruta: String,
+    /// Nombre interno dentro del ZIP (`proceso.xml`, `12-Anexo-TDR.docx`…).
+    pub nombre: String,
+}
+
+/// Un criterio revisado en el perfil de integridad del oferente.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemIntegridad {
+    pub criterio: String,
+    pub ok: bool,
+    pub detalle: String,
+}
+
+/// Certificado de integridad de un oferente (revisión determinista del
+/// texto de su perfil/documentos).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CertificadoIntegridad {
+    /// `true` si todos los criterios se cumplen.
+    pub aprobado: bool,
+    /// Veredicto legible (aprobado u observado con lo que falta).
+    pub veredicto: String,
+    pub items: Vec<ItemIntegridad>,
+}
+
+/// Revisa el perfil de integridad de un oferente a partir del texto de sus
+/// documentos: identificación, habilitación, declaraciones y compromisos.
+/// Devuelve un certificado indicando si está bien y, si no, qué falta.
+pub fn revisar_perfil_integridad(texto: &str) -> CertificadoIntegridad {
+    let normalizado = crate::sercop::sin_tildes(texto).to_lowercase();
+    let tiene = |claves: &[&str]| claves.iter().any(|c| normalizado.contains(c));
+    let mut items: Vec<ItemIntegridad> = Vec::new();
+    let mut push = |criterio: &str, ok: bool, bien: &str, mal: &str| {
+        items.push(ItemIntegridad {
+            criterio: criterio.to_string(),
+            ok,
+            detalle: if ok { bien.to_string() } else { mal.to_string() },
+        });
+    };
+    // Criterios oficiales del Perfil de Integridad (R.E-SERCOP-2026-0008,
+    // modelo LICO-2026-001 para Licitación de Obras iniciada desde el
+    // 16-dic-2026; los procesos previos siguen con el Anexo I de la 0005).
+    // SOLO los datos mínimos que pide el propio formulario.
+    push(
+        "Datos del oferente (nombre o razón social)",
+        tiene(&["oferente", "razon social", "denominacion"]),
+        "Identifica al oferente.",
+        "No identifica al oferente (nombre o razón social).",
+    );
+    push(
+        "RUC del oferente",
+        tiene(&["ruc"]),
+        "RUC identificado.",
+        "No se identificó el RUC.",
+    );
+    push(
+        "Entidad convocante",
+        tiene(&["entidad"]),
+        "Indica la entidad convocante.",
+        "No indica la entidad convocante.",
+    );
+    push(
+        "Código del procedimiento",
+        tiene(&["codigo"]),
+        "Indica el código del procedimiento.",
+        "No indica el código del procedimiento.",
+    );
+    push(
+        "Objeto de la contratación",
+        tiene(&["objeto"]),
+        "Indica el objeto de la contratación.",
+        "No indica el objeto de la contratación.",
+    );
+    push(
+        "Modelo oficial citado (LICO-2026-001)",
+        tiene(&["lico-2026-001", "lico 2026 001"]),
+        "Cita el modelo LICO-2026-001.",
+        "No cita el modelo LICO-2026-001: confirma si el pliego usa el formato nuevo (Licitación de Obras iniciada desde el 16-dic-2026) o el anterior (Anexo I de la Res. 0005).",
+    );
+    push(
+        "Sin corchetes por completar",
+        !texto.contains('['),
+        "Todos los campos entre corchetes están completados.",
+        "Quedan corchetes «[…]» por completar: el perfil no se puede convalidar después de presentado.",
+    );
+    push(
+        "Declaraciones 1-4",
+        tiene(&["declaracion 1", "declaracion 2", "declaracion 3", "declaracion 4"]),
+        "Incluye las 4 declaraciones.",
+        "Faltan las declaraciones 1-4 del modelo.",
+    );
+    push(
+        "Compromiso de denunciar",
+        tiene(&["denunci"]),
+        "Incluye el compromiso de denunciar.",
+        "Falta el compromiso de denunciar ante Fiscalía/SGIP/máxima autoridad.",
+    );
+    push(
+        "Firma electrónica (FirmaEC)",
+        tiene(&["firma electronica", "firmaec"]),
+        "Indica firma electrónica.",
+        "Debe firmarse electrónicamente con FirmaEC; no sirve firma manuscrita escaneada.",
+    );
+    push(
+        "Calidad del suscriptor",
+        tiene(&[
+            "representante legal",
+            "apoderado",
+            "procurador comun",
+            "por mis propios derechos",
+        ]),
+        "Identifica quién suscribe (persona natural, representante legal/apoderado o procurador común).",
+        "No identifica la calidad del suscriptor (persona natural, representante legal/apoderado o procurador común).",
+    );
+    push(
+        "Estado civil fuera del perfil",
+        !tiene(&["estado civil"]),
+        "No incluye estado civil (correcto: eso va en la declaración notarial posterior).",
+        "Incluye estado civil: eso pertenece a la Declaración Juramentada notarial del adjudicatario, NO al Perfil de Integridad que se firma al ofertar.",
+    );
+
+    let fallas: Vec<&str> = items
+        .iter()
+        .filter(|i| !i.ok)
+        .map(|i| i.criterio.as_str())
+        .collect();
+    let aprobado = fallas.is_empty();
+    let veredicto = if aprobado {
+        "Certificado de integridad: APROBADO - el perfil cumple los criterios revisados."
+            .to_string()
+    } else {
+        format!(
+            "Certificado de integridad: OBSERVADO - revisar: {}.",
+            fallas.join(", ")
+        )
+    };
+    CertificadoIntegridad {
+        aprobado,
+        veredicto,
+        items,
+    }
+}
+
 /// Estado de la IA local (Ollama en loopback) detectada en esta PC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InfoIA {
-    pub disponible: bool,
+pub struct InfoIA {    pub disponible: bool,
     pub modelos: Vec<String>,
     pub detalle: String,
 }
@@ -192,10 +345,18 @@ pub struct Hallazgo {
     /// Fragmento de la base legal local relacionado (si hay pasaje).
     #[serde(default)]
     pub referencia: Option<String>,
+    /// Base legal vulnerada citada (solo si consta en pasajes/contexto;
+    /// jamás un artículo inventado). `None` en chequeos deterministas.
+    #[serde(default)]
+    pub base_legal: Option<String>,
+    /// Corrección recomendada (plantilla genérica en chequeos
+    /// deterministas; del modelo en el camino IA).
+    #[serde(default)]
+    pub correccion: Option<String>,
 }
 
 /// Resultado de un análisis (con IA local o extractivo básico).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalisisIA {
     pub resumen: String,
     pub puntos_clave: Vec<String>,
@@ -239,6 +400,68 @@ pub struct AnalisisIA {
     /// Técnicas, Términos de Referencia); vacío sin secciones cotejables.
     #[serde(default)]
     pub contraste_documentos: Vec<String>,
+    /// Documentos del expediente que no se encontraron entre los
+    /// analizados (checklist determinista); vacío en análisis de un
+    /// solo documento o resultados previos al campo.
+    #[serde(default)]
+    pub checklist_faltantes: Vec<String>,
+    /// Comparativa automática de ítems contratados: detalle, CPC y valor
+    /// de cada ítem según Especificaciones Técnicas/TDR vs Pliego vs
+    /// Contrato; vacío si no hay items con suficiente información.
+    #[serde(default)]
+    pub comparativa_items: Vec<ItemComparativo>,
+    /// Resumen de la comparativa: total ítems cotejados, coincidencias,
+    /// divergencias de valor y CPC faltantes.
+    #[serde(default)]
+    pub comparativa_resumen: String,
+    /// Criterios de análisis bajo los cuales se evaluó el documento
+    /// (certificación, PAC, términos, informes, estudios de mercado,
+    /// datos del proceso, resoluciones, etc.).
+    #[serde(default)]
+    pub criterios_analisis: Vec<String>,
+    /// Análisis por faces: qué aspectos/documentos específicos se revisaron
+    /// según la cara/aspecto del proceso (fase preparatoria, ejecución,
+    /// cierre, etc.).
+    #[serde(default)]
+    pub caras_analisis: Vec<String>,
+    /// Fases del proceso evaluado: preparatoria, ejecución, cierre,
+    /// y los requisitos específicos aplicables a cada fase según la
+    /// normativa RGLOSNCP/SERCOP.
+    #[serde(default)]
+    pub fases_proceso: Vec<String>,
+    /// Garantías exigidas en el documento (fiel cumplimiento, anticipo, …).
+    #[serde(default)]
+    pub garantias_exigidas: Vec<String>,
+    /// Parámetros de calificación (puntajes, ponderaciones) del documento.
+    #[serde(default)]
+    pub parametros_calificacion: Vec<String>,
+    /// Equipo mínimo/técnico exigido, con su detalle.
+    #[serde(default)]
+    pub equipo_tecnico: Vec<String>,
+    /// Experiencia del equipo técnico del oferente.
+    #[serde(default)]
+    pub experiencia_equipo: Vec<String>,
+}
+
+/// Un ítem comparado entre documentos (ET/TDR, Pliego y Contrato).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ItemComparativo {
+    /// Detalle/descripción del ítem (normalizado).
+    pub detalle: String,
+    /// Código CPC del ítem (si se encuentra en alguno de los documentos).
+    pub cpc: Option<String>,
+    /// Valor según Especificaciones Técnicas / Términos de Referencia.
+    pub valor_et_tdr: Option<f64>,
+    /// Valor según el Pliego.
+    pub valor_pliego: Option<f64>,
+    /// Valor según el Contrato / adjudicación.
+    pub valor_contrato: Option<f64>,
+    /// Diferencia absoluta entre el valor del contrato y el pliego.
+    pub diferencia_valor: Option<f64>,
+    /// Diferencia porcentual entre el valor del contrato y el pliego.
+    pub diferencia_pct: Option<f64>,
+    /// Alerta si el CPC no aparece en algún documento clave.
+    pub cpc_faltante_en: Vec<String>,
 }
 
 /// Destino de almacenamiento de un documento agregado.
@@ -416,13 +639,25 @@ pub fn extraer_texto_bytes(bytes: &[u8], ext: &str) -> Result<String, CommandErr
     match ext.to_ascii_lowercase().as_str() {
         "txt" => Ok(String::from_utf8_lossy(bytes).into_owned()),
         "docx" => extraer_docx_bytes(bytes),
-        "pdf" => pdf_extract::extract_text_from_mem(bytes).map_err(|_| {
-            err(
+        "doc" => extraer_doc_bytes(bytes),
+        "pdf" => match pdf_extract::extract_text_from_mem(bytes) {
+            Ok(t) if !t.trim().is_empty() => Ok(t),
+            // PDF escaneado (solo imágenes): OCR local con el motor de
+            // Windows. Solo para PDF reales de tamaño normal, no basura.
+            _ if bytes.len() > 1000 => match ocr_pdf(bytes, MAX_PAGINAS_OCR) {
+                Some(t) => Ok(t),
+                None => Err(err(
+                    "INVALID_FILE",
+                    "No se pudo leer el texto del PDF (¿es un PDF escaneado?).",
+                )),
+            },
+            _ => Err(err(
                 "INVALID_FILE",
                 "No se pudo leer el texto del PDF (¿es un PDF escaneado?).",
-            )
-        }),
+            )),
+        },
         "xlsx" => extraer_xlsx_bytes(bytes),
+        "xls" => extraer_xls_bytes(bytes),
         "ushay" => extraer_ushay_bytes(bytes),
         _ => Err(error_tipo_no_permitido()),
     }
@@ -461,6 +696,70 @@ pub(crate) fn extraer_texto_bytes_seguro(bytes: &[u8], ext: &str) -> Result<Stri
             "No se pudo leer el texto de este documento (formato no soportado o archivo dañado).",
         )),
     }
+}
+
+/// Tope de páginas que el OCR procesa de un PDF escaneado (cada página es
+/// una imagen grande; el resto se informa como no leído).
+const MAX_PAGINAS_OCR: usize = 5;
+
+/// Script embebido del OCR de PDF con el motor de Windows.
+const OCR_PDF_SCRIPT: &str = include_str!("ocr_pdf.ps1");
+
+/// Limpia la salida del script de OCR: descarta la línea `PAGINAS=` y los
+/// marcadores de página, y devuelve texto solo si hay algo legible.
+fn limpiar_salida_ocr(salida: &str) -> Option<String> {
+    let texto: String = salida
+        .lines()
+        .filter(|l| {
+            let t = l.trim_start();
+            !t.starts_with("PAGINAS=") && !t.starts_with("=== PAGINA")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let texto = texto.trim().to_string();
+    (!texto.is_empty()).then_some(texto)
+}
+
+/// OCR local de un PDF sin capa de texto con el motor de Windows
+/// (`Windows.Media.Ocr`), rasterizando sus páginas con `Windows.Data.Pdf`.
+/// Invoca PowerShell con el script embebido; fuera de Windows no hay OCR.
+#[cfg(windows)]
+fn ocr_pdf(bytes: &[u8], max_paginas: usize) -> Option<String> {
+    use std::process::Command;
+    let unico = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let dir = std::env::temp_dir().join(format!("compras-ocr-{unico}"));
+    std::fs::create_dir_all(&dir).ok()?;
+    let pdf = dir.join("entrada.pdf");
+    let script = dir.join("ocr_pdf.ps1");
+    let resultado = (|| {
+        std::fs::write(&pdf, bytes).ok()?;
+        std::fs::write(&script, OCR_PDF_SCRIPT).ok()?;
+        let salida = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .arg(&pdf)
+            .arg(max_paginas.to_string())
+            .output()
+            .ok()?;
+        if !salida.status.success() {
+            return None;
+        }
+        limpiar_salida_ocr(&String::from_utf8_lossy(&salida.stdout))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    resultado
+}
+
+#[cfg(not(windows))]
+fn ocr_pdf(_bytes: &[u8], _max_paginas: usize) -> Option<String> {
+    None
 }
 
 /// XML a texto plano: `</w:p>`/`</w:tr>` ⇒ salto de línea y `<w:tab` ⇒
@@ -644,6 +943,88 @@ fn extraer_ushay_bytes(bytes: &[u8]) -> Result<String, CommandError> {
         secciones.push(format!("== {nombre} ==\n{texto}"));
     }
     Ok(secciones.join("\n\n"))
+}
+
+/// ¿Los bytes parecen texto legible? (UTF-8 mayormente válido y sin exceso
+/// de caracteres de control). Evita mostrar binario como texto (mojibake).
+pub(crate) fn parece_texto(bytes: &[u8]) -> bool {
+    let muestra = &bytes[..bytes.len().min(8192)];
+    let texto = String::from_utf8_lossy(muestra);
+    let total = texto.chars().count().max(1);
+    let reemplazos = texto.matches('\u{FFFD}').count();
+    let controles = texto
+        .chars()
+        .filter(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        .count();
+    reemplazos * 100 <= total && controles * 20 <= total
+}
+
+/// XLS (Excel 97-2003) desde bytes: mismo formato de salida que XLSX.
+fn extraer_xls_bytes(bytes: &[u8]) -> Result<String, CommandError> {
+    use calamine::Reader as _;
+
+    let mut libro: calamine::Xls<Cursor<&[u8]>> =
+        calamine::open_workbook_from_rs(Cursor::new(bytes))
+            .map_err(|_| error_archivo_invalido())?;
+    let mut salida = String::new();
+    for nombre in libro.sheet_names() {
+        salida.push_str(&format!("Hoja: {nombre}\n"));
+        if let Ok(rango) = libro.worksheet_range(&nombre) {
+            for fila in rango.rows() {
+                let linea = celdas_a_texto(fila);
+                if !linea.is_empty() {
+                    salida.push_str(&linea);
+                    salida.push('\n');
+                }
+            }
+        }
+    }
+    if salida.trim().is_empty() {
+        return Err(error_sin_texto());
+    }
+    Ok(salida.trim().to_string())
+}
+
+/// DOC (Word 97-2003) desde bytes: lectura del contenedor OLE y extracción
+/// heurística de los tramos de texto legibles (UTF-16LE) del flujo
+/// `WordDocument`. No reconstruye el formato completo, pero muestra el texto.
+fn extraer_doc_bytes(bytes: &[u8]) -> Result<String, CommandError> {
+    let mut compuesto =
+        cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|_| error_archivo_invalido())?;
+    let mut flujo = compuesto
+        .open_stream("WordDocument")
+        .map_err(|_| error_archivo_invalido())?;
+    let mut datos = Vec::new();
+    flujo
+        .read_to_end(&mut datos)
+        .map_err(|_| error_archivo_invalido())?;
+
+    // El texto del .doc va en UTF-16LE mezclado con binario: se conservan
+    // los tramos legibles de al menos 4 caracteres.
+    let mut salida = String::new();
+    let mut tramo = String::new();
+    for par in datos.chunks_exact(2) {
+        let u = u16::from_le_bytes([par[0], par[1]]);
+        match char::from_u32(u as u32) {
+            Some(c) if (c >= ' ' && c != '\u{7f}') || c == '\n' || c == '\r' || c == '\t' => {
+                tramo.push(c);
+            }
+            _ => {
+                if tramo.trim().chars().count() >= 4 {
+                    salida.push_str(tramo.trim());
+                    salida.push('\n');
+                }
+                tramo.clear();
+            }
+        }
+    }
+    if tramo.trim().chars().count() >= 4 {
+        salida.push_str(tramo.trim());
+    }
+    if salida.trim().is_empty() {
+        return Err(error_sin_texto());
+    }
+    Ok(salida.trim().to_string())
 }
 
 /// Une las celdas no vacías de una fila con `" | "`.
@@ -830,6 +1211,232 @@ pub fn agregar_documentos(
     indice.extend(agregados.iter().cloned());
     guardar_indice(app_data, destino, &indice)?;
     Ok(agregados)
+}
+
+/// Une partes de un archivo dividido: cada parte puede traer delante el
+/// mismo manifiesto de texto (`part0.ushay:<sha1>;…`) antes de los datos.
+/// La longitud del manifiesto se toma de la primera parte (donde el ZIP
+/// empieza justo después) y se descarta en todas.
+pub fn unir_partes(partes: &[Vec<u8>]) -> Vec<u8> {
+    let manifiesto: Option<usize> = partes.first().and_then(|primera| {
+        if primera.starts_with(b"PK") || primera.starts_with(b"Rar!") {
+            return None;
+        }
+        let limite = primera.len().min(4096);
+        primera[..limite]
+            .windows(4)
+            .position(|w| w == b"PK\x03\x04")
+    });
+    let mut salida = Vec::new();
+    for (i, parte) in partes.iter().enumerate() {
+        let salto = match manifiesto {
+            Some(l)
+                if i == 0
+                    || (parte.len() >= l
+                        && parte.starts_with(&partes[0][..16.min(l)])) =>
+            {
+                l
+            }
+            _ => 0,
+        };
+        if parte.len() > salto {
+            salida.extend_from_slice(&parte[salto..]);
+        }
+    }
+    salida
+}
+
+/// Desempaqueta un `.ushay` ya guardado: registra cada documento interno
+/// (xml/docx con texto suficiente) como una entrada independiente del
+/// mismo destino, para poder previsualizarlos y analizarlos por separado.
+/// Devuelve las entradas nuevas. Id ausente o archivo no `.ushay` ⇒ error.
+pub fn desempaquetar_ushay(
+    app_data: &Path,
+    destino: DestinoAnalisis,
+    ids: &[String],
+) -> Result<Vec<DocEntrada>, CommandError> {
+    if ids.is_empty() || ids.iter().any(|id| !id_valido(id)) {
+        return Err(error_no_encontrado());
+    }
+    let mut indice = cargar_indice(app_data, destino);
+    let mut partes: Vec<DocEntrada> = Vec::new();
+    for id in ids {
+        let doc = indice
+            .iter()
+            .find(|e| e.id == *id)
+            .cloned()
+            .ok_or_else(error_no_encontrado)?;
+        if !doc.nombre_original.to_lowercase().ends_with(".ushay") {
+            return Err(error_tipo_no_permitido());
+        }
+        partes.push(doc);
+    }
+    // Un USHAY puede venir en partes (part0, part1…): se unen en orden.
+    let mut leidas: Vec<Vec<u8>> = Vec::new();
+    for parte in &partes {
+        leidas.push(
+            fs::read(app_data.join(&parte.ruta_relativa))
+                .map_err(|_| error_archivo_invalido())?,
+        );
+    }
+    let bytes = unir_partes(&leidas);
+    let nombre_padre: String = partes
+        .iter()
+        .map(|p| p.nombre_original.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let mut zip =
+        zip::ZipArchive::new(Cursor::new(&bytes[..])).map_err(|_| error_archivo_invalido())?;
+
+    let mut nombres: Vec<String> = Vec::new();
+    for i in 0..zip.len() {
+        if let Ok(entrada) = zip.by_index(i) {
+            nombres.push(entrada.name().to_string());
+        }
+    }
+    let mut xmls: Vec<String> = nombres
+        .iter()
+        .filter(|n| n.to_lowercase().ends_with(".xml"))
+        .cloned()
+        .collect();
+    xmls.sort();
+    let mut docxs: Vec<String> = nombres
+        .iter()
+        .filter(|n| n.to_lowercase().ends_with(".docx"))
+        .cloned()
+        .collect();
+    docxs.sort();
+
+    let mut nuevos: Vec<DocEntrada> = Vec::new();
+    let mut total_chars = 0usize;
+    for nombre in xmls.iter().chain(docxs.iter()) {
+        if total_chars > 1_000_000 {
+            break;
+        }
+        let Some(datos) = leer_entrada_zip(&mut zip, nombre) else {
+            continue;
+        };
+        let es_xml = nombre.to_lowercase().ends_with(".xml");
+        let texto = if es_xml {
+            let xml = String::from_utf8_lossy(&datos).into_owned();
+            decodificar_tokens_base64(&xml_a_texto(&xml.replace("><", "> <")))
+        } else {
+            match extraer_docx_bytes(&datos) {
+                Ok(t) => t,
+                Err(_) => continue,
+            }
+        };
+        if texto.trim().chars().count() < MIN_TEXTO_CHARS {
+            continue;
+        }
+        total_chars += texto.chars().count();
+        let ext = if es_xml { "xml" } else { "docx" };
+        let hoja = nombre.rsplit('/').next().unwrap_or(nombre);
+        let nuevo_id = id_libre(app_data, destino, hoja)?;
+        let dir_doc = dir_destino(app_data, destino).join(&nuevo_id);
+        fs::create_dir_all(&dir_doc).map_err(|_| error_local())?;
+        let nombre_copiado = format!("original.{ext}");
+        if fs::write(dir_doc.join(&nombre_copiado), &datos).is_err() {
+            let _ = fs::remove_dir_all(&dir_doc);
+            continue;
+        }
+        let texto_guardado = truncar_en(texto.trim(), MAX_TEXTO_CHARS);
+        if fs::write(dir_doc.join("texto.txt"), &texto_guardado).is_err() {
+            let _ = fs::remove_dir_all(&dir_doc);
+            continue;
+        }
+        let nombre_visible: String = format!("{} » {}", nombre_padre, nombre)
+            .chars()
+            .take(200)
+            .collect();
+        nuevos.push(DocEntrada {
+            id: nuevo_id.clone(),
+            nombre_original: nombre_visible,
+            ruta_relativa: format!("{}/{}/{}", destino.nombre_dir(), nuevo_id, nombre_copiado),
+            tamano: datos.len() as u64,
+            agregado_en: ahora_rfc3339(),
+            texto_chars: texto_guardado.chars().count(),
+            tiene_analisis: false,
+        });
+    }
+
+    if !nuevos.is_empty() {
+        indice.extend(nuevos.iter().cloned());
+        guardar_indice(app_data, destino, &indice)?;
+    }
+    Ok(nuevos)
+}
+
+/// Desempaqueta un `.ushay` de una ruta arbitraria (sin registrarlo en el
+/// índice) a archivos de TEXTO bajo `app_data/ushay_extraido/<n>/`, y
+/// devuelve sus rutas absolutas para poder cotejarlos con el resto de
+/// documentos (el cotejo lee texto plano de forma segura).
+pub fn desempaquetar_ushay_rutas(
+    app_data: &Path,
+    ruta: &Path,
+) -> Result<Vec<DocumentoUshay>, CommandError> {
+    let bytes = fs::read(ruta).map_err(|_| error_archivo_invalido())?;
+    let mut zip =
+        zip::ZipArchive::new(Cursor::new(&bytes[..])).map_err(|_| error_archivo_invalido())?;
+
+    let mut nombres: Vec<String> = Vec::new();
+    for i in 0..zip.len() {
+        if let Ok(entrada) = zip.by_index(i) {
+            nombres.push(entrada.name().to_string());
+        }
+    }
+    let mut xmls: Vec<String> = nombres
+        .iter()
+        .filter(|n| n.to_lowercase().ends_with(".xml"))
+        .cloned()
+        .collect();
+    xmls.sort();
+    let mut docxs: Vec<String> = nombres
+        .iter()
+        .filter(|n| n.to_lowercase().ends_with(".docx"))
+        .cloned()
+        .collect();
+    docxs.sort();
+
+    let base = app_data
+        .join("ushay_extraido")
+        .join(nanos_actuales().to_string());
+    fs::create_dir_all(&base).map_err(|_| error_local())?;
+
+    let mut salida: Vec<DocumentoUshay> = Vec::new();
+    let mut total_chars = 0usize;
+    for (i, nombre) in xmls.iter().chain(docxs.iter()).enumerate() {
+        if total_chars > 1_000_000 {
+            break;
+        }
+        let Some(datos) = leer_entrada_zip(&mut zip, nombre) else {
+            continue;
+        };
+        let es_xml = nombre.to_lowercase().ends_with(".xml");
+        let texto = if es_xml {
+            let xml = String::from_utf8_lossy(&datos).into_owned();
+            decodificar_tokens_base64(&xml_a_texto(&xml.replace("><", "> <")))
+        } else {
+            match extraer_docx_bytes(&datos) {
+                Ok(t) => t,
+                Err(_) => continue,
+            }
+        };
+        if texto.trim().chars().count() < MIN_TEXTO_CHARS {
+            continue;
+        }
+        total_chars += texto.chars().count();
+        let hoja = nombre.rsplit('/').next().unwrap_or(nombre);
+        let archivo = format!("{i:02}-{}.txt", stem_seguro(hoja));
+        let destino = base.join(&archivo);
+        fs::write(&destino, truncar_en(texto.trim(), MAX_TEXTO_CHARS))
+            .map_err(|_| error_local())?;
+        salida.push(DocumentoUshay {
+            ruta: destino.to_string_lossy().into_owned(),
+            nombre: hoja.to_string(),
+        });
+    }
+    Ok(salida)
 }
 
 /// Elimina un documento del destino: valida el id (un solo componente
@@ -1226,8 +1833,87 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
 
     let todas = oraciones_legibles(texto);
     let requisitos_minimos = requisitos_basicos(texto);
-    let hallazgos = hallazgos_basicos(texto, &[], &requisitos_minimos);
+    let hallazgos = hallazgos_basicos(
+        texto,
+        &[],
+        &requisitos_minimos,
+        monto_referencial_texto(texto),
+    );
     let aspectos_correctos = aspectos_basicos(texto, &requisitos_minimos);
+    // Tabla de ítems cotejada entre documentos del expediente (si hay).
+    let (comparativa_items, comparativa_resumen) = comparar_items_bundle(texto);
+    // Garantías exigidas en el documento (oraciones que las mencionan).
+    let garantias_exigidas = oraciones_con(&todas, &["garantía", "garantia"], 5);
+    // Parámetros de calificación (puntajes/ponderaciones).
+    let parametros_calificacion = oraciones_con(
+        &todas,
+        &["puntaje", "puntuacion", "ponderacion", "calificacion"],
+        5,
+    );
+    // Equipo mínimo/técnico exigido y experiencia del equipo.
+    let equipo_tecnico = oraciones_con(
+        &todas,
+        &[
+            "equipo mínimo",
+            "equipo minimo",
+            "equipo técnico",
+            "equipo tecnico",
+        ],
+        5,
+    );
+    let experiencia_equipo = oraciones_con(
+        &todas,
+        &[
+            "experiencia del equipo",
+            "experiencia del personal",
+            "experiencia del oferente",
+        ],
+        5,
+    );
+
+    // Determinar criterios de análisis basados en el contenido del texto
+    let mut criterios = Vec::new();
+    let normalizado = crate::sercop::sin_tildes(texto).to_lowercase();
+    if normalizado.contains("certific") {
+        criterios.push("certificación".to_string());
+    }
+    if normalizado.contains("poa") || normalizado.contains("plan anual") {
+        criterios.push("POA".to_string());
+    }
+    if normalizado.contains("especificacion") || normalizado.contains("especificaciones") {
+        criterios.push("especificaciones técnicas".to_string());
+    }
+    if normalizado.contains("termino") || normalizado.contains("terminos") {
+        criterios.push("términos del proceso".to_string());
+    }
+    if normalizado.contains("informe") || normalizado.contains("informes") {
+        criterios.push("informes".to_string());
+    }
+    if normalizado.contains("estudio de mercado") || normalizado.contains("estudios de mercado") {
+        criterios.push("estudios de mercado".to_string());
+    }
+    if normalizado.contains("resolucion") || normalizado.contains("resoluciones") {
+        criterios.push("resoluciones".to_string());
+    }
+    if normalizado.contains("garantia") || normalizado.contains("garantía") {
+        criterios.push("garantía de fiel cumplimiento".to_string());
+    }
+    if normalizado.contains("anticipo") {
+        criterios.push("anticipos y garantías".to_string());
+    }
+    if normalizado.contains("plazo") {
+        criterios.push("plazos de ejecución".to_string());
+    }
+    if normalizado.contains("presupuest") {
+        criterios.push("datos presupuestarios".to_string());
+    }
+    // Si no se detectaron criterios específicos, usar un valor por defecto
+    let criterios_analisis = if criterios.is_empty() {
+        vec!["revisión general".to_string()]
+    } else {
+        criterios
+    };
+
     AnalisisIA {
         resumen,
         puntos_clave: oraciones_con(
@@ -1243,8 +1929,11 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
                 "pago",
                 "entrega",
                 "vigencia",
+                "puntaje",
+                "puntuacion",
+                "ponderacion",
             ],
-            5,
+            8,
         ),
         riesgos: oraciones_con(
             &todas,
@@ -1268,9 +1957,19 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
         veredicto: veredicto_desde_hallazgos(&hallazgos),
         requisitos_minimos,
         comparacion_contrato: Vec::new(),
+        comparativa_items,
+        comparativa_resumen,
         hallazgos,
+        criterios_analisis: criterios_analisis,
+        caras_analisis: detectar_carases_analisis(&normalizado),
+        fases_proceso: detectar_fases_proceso(&normalizado),
+        garantias_exigidas,
+        parametros_calificacion,
+        equipo_tecnico,
+        experiencia_equipo,
         aspectos_correctos,
         contraste_documentos: contraste_basico(texto),
+        checklist_faltantes: checklist_faltantes(&secciones_del_texto(texto)),
     }
 }
 
@@ -1278,22 +1977,33 @@ pub fn resumen_basico(texto: &str) -> AnalisisIA {
 /// normalizado (sin tildes) menciona experiencia/patrimonio/personal/
 /// habilitantes/títulos/certificaciones/equipo/capacidad mínimos.
 /// Fragmentos recortados, sin duplicados, tope 8.
+/// Marcas (sin tildes, en minúsculas) que delatan un requisito exigible en
+/// un pliego. Compartidas por la extracción de requisitos y por la
+/// cobertura requisito por requisito de la oferta (Fase 3).
+const MARCAS_REQUISITO: [&str; 16] = [
+    "experiencia minim",
+    "experiencia general",
+    "experiencia especifica",
+    "experiencia",
+    "patrimonio",
+    "personal minim",
+    "personal tecnic",
+    "requisito habilitante",
+    "requisitos habilitantes",
+    "titulo de tercer nivel",
+    "certificad",
+    "equipo minim",
+    "equipo tecnic",
+    "capacidad minim",
+    "apoyo tecnolog",
+    "parametros de calificacion",
+];
+
 fn requisitos_basicos(texto: &str) -> Vec<String> {
-    const MARCAS: [&str; 9] = [
-        "experiencia minim",
-        "patrimonio",
-        "personal minim",
-        "requisito habilitante",
-        "requisitos habilitantes",
-        "titulo de tercer nivel",
-        "certificad",
-        "equipo minim",
-        "capacidad minim",
-    ];
     let mut salida: Vec<String> = Vec::new();
     for oracion in oraciones_legibles(texto) {
         let normalizada = crate::sercop::sin_tildes(&oracion).to_lowercase();
-        if !MARCAS.iter().any(|m| normalizada.contains(m)) {
+        if !MARCAS_REQUISITO.iter().any(|m| normalizada.contains(m)) {
             continue;
         }
         let fragmento = truncar_en(oracion.trim(), 240);
@@ -1386,6 +2096,74 @@ fn puntaje_pasaje(pasaje: &str) -> i32 {
     }
 }
 
+/// Detecta los aspectos o "faces" del análisis: qué partes específicas
+/// del proceso se están revisando (pliego, contrato, ET/TDR, presupuesto,
+/// garantías, anticipos, etc.).
+fn detectar_carases_analisis(normalizado: &str) -> Vec<String> {
+    let mut caras: Vec<String> = Vec::new();
+    if normalizado.contains("pliego") || normalizado.contains("pliegos") {
+        caras.push("pliego".to_string());
+    }
+    if normalizado.contains("contrato") || normalizado.contains("contratos") {
+        caras.push("contrato".to_string());
+    }
+    if normalizado.contains("et") || normalizado.contains("tdr") {
+        caras.push("ET/TDR".to_string());
+    }
+    if normalizado.contains("presupuest") || normalizado.contains("budget") {
+        caras.push("presupuesto".to_string());
+    }
+    if normalizado.contains("garant") {
+        caras.push("garantías".to_string());
+    }
+    if normalizado.contains("anticipo") {
+        caras.push("anticipos".to_string());
+    }
+    if normalizado.contains("cronograma") || normalizado.contains("calendario") {
+        caras.push("cronograma".to_string());
+    }
+    if normalizado.contains("evaluaci") {
+        caras.push("criterios de evaluación".to_string());
+    }
+    if caras.is_empty() {
+        vec!["general".to_string()]
+    } else {
+        caras
+    }
+}
+
+/// Detecta la fase del proceso de contratación que se está evaluando:
+/// preparatoria, ejecución, cierre, etc., y los requisitos específicos
+/// que aplican según la normativa RGLOSNCP/SERCOP para cada fase.
+fn detectar_fases_proceso(normalizado: &str) -> Vec<String> {
+    let mut fases: Vec<String> = Vec::new();
+    if normalizado.contains("fase preparatoria") || normalizado.contains("preparatoria") {
+        fases.push("preparatoria".to_string());
+        // En fase preparatoria: solo lo que pide la ley y reglamento
+        fases.push("requisitos legales mínimos".to_string());
+    }
+    if normalizado.contains("fase de ejec") || normalizado.contains("ejecución") {
+        fases.push("ejecución".to_string());
+    }
+    if normalizado.contains("fase de cierre") || normalizado.contains("cierre") {
+        fases.push("cierre".to_string());
+    }
+    if normalizado.contains("resolucion") || normalizado.contains("resoluciones") {
+        fases.push("resoluciones".to_string());
+    }
+    if normalizado.contains("certific") {
+        fases.push("certificaciones".to_string());
+    }
+    if normalizado.contains("anticipo") && normalizado.contains("garant") {
+        fases.push("anticipo con garantía".to_string());
+    }
+    if fases.is_empty() {
+        vec!["desconocida".to_string()]
+    } else {
+        fases
+    }
+}
+
 /// Referencia legal útil para un tema: entre los pasajes que lo
 /// mencionan, prefiere los de nombre de compras públicas y devuelve el
 /// fragmento CENTRADO en el término (≤240 chars), no la cabeza del chunk.
@@ -1397,12 +2175,505 @@ fn referencia_tema(pasajes: &[String], tema: &str) -> Option<String> {
     snippet_centrado(mejor, tema, 100, 100, 240)
 }
 
-/// Comprobaciones deterministas de presencia en el texto (normalizado
-/// sin tildes): son chequeos de mención, NO conclusiones legales.
-/// `requisitos` es la lista ya calculada (extractiva o del modelo).
-/// Cada hallazgo cita como `referencia` el primer pasaje legal cuyo
-/// texto normalizado contenga el tema, si existe.
-fn hallazgos_basicos(texto: &str, pasajes: &[String], requisitos: &[String]) -> Vec<Hallazgo> {
+/// Monto del monto referencial / presupuesto mencionado en el texto
+/// (primera aparición con $ o USD). Devuelve el valor en dólares.
+fn monto_referencial_texto(texto: &str) -> Option<f64> {
+    let normalizado = crate::sercop::sin_tildes(texto).to_lowercase();
+    // Prefiere el monto que sigue a la mención del presupuesto: evita tomar
+    // una multa o un precio unitario anterior como monto referencial.
+    for clave in ["presupuesto", "monto referencial", "valor referencial"] {
+        if let Some(pos) = normalizado.find(clave) {
+            if let Some(v) = primer_monto_desde(&normalizado[pos + clave.len()..]) {
+                return Some(v);
+            }
+        }
+    }
+    primer_monto_desde(&normalizado)
+}
+
+/// Primer monto con $ o USD en el texto (en dólares).
+fn primer_monto_desde(texto: &str) -> Option<f64> {
+    let mut resto = texto;
+    while let Some(pos) = resto.find(['$', 'u']) {
+        let desde = &resto[pos..];
+        let cola = if desde.starts_with('$') {
+            &desde[1..]
+        } else if desde.starts_with("usd") {
+            &desde[3..]
+        } else {
+            resto = &desde[1..];
+            continue;
+        };
+        let numero: String = cola
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+            .collect();
+        if let Some(v) = parsear_monto(&numero) {
+            if v > 0.0 {
+                return Some(v);
+            }
+        }
+        resto = &desde[1..];
+    }
+    None
+}
+
+/// Parsea un monto con separadores de miles/decimales en formato es o en
+/// ("1.200.000,50" o "1,200,000.50"). Sin dependencias externas.
+fn parsear_monto(numero: &str) -> Option<f64> {
+    let limpio: String = numero
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .collect();
+    let limpio = limpio.trim_matches(|c: char| c == '.' || c == ',').to_string();
+    if limpio.is_empty() {
+        return None;
+    }
+    let ultimo_punto = limpio.rfind('.');
+    let ultima_coma = limpio.rfind(',');
+    let normalizado = match (ultimo_punto, ultima_coma) {
+        (Some(p), Some(c)) if p > c => limpio.replace(',', ""),
+        (Some(_), Some(_)) => limpio.replace('.', "").replace(',', "."),
+        (Some(_), None) => {
+            let partes: Vec<&str> = limpio.split('.').collect();
+            if partes.len() == 2 && partes[1].len() <= 2 {
+                limpio.clone()
+            } else {
+                limpio.replace('.', "")
+            }
+        }
+        (None, Some(_)) => {
+            let partes: Vec<&str> = limpio.split(',').collect();
+            if partes.len() == 2 && partes[1].len() <= 2 {
+                limpio.replace(',', ".")
+            } else {
+                limpio.replace(',', "")
+            }
+        }
+        (None, None) => limpio,
+    };
+    normalizado.parse::<f64>().ok()
+}
+
+/// Porcentaje de garantía de fiel cumplimiento según el Art. 85 de la
+/// LOSNCP: «el adjudicatario … rendirá garantías por un monto equivalente
+/// al cinco (5%) por ciento del valor de aquel [contrato]». La Ley no fija
+/// tramos por monto: es 5% plano. Verificado contra el texto vigente
+/// (LOSNCP actualizada 2026-12-04 y RGLOSNCP ref. 30-07-2026, Arts. 346-347).
+/// Excepciones del mismo Art. 85: no se exige en compraventa de inmuebles
+/// ni en adquisición de bienes muebles que se entreguen al pago, ni si la
+/// cuantía es menor a 0,000002 × Presupuesto Inicial del Estado; tampoco
+/// en el régimen interadministrativo salvo los casos del Art. 349 RGLOSNCP.
+fn umbral_garantia_fiel(_monto: f64) -> f64 {
+    0.05
+}
+
+/// Porcentaje de garantía de fiel cumplimiento declarado en un texto (de la
+/// oración que menciona la garantía), si aparece.
+fn garantia_pct_seccion(texto: &str) -> Option<f64> {
+    oraciones_legibles(texto)
+        .iter()
+        .find(|o| {
+            crate::sercop::sin_tildes(o)
+                .to_lowercase()
+                .contains("garantia de fiel cumplimiento")
+        })
+        .and_then(|o| {
+            o.split_whitespace().find_map(|t| {
+                let limpio = t.trim_matches(|c: char| {
+                    !c.is_ascii_digit() && c != '%' && c != '.' && c != ','
+                });
+                limpio
+                    .strip_suffix('%')?
+                    .trim()
+                    .replace(',', ".")
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|p| *p > 0.0 && *p <= 100.0)
+            })
+        })
+}
+
+/// Porcentaje de garantía de anticipo declarado en un texto, si aparece.
+fn garantia_anticipo_pct_seccion(texto: &str) -> Option<f64> {
+    oraciones_legibles(texto)
+        .iter()
+        .find(|o| {
+            let n = crate::sercop::sin_tildes(o).to_lowercase();
+            n.contains("garantia de anticipo") || n.contains("garantia del anticipo")
+        })
+        .and_then(|o| {
+            o.split_whitespace().find_map(|t| {
+                let limpio = t.trim_matches(|c: char| {
+                    !c.is_ascii_digit() && c != '%' && c != '.' && c != ','
+                });
+                limpio
+                    .strip_suffix('%')?
+                    .trim()
+                    .replace(',', ".")
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|p| *p > 0.0 && *p <= 100.0)
+            })
+        })
+}
+
+/// Analiza la garantía de fiel cumplimiento según el Art. 85 de la LOSNCP
+/// (5% plano del valor del contrato, sin tramos por monto). Devuelve
+/// hallazgo si no se menciona la garantía o si el porcentaje declarado
+/// difiere del legal.
+fn hallazgo_garantia_fiel_por_monto(
+    texto: &str,
+    monto_referencial: Option<f64>,
+) -> Option<Hallazgo> {
+    let monto = monto_referencial?;
+    let umbral_pct = umbral_garantia_fiel(monto);
+    let umbral_monto = monto * umbral_pct;
+    let normalizado = crate::sercop::sin_tildes(texto).to_lowercase();
+    let tiene_garantia = normalizado.contains("garantia de fiel cumplimiento");
+    let pct_garantia: Option<f64> = garantia_pct_seccion(texto);
+    if !tiene_garantia {
+        return Some(Hallazgo {
+            severidad: "grave".to_string(),
+            titulo: "Garantía de fiel cumplimiento no mencionada o insuficiente".to_string(),
+            detalle: format!(
+                "Para un presupuesto/contrato de ${:.2}, la garantía de fiel cumplimiento debería ser del {:.0}% (${:.2}) según el Art. 85 de la LOSNCP. El texto no menciona la garantía de fiel cumplimiento. Excepciones legales: no aplica en compraventa de inmuebles ni en bienes muebles entregados al momento del pago, ni si la cuantía es menor a 0,000002 × Presupuesto Inicial del Estado.",
+                monto, umbral_pct * 100.0, umbral_monto
+            ),
+            evidencia: None,
+            referencia: referencia_tema(&[], "garantia"),
+            base_legal: Some("LOSNCP Art. 85 - garantía de fiel cumplimiento (5% del valor del contrato)".to_string()),
+            correccion: Some(format!(
+                "Incorporar en el pliego la garantía de fiel cumplimiento del {:.0}% (${:.2}) sobre el valor del contrato, salvo que concurra una excepción del Art. 85 de la LOSNCP.",
+                umbral_pct * 100.0, umbral_monto
+            )),
+        });
+    }
+    // Con garantía mencionada: el porcentaje legal general es el 5%
+    // (Art. 85 LOSNCP). Un porcentaje mayor solo procede en los casos
+    // expresos: contratos EPC (hasta el 20%, RGLOSNCP) y el incremento
+    // por oferta económica adjudicada inferior en 10% o más al
+    // presupuesto referencial (20% de la diferencia, Art. 85 inc. 3).
+    match pct_garantia {
+        Some(p) if p + 0.001 >= umbral_pct * 100.0 && p <= umbral_pct * 100.0 + 0.001 => None,
+        Some(p) if p > umbral_pct * 100.0 => Some(Hallazgo {
+            severidad: "leve".to_string(),
+            titulo: "Garantía de fiel cumplimiento superior al 5% general".to_string(),
+            detalle: format!(
+                "El texto indica una garantía de fiel cumplimiento del {p:.0}% pero el porcentaje general del Art. 85 de la LOSNCP es {:.0}% (${umbral_monto:.2}). Un porcentaje superior solo procede en contratos EPC de ingeniería-procura-construcción (hasta el 20% según el RGLOSNCP) o cuando la oferta adjudicada es inferior en 10% o más al presupuesto referencial (incremento del 20% de la diferencia, Art. 85 de la LOSNCP).",
+                umbral_pct * 100.0
+            ),
+            evidencia: None,
+            referencia: referencia_tema(&[], "garantia"),
+            base_legal: Some("LOSNCP Art. 85 - garantía de fiel cumplimiento (5% del valor del contrato)".to_string()),
+            correccion: Some(format!(
+                "Verificar que el porcentaje superior al {:.0}% corresponda a un contrato EPC o al incremento por oferta baja del Art. 85 de la LOSNCP; en caso contrario, ajustar la garantía al {:.0}% = ${umbral_monto:.2}.",
+                umbral_pct * 100.0, umbral_pct * 100.0
+            )),
+        }),
+        Some(p) => Some(Hallazgo {
+            severidad: "medio".to_string(),
+            titulo: "Garantía de fiel cumplimiento insuficiente".to_string(),
+            detalle: format!(
+                "El texto indica una garantía de fiel cumplimiento del {p:.0}% pero para un monto de ${monto:.2} corresponde el {:.0}% (${umbral_monto:.2}) según el Art. 85 de la LOSNCP.",
+                umbral_pct * 100.0
+            ),
+            evidencia: None,
+            referencia: referencia_tema(&[], "garantia"),
+            base_legal: Some("LOSNCP Art. 85 - garantía de fiel cumplimiento (5% del valor del contrato)".to_string()),
+            correccion: Some(format!(
+                "Elevar la garantía de fiel cumplimiento al menos al {:.0}% = ${umbral_monto:.2}.",
+                umbral_pct * 100.0
+            )),
+        }),
+        None => Some(Hallazgo {
+            severidad: "medio".to_string(),
+            titulo: "Garantía de fiel cumplimiento sin porcentaje especificado".to_string(),
+            detalle: format!(
+                "El texto menciona garantía de fiel cumplimiento pero no especifica el porcentaje. Para ${monto:.2} debería ser al menos del {:.0}% (${umbral_monto:.2}).",
+                umbral_pct * 100.0
+            ),
+            evidencia: None,
+            referencia: referencia_tema(&[], "garantia"),
+            base_legal: Some("LOSNCP Art. 85 - garantía de fiel cumplimiento (5% del valor del contrato)".to_string()),
+            correccion: Some(format!(
+                "Especificar el porcentaje de la garantía de fiel cumplimiento (mínimo {:.0}% = ${umbral_monto:.2}).",
+                umbral_pct * 100.0
+            )),
+        }),
+    }
+}
+
+/// Extrae items con CPC, detalle y valor de un texto de documento
+/// (ET/TDR, Pliego o Contrato). Intenta patrones comunes de tablas.
+fn extraer_items_documento(texto: &str) -> Vec<ItemComparativo> {
+    let mut items: Vec<ItemComparativo> = Vec::new();
+    // Divide por líneas y busca líneas con patrón: detalle ... CPC ... valor
+    for linea in texto.lines() {
+        let linea = linea.trim();
+        if linea.is_empty() || linea.len() < 10 {
+            continue;
+        }
+        // Busca CPC (patrón como 3525011366 o con puntos)
+        let cpc = extraer_cpc_linea(linea);
+        // Busca valor monetario en la línea
+        let valor = extraer_valor_linea(linea);
+        // El detalle es la línea limpia sin el CPC y valor al final
+        let detalle = limpiar_detalle(linea);
+        if detalle.is_empty() {
+            continue;
+        }
+        items.push(ItemComparativo {
+            detalle,
+            cpc,
+            valor_et_tdr: valor,
+            valor_pliego: None,
+            valor_contrato: None,
+            diferencia_valor: None,
+            diferencia_pct: None,
+            cpc_faltante_en: Vec::new(),
+        });
+    }
+    items
+}
+
+/// Extrae código CPC de una línea (patrón de 8-10 dígitos, opcionalmente con puntos).
+fn extraer_cpc_linea(linea: &str) -> Option<String> {
+    // Busca secuencias de 8+ dígitos, opcionalmente con puntos intermedios
+    for token in linea.split_whitespace() {
+        let limpio = token.trim_matches(|c: char| !(c.is_ascii_digit() || c == '.'));
+        let solo_digitos = limpio.replace('.', "");
+        if solo_digitos.len() >= 8 && solo_digitos.chars().all(|c| c.is_ascii_digit()) {
+            return Some(limpio.to_string());
+        }
+    }
+    None
+}
+
+/// Extrae valor monetario de una línea.
+fn extraer_valor_linea(linea: &str) -> Option<f64> {
+    let normalizado = linea.to_lowercase();
+    let pos = normalizado.find('$').or_else(|| normalizado.find("usd"))?;
+    let desde = &normalizado[pos..];
+    let cola = if desde.starts_with('$') {
+        &desde[1..]
+    } else {
+        &desde[3..]
+    };
+    let numero: String = cola
+        .trim_start()
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+        .collect();
+    let valor = parsear_monto(&numero)?;
+    if valor > 0.0 {
+        Some(valor)
+    } else {
+        None
+    }
+}
+
+/// Limpia una línea para usarla como detalle de ítem (quita CPC y valores al final).
+fn limpiar_detalle(linea: &str) -> String {
+    let mut tokens: Vec<&str> = linea.split_whitespace().collect();
+    // Quita valor monetario al final: "$1.200,50", "USD 1200" o "1200 USD".
+    if let Some(ultimo) = tokens.last().copied() {
+        let sin_puntos = ultimo.trim_matches(|c: char| c == '.' || c == ',' || c == ';' || c == ':');
+        let es_numero = !sin_puntos.is_empty()
+            && sin_puntos.chars().any(|c| c.is_ascii_digit())
+            && sin_puntos
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == ',');
+        let con_simbolo = ultimo.starts_with('$')
+            && ultimo.chars().any(|c| c.is_ascii_digit());
+        let anterior = tokens
+            .len()
+            .checked_sub(2)
+            .map(|i| tokens[i].to_lowercase())
+            .unwrap_or_default();
+        if con_simbolo {
+            tokens.pop();
+        } else if es_numero && (anterior == "usd" || anterior.ends_with('$')) {
+            tokens.pop();
+            tokens.pop();
+        }
+    }
+    // Quita CPC al final (8+ dígitos, opcionalmente con puntos).
+    if let Some(ultimo) = tokens.last().copied() {
+        let t = ultimo.trim_matches(|c: char| c == '.' || c == ',' || c == ';' || c == ':');
+        let solo_digitos = t.replace('.', "");
+        if solo_digitos.len() >= 8 && solo_digitos.chars().all(|c| c.is_ascii_digit()) {
+            tokens.pop();
+        }
+    }
+    tokens.join(" ").trim().to_string()
+}
+
+/// Compara items entre documentos (ET/TDR, Pliego, Contrato) y genera
+/// la comparativa con diferencias de valor y CPC faltantes.
+pub fn comparar_items_documentos(
+    items_et_tdr: &[ItemComparativo],
+    items_pliego: &[ItemComparativo],
+    items_contrato: &[ItemComparativo],
+) -> Vec<ItemComparativo> {
+    // Normaliza detalles para comparación (minúsculas, sin espacios extra)
+    let normalizar_detalle = |d: &str| {
+        crate::sercop::sin_tildes(d)
+            .to_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    // Índice de items del pliego por detalle normalizado
+    let mut indice_pliego: std::collections::HashMap<String, &ItemComparativo> =
+        std::collections::HashMap::new();
+    for item in items_pliego {
+        indice_pliego.insert(normalizar_detalle(&item.detalle), item);
+    }
+
+    // Índice de items del contrato por detalle normalizado
+    let mut indice_contrato: std::collections::HashMap<String, &ItemComparativo> =
+        std::collections::HashMap::new();
+    for item in items_contrato {
+        indice_contrato.insert(normalizar_detalle(&item.detalle), item);
+    }
+
+    let mut resultado: Vec<ItemComparativo> = Vec::new();
+
+    for item_et in items_et_tdr {
+        let clave = normalizar_detalle(&item_et.detalle);
+        let mut item_comp = ItemComparativo {
+            detalle: item_et.detalle.clone(),
+            cpc: item_et.cpc.clone(),
+            valor_et_tdr: item_et.valor_et_tdr,
+            valor_pliego: None,
+            valor_contrato: None,
+            diferencia_valor: None,
+            diferencia_pct: None,
+            cpc_faltante_en: Vec::new(),
+        };
+
+        // Busca en pliego
+        if let Some(item_p) = indice_pliego.get(&clave) {
+            item_comp.valor_pliego = item_p.valor_pliego;
+            if item_p.cpc.is_some() && item_comp.cpc.is_none() {
+                item_comp.cpc = item_p.cpc.clone();
+            }
+        } else {
+            item_comp.cpc_faltante_en.push("Pliego".to_string());
+        }
+
+        // Busca en contrato
+        if let Some(item_c) = indice_contrato.get(&clave) {
+            item_comp.valor_contrato = item_c.valor_contrato;
+            if item_c.cpc.is_some() && item_comp.cpc.is_none() {
+                item_comp.cpc = item_c.cpc.clone();
+            }
+        } else {
+            item_comp.cpc_faltante_en.push("Contrato".to_string());
+        }
+
+        // Calcula diferencias
+        if let (Some(v_pliego), Some(v_contrato)) = (item_comp.valor_pliego, item_comp.valor_contrato) {
+            item_comp.diferencia_valor = Some(v_contrato - v_pliego);
+            if v_pliego > 0.0 {
+                item_comp.diferencia_pct = Some((v_contrato - v_pliego) / v_pliego * 100.0);
+            }
+        }
+
+        resultado.push(item_comp);
+    }
+
+    // Agrega items del contrato que no están en ET/TDR
+    for item_c in items_contrato {
+        let clave = normalizar_detalle(&item_c.detalle);
+        if !resultado.iter().any(|i| normalizar_detalle(&i.detalle) == clave) {
+            let mut item_comp = ItemComparativo {
+                detalle: item_c.detalle.clone(),
+                cpc: item_c.cpc.clone(),
+                valor_et_tdr: None,
+                valor_pliego: None,
+                valor_contrato: item_c.valor_contrato,
+                diferencia_valor: None,
+                diferencia_pct: None,
+                cpc_faltante_en: vec!["ET/TDR".to_string(), "Pliego".to_string()],
+            };
+            resultado.push(item_comp);
+        }
+    }
+
+    resultado
+}
+
+/// Compara la tabla de ítems (detalle, CPC, valor) entre las secciones del
+/// texto (Especificaciones Técnicas/TDR vs Pliego vs Contrato). Devuelve
+/// los ítems cotejados y su resumen; vacío si no hay ítems con datos.
+fn comparar_items_bundle(texto: &str) -> (Vec<ItemComparativo>, String) {
+    let secciones = secciones_del_texto(texto);
+    let items_de = |tipo: &str| -> Vec<ItemComparativo> {
+        secciones
+            .iter()
+            .filter(|(t, _)| t == tipo)
+            .flat_map(|(_, cuerpo)| extraer_items_documento(cuerpo))
+            .collect()
+    };
+    let mut et_tdr = items_de("Especificaciones Técnicas");
+    et_tdr.extend(items_de("Términos de Referencia"));
+    let pliego = items_de("Pliego");
+    let contrato = items_de("Contrato");
+    if et_tdr.is_empty() && pliego.is_empty() && contrato.is_empty() {
+        return (Vec::new(), String::new());
+    }
+    let items = comparar_items_documentos(&et_tdr, &pliego, &contrato);
+    let resumen = resumen_comparativa(&items);
+    (items, resumen)
+}
+
+/// Genera el resumen de la comparativa.
+pub fn resumen_comparativa(items: &[ItemComparativo]) -> String {
+    let total = items.len();
+    let con_valor_contrato = items.iter().filter(|i| i.valor_contrato.is_some()).count();
+    let con_divergencia = items
+        .iter()
+        .filter(|i| {
+            i.diferencia_valor
+                .map(|d| d.abs() > 0.01)
+                .unwrap_or(false)
+        })
+        .count();
+    let con_cpc_faltante = items
+        .iter()
+        .filter(|i| !i.cpc_faltante_en.is_empty())
+        .count();
+    let total_valor_contrato: f64 = items
+        .iter()
+        .filter_map(|i| i.valor_contrato)
+        .sum();
+    let total_valor_pliego: f64 = items
+        .iter()
+        .filter_map(|i| i.valor_pliego)
+        .sum();
+
+    format!(
+        "Ítems cotejados: {total}. Con valor en contrato: {con_valor_contrato}. \
+        Con divergencia de valor: {con_divergencia}. CPC faltante en algún documento: {con_cpc_faltante}. \
+        Valor total contrato: ${total_valor_contrato:.2}. Valor total pliego: ${total_valor_pliego:.2}."
+    )
+}
+
+/// Hallazgos deterministas de un texto: chequeos de presencia sobre el
+/// texto normalizado (garantía, anticipo, plazo, pago, multas,
+/// presupuesto, requisitos, vigencia, evaluación, cronograma) con
+/// corrección recomendada. `monto_referencial` habilita el chequeo del
+/// porcentaje de garantía de fiel cumplimiento según RGLOSNCP.
+fn hallazgos_basicos(
+    texto: &str,
+    pasajes: &[String],
+    requisitos: &[String],
+    monto_referencial: Option<f64>,
+) -> Vec<Hallazgo> {
     // El metadato proceso.xml no cuenta como mención en la prosa.
     let texto_sin_xml = sin_seccion_proceso_xml(texto);
     let texto = texto_sin_xml.as_str();
@@ -1417,10 +2688,12 @@ fn hallazgos_basicos(texto: &str, pasajes: &[String], requisitos: &[String]) -> 
                 detalle: detalle.to_string(),
                 evidencia,
                 referencia: referencia_para(tema),
+                base_legal: None,
+                correccion: None,
             });
         };
 
-    if !normalizado.contains("garantia de fiel cumplimiento") {
+    if monto_referencial.is_none() && !normalizado.contains("garantia de fiel cumplimiento") {
         hallazgo(
             "medio",
             "Garantía de fiel cumplimiento no mencionada",
@@ -1552,6 +2825,102 @@ fn hallazgos_basicos(texto: &str, pasajes: &[String], requisitos: &[String]) -> 
             None,
         );
     }
+    // Requisitos mínimos esperados: los ausentes se listan juntos.
+    let faltantes: Vec<&str> = [
+        ("equipo minim", "equipo mínimo"),
+        ("personal tecnic", "personal técnico"),
+        ("apoyo tecnolog", "apoyo tecnológico"),
+        ("vigencia tecnolog", "vigencia tecnológica"),
+        ("experiencia", "experiencia"),
+    ]
+    .iter()
+    .filter(|(marca, _)| !normalizado.contains(marca))
+    .map(|(_, nombre)| *nombre)
+    .collect();
+    if !faltantes.is_empty() {
+        hallazgo(
+            "medio",
+            "Requisitos mínimos incompletos",
+            &format!(
+                "No se encontraron en el texto: {}. Verifica que el pliego los exija según la naturaleza y monto del proceso, sin ser excluyentes.",
+                faltantes.join(", ")
+            ),
+            "requisito",
+            None,
+        );
+    }
+    // Criterios de mejor valor por dinero (no solo precio).
+    if ![
+        "mejor valor",
+        "valor por dinero",
+        "costo-beneficio",
+        "costo beneficio",
+        "calidad-precio",
+        "relacion calidad",
+    ]
+    .iter()
+    .any(|t| normalizado.contains(t))
+    {
+        hallazgo(
+            "leve",
+            "Criterios de mejor valor por dinero no mencionados",
+            "El texto no menciona criterios de mejor valor por dinero (calidad, costo-beneficio, relación calidad-precio). La evaluación debería considerar más que el precio.",
+            "evaluacion",
+            None,
+        );
+    }
+    // Certificación presupuestaria: respaldo del monto del proceso.
+    if !normalizado.contains("certificacion presupuestaria")
+        && !normalizado.contains("certificado presupuestario")
+        && !normalizado.contains("certificacion de disponibilidad")
+    {
+        hallazgo(
+            "medio",
+            "Certificación presupuestaria no mencionada",
+            "El texto no menciona la certificación presupuestaria que respalda el monto del proceso. Inclúyela en el expediente antes de publicar.",
+            "presupuesto",
+            None,
+        );
+    }
+    // Cotejo con la ley y el reglamento: sin base legal no hay citas.
+    if pasajes.is_empty() {
+        hallazgo(
+            "leve",
+            "Sin base legal para cotejar con la ley y el reglamento",
+            "No hay documentos normativos cargados: agrégalos en «Base legal» para que el análisis coteje los requisitos con el RGLOSNCP vigente.",
+            "requisito",
+            None,
+        );
+    }
+    // Garantía de fiel cumplimiento vs. monto del proceso (RGLOSNCP).
+    if let Some(h) = hallazgo_garantia_fiel_por_monto(texto, monto_referencial) {
+        salida.push(h);
+    }
+    // Correcciones recomendadas genéricas por chequeo (sin citar
+    // artículos: la base legal aquí queda en la referencia al corpus).
+    for h in salida.iter_mut() {
+        // No pisar correcciones ya construidas (p. ej. las de garantía por monto).
+        if h.correccion.is_some() {
+            continue;
+        }
+        h.correccion = match h.titulo.as_str() {
+            "Garantía de fiel cumplimiento no mencionada" => Some("Incorporar en el pliego la garantía de fiel cumplimiento indicando porcentaje y momento de constitución, conforme a la normativa vigente (RGLOSNCP).".to_string()),
+            "Anticipo sin garantía de anticipo" => Some("Exigir garantía de anticipo por el monto anticipado o eliminar el anticipo del pliego.".to_string()),
+            "Plazo de ejecución no mencionado" => Some("Fijar el plazo de ejecución y el cronograma de entrega de forma realista y verificable.".to_string()),
+            "Forma de pago no mencionada" => Some("Definir la forma de pago (anticipo, planilla, contra entrega o hitos) con montos y condiciones.".to_string()),
+            "Multas o penalidades no mencionadas" => Some("Establecer multas por atraso no menores al mínimo legal diario sobre las obligaciones pendientes.".to_string()),
+            "Presupuesto referencial no mencionado" => Some("Incorporar el presupuesto referencial sustentado en el estudio de mercado.".to_string()),
+            "Requisitos mínimos no identificables" => Some("Ajustar los requisitos mínimos a la naturaleza y monto del proceso, evitando exigencias excluyentes sin sustento.".to_string()),
+            "Vigencia de la oferta no mencionada" => Some("Indicar la vigencia de la oferta y su plazo de validez.".to_string()),
+            "Criterios de evaluación no mencionados" => Some("Definir parámetros de evaluación objetivos y medibles (cumple/no cumple y puntaje).".to_string()),
+            "Cronograma no mencionado" => Some("Incorporar el cronograma del proceso con fechas de cada etapa.".to_string()),
+            "Requisitos mínimos incompletos" => Some("Incluir equipo mínimo, personal técnico, apoyo y vigencia tecnológica y experiencia según el objeto y monto, sin exigencias excluyentes.".to_string()),
+            "Criterios de mejor valor por dinero no mencionados" => Some("Definir criterios de mejor valor por dinero (calidad, costo-beneficio, relación calidad-precio) además del precio.".to_string()),
+            "Certificación presupuestaria no mencionada" => Some("Agregar la certificación presupuestaria que respalda el monto del proceso.".to_string()),
+            "Sin base legal para cotejar con la ley y el reglamento" => Some("Cargar la ley y el reglamento vigentes en la base legal para poder cotejarlos.".to_string()),
+            _ => None,
+        };
+    }
     salida
 }
 
@@ -1644,14 +3013,28 @@ const TIPOS_REFERENCIA: [&str; 4] = [
 
 /// Clasifica un documento por su nombre (+categoría SOCE si la trae)
 /// normalizados sin tildes. Orden de reglas (importa: un nombre puede
-/// mencionar varios tipos): Estudio de Mercado → Especificaciones
+/// mencionar varios tipos): Estudio de Mercado → Certificación
+/// Presupuestaria → PAC (`plan anual` o token `pac`) → Especificaciones
 /// Técnicas → Informe de Necesidad → Términos de Referencia (incl. token
-/// `tdr` como segmento) → Pliego (o `.ushay`) → Otro.
+/// `tdr` como segmento) → Resolución → Pliego (o `.ushay`) → Otro.
+/// `certificacion presupuestaria` va antes que PAC porque
+/// `certificacion pac` debe caer en PAC por su token, sin pisar la
+/// presupuestaria.
 pub fn clasificar_tipo_documento(nombre: &str, categoria: Option<&str>) -> &'static str {
     let unido = format!("{} {}", nombre, categoria.unwrap_or(""));
     let norm = crate::sercop::sin_tildes(&unido).to_lowercase();
     if norm.contains("estudio de mercado") || norm.contains("estudio_mercado") {
         return "Estudio de Mercado";
+    }
+    if norm.contains("certificacion presupuestaria") {
+        return "Certificación Presupuestaria";
+    }
+    let es_segmento = |tok: &str| {
+        norm.split(|c: char| !c.is_alphanumeric())
+            .any(|seg| seg == tok)
+    };
+    if norm.contains("plan anual") || es_segmento("pac") {
+        return "PAC";
     }
     if norm.contains("especificaciones tecnicas") || norm.contains("especificacion tecnica") {
         return "Especificaciones Técnicas";
@@ -1661,11 +3044,17 @@ pub fn clasificar_tipo_documento(nombre: &str, categoria: Option<&str>) -> &'sta
     {
         return "Informe de Necesidad";
     }
-    let es_tdr = norm
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|seg| seg == "tdr");
-    if norm.contains("terminos de referencia") || es_tdr {
+    if norm.contains("terminos de referencia") || es_segmento("tdr") {
         return "Términos de Referencia";
+    }
+    if norm.contains("resolucion") {
+        return "Resolución";
+    }
+    if norm.contains("garantia") {
+        return "Garantía";
+    }
+    if norm.contains("oferta") {
+        return "Oferta";
     }
     if norm.contains("pliego") || norm.contains("ushay") {
         return "Pliego";
@@ -1835,6 +3224,308 @@ fn porcentaje_1dec(valor: f64) -> f64 {
     (valor * 10.0).round() / 10.0
 }
 
+/// Pares (criterio, puntaje) detectados en un texto: oraciones que mencionan
+/// puntos/ponderación/calificación con un número. El criterio son las
+/// primeras palabras de la oración (clave de comparación entre documentos).
+fn puntajes_seccion(cuerpo: &str) -> Vec<(String, f64)> {
+    let mut salida: Vec<(String, f64)> = Vec::new();
+    for oracion in oraciones_legibles(cuerpo) {
+        let norm = crate::sercop::sin_tildes(&oracion).to_lowercase();
+        if !(norm.contains("punt")
+            || norm.contains("ponderacion")
+            || norm.contains("calificacion"))
+        {
+            continue;
+        }
+        let numero = norm.split_whitespace().find_map(|t| {
+            let limpio = t.trim_matches(|c: char| !c.is_ascii_digit() && c != '.' && c != ',');
+            let limpio = limpio.trim_end_matches('%');
+            limpio.replace(',', ".").parse::<f64>().ok()
+        });
+        if let Some(puntos) = numero {
+            if !(0.0..=100.0).contains(&puntos) {
+                continue;
+            }
+            let criterio: String = oracion
+                .split_whitespace()
+                .take(6)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_lowercase();
+            salida.push((criterio, puntos));
+            if salida.len() >= 12 {
+                break;
+            }
+        }
+    }
+    salida
+}
+
+/// ¿Dos criterios de calificación corresponden al mismo? (3 primeras palabras)
+fn misma_clave_puntaje(a: &str, b: &str) -> bool {
+    let clave = |s: &str| {
+        s.split_whitespace()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    !clave(a).is_empty() && clave(a) == clave(b)
+}
+
+/// Orden canónico de tipos cotejables (incluye los ampliados).
+const TIPOS_CANONICOS_COTEJO: [&str; 10] = [
+    "PAC",
+    "Informe de Necesidad",
+    "Estudio de Mercado",
+    "Especificaciones Técnicas",
+    "Términos de Referencia",
+    "Certificación Presupuestaria",
+    "Resolución",
+    "Garantía",
+    "Oferta",
+    "Otro",
+];
+
+/// Códigos CPC mencionados cerca de la etiqueta «CPC» (hasta 40 chars
+/// después): secuencias de 8–10 dígitos o punteadas tipo `85330.00.1`.
+/// Dedupe conservando orden, tope 5. Sin etiqueta no se toman números
+/// sueltos (evita falsos positivos de montos/fechas).
+fn cpc_seccion(cuerpo: &str) -> Vec<String> {
+    let norm: Vec<char> = crate::sercop::sin_tildes(cuerpo)
+        .to_lowercase()
+        .chars()
+        .collect();
+    let mut salida: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i + 2 < norm.len() {
+        if norm[i] == 'c' && norm[i + 1] == 'p' && norm[i + 2] == 'c' {
+            let fin = (i + 43).min(norm.len());
+            let ventana: String = norm[i + 3..fin].iter().collect();
+            for token in ventana.split_whitespace() {
+                let tok = token
+                    .trim_matches(|c: char| !(c.is_ascii_digit() || c == '.'))
+                    .trim_end_matches('.');
+                let es_codigo = if tok.contains('.') {
+                    let partes: Vec<&str> = tok.split('.').collect();
+                    let total_digitos: usize = partes.iter().map(|p| p.len()).sum();
+                    (2..=5).contains(&partes.len())
+                        && (3..=5).contains(&partes[0].len())
+                        && partes.iter().all(|p| {
+                            !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit())
+                        })
+                        && (7..=12).contains(&total_digitos)
+                } else {
+                    (8..=10).contains(&tok.len()) && tok.chars().all(|c| c.is_ascii_digit())
+                };
+                if es_codigo && !salida.contains(&tok.to_string()) {
+                    salida.push(tok.to_string());
+                    if salida.len() >= 5 {
+                        return salida;
+                    }
+                }
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    salida
+}
+
+/// Tokens del objeto (normalizados, sin stopwords livianas) para Jaccard.
+fn tokens_objeto(oracion: &str) -> std::collections::HashSet<String> {
+    const STOP: [&str; 9] = ["de", "la", "el", "en", "y", "a", "los", "las", "un"];
+    crate::sercop::sin_tildes(oracion)
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 2 && !STOP.contains(w))
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// Oración del objeto: la primera legible que menciona «objeto» (si
+/// hay) o la primera legible; más su conjunto de tokens.
+fn objeto_seccion(cuerpo: &str) -> Option<(String, std::collections::HashSet<String>)> {
+    let legibles = oraciones_legibles(cuerpo);
+    let elegida = legibles
+        .iter()
+        .find(|o| {
+            crate::sercop::sin_tildes(o)
+                .to_lowercase()
+                .contains("objeto")
+        })
+        .or_else(|| legibles.first())?;
+    Some((elegida.clone(), tokens_objeto(elegida)))
+}
+
+/// Similitud Jaccard entre dos conjuntos de tokens.
+fn jaccard(a: &std::collections::HashSet<String>, b: &std::collections::HashSet<String>) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f64;
+    let union = a.union(b).count() as f64;
+    inter / union
+}
+
+/// Categorías de forma de pago presentes (normalizado).
+fn forma_pago_seccion(cuerpo: &str) -> Vec<&'static str> {
+    let norm = crate::sercop::sin_tildes(cuerpo).to_lowercase();
+    let mut salida = Vec::new();
+    if norm.contains("anticipo") {
+        salida.push("anticipo");
+    }
+    if norm.contains("contra entrega") {
+        salida.push("contra entrega");
+    }
+    if norm.contains("planilla") {
+        salida.push("por planilla");
+    }
+    if norm.contains("hitos") {
+        salida.push("por hitos");
+    }
+    if norm.contains("pago total") || norm.contains("pago unico") {
+        salida.push("pago total");
+    }
+    salida
+}
+
+/// Primera fecha legible del cuerpo como ISO `yyyy-mm-dd` (+ su oración).
+/// Formatos: `yyyy-mm-dd`, `dd-mm-yyyy`, `dd/mm/yyyy`, `yyyy/mm/dd` y
+/// «d de <mes> de yyyy» con meses en español.
+fn fecha_seccion(cuerpo: &str) -> Option<(String, String)> {
+    for oracion in oraciones_legibles(cuerpo) {
+        if let Some(iso) = extraer_fecha_iso(&oracion) {
+            return Some((iso, oracion));
+        }
+    }
+    None
+}
+
+fn extraer_fecha_iso(oracion: &str) -> Option<String> {
+    let valida = |y: i64, m: i64, d: i64| -> Option<String> {
+        if (1900..=2100).contains(&y) && (1..=12).contains(&m) && (1..=31).contains(&d) {
+            Some(format!("{:04}-{:02}-{:02}", y, m, d))
+        } else {
+            None
+        }
+    };
+    for tok in oracion.split_whitespace() {
+        let t = tok.trim_matches(|c: char| !(c.is_ascii_digit() || c == '-' || c == '/'));
+        let sep = if t.contains('-') {
+            '-'
+        } else if t.contains('/') {
+            '/'
+        } else {
+            continue;
+        };
+        let partes: Vec<&str> = t.split(sep).collect();
+        if partes.len() != 3
+            || !partes
+                .iter()
+                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            continue;
+        }
+        let v: Vec<i64> = partes.iter().filter_map(|p| p.parse().ok()).collect();
+        if v.len() != 3 {
+            continue;
+        }
+        let encontrada = if partes[0].len() == 4 {
+            valida(v[0], v[1], v[2])
+        } else if partes[2].len() == 4 {
+            valida(v[2], v[1], v[0])
+        } else {
+            None
+        };
+        if encontrada.is_some() {
+            return encontrada;
+        }
+    }
+    let norm = crate::sercop::sin_tildes(oracion).to_lowercase();
+    let toks: Vec<&str> = norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    const MESES: [&str; 12] = [
+        "enero",
+        "febrero",
+        "marzo",
+        "abril",
+        "mayo",
+        "junio",
+        "julio",
+        "agosto",
+        "septiembre",
+        "octubre",
+        "noviembre",
+        "diciembre",
+    ];
+    if toks.len() >= 5 {
+        for i in 0..toks.len() - 4 {
+            if toks[i + 1] == "de" && toks[i + 3] == "de" {
+                if let (Ok(d), Ok(y)) = (toks[i].parse::<i64>(), toks[i + 4].parse::<i64>()) {
+                    if let Some(midx) = MESES.iter().position(|m| *m == toks[i + 2]) {
+                        if let Some(iso) = valida(y, midx as i64 + 1, d) {
+                            return Some(iso);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Tipos del expediente completo, en el orden del checklist. Lista única
+/// para el cotejo por secciones y para el cotejo por nombres del USHAY
+/// desempaquetado (Fase 4).
+const REQUERIDOS_CHECKLIST: [&str; 10] = [
+    "Pliego",
+    "PAC",
+    "Informe de Necesidad",
+    "Estudio de Mercado",
+    "Términos de Referencia",
+    "Especificaciones Técnicas",
+    "Certificación Presupuestaria",
+    "Resolución",
+    "Garantía",
+    "Oferta",
+];
+
+/// Checklist determinista de documentos faltantes: vacío si hay menos
+/// de 2 secciones o todas son «Otro» (análisis de un solo documento).
+fn checklist_faltantes(secciones: &[(String, String)]) -> Vec<String> {
+    if secciones.len() < 2 || secciones.iter().all(|(t, _)| t == "Otro") {
+        return Vec::new();
+    }
+    REQUERIDOS_CHECKLIST
+        .iter()
+        .filter(|tipo| !secciones.iter().any(|(t, _)| t == *tipo))
+        .map(|tipo| format!("No se encontró entre los documentos analizados: {tipo}."))
+        .collect()
+}
+
+/// Tipos del expediente que faltan entre los nombres dados (p. ej. los
+/// documentos internos de un USHAY desempaquetado). Clasifica solo el
+/// segmento tras «»» de cada nombre (el padre `.ushay` sesgaría a
+/// «Pliego» a todo interno sin marca propia).
+pub fn checklist_ushay_faltantes(nombres: &[String]) -> Vec<String> {
+    let mut presentes: Vec<&'static str> = Vec::new();
+    for nombre in nombres {
+        let segmento = nombre.rsplit('»').next().unwrap_or(nombre).trim();
+        let tipo = clasificar_tipo_documento(segmento, None);
+        if !presentes.contains(&tipo) {
+            presentes.push(tipo);
+        }
+    }
+    REQUERIDOS_CHECKLIST
+        .iter()
+        .filter(|tipo| !presentes.iter().any(|p| p == *tipo))
+        .map(|tipo| tipo.to_string())
+        .collect()
+}
+
 /// Cotejo determinístico pliego vs documentos de referencia presentes en
 /// el texto (secciones `=== [Tipo] …`). Sin encabezados (un solo
 /// documento) ⇒ vacío. Con encabezados pero sin Pliego ⇒ solo la línea
@@ -1845,9 +3536,8 @@ fn contraste_basico(texto: &str) -> Vec<String> {
         return Vec::new();
     }
     let pliego = secciones.iter().find(|(t, _)| t == "Pliego");
-    // Tipos no-Pliego presentes en orden canónico (Otro al final).
     let mut tipos_presentes: Vec<&str> = Vec::new();
-    for tipo in TIPOS_REFERENCIA.iter().chain(["Otro"].iter()) {
+    for tipo in TIPOS_CANONICOS_COTEJO.iter() {
         if secciones.iter().any(|(t, _)| t == tipo) {
             tipos_presentes.push(tipo);
         }
@@ -1877,8 +3567,20 @@ fn contraste_basico(texto: &str) -> Vec<String> {
         ));
     }
     let pres_pliego = presupuesto_de_seccion(cuerpo_pliego).map(|(_, m)| m);
+    let cpc_pliego = cpc_seccion(cuerpo_pliego);
+    let objeto_pliego = objeto_seccion(cuerpo_pliego).map(|(_, toks)| toks);
+    let pago_pliego = forma_pago_seccion(cuerpo_pliego);
+    let garantia_pliego = garantia_pct_seccion(cuerpo_pliego);
+    let garantia_anticipo_pliego = garantia_anticipo_pct_seccion(cuerpo_pliego);
+    let puntajes_pliego = puntajes_seccion(cuerpo_pliego);
     let mut lineas_presupuesto: Vec<String> = Vec::new();
+    let mut lineas_garantia: Vec<String> = Vec::new();
+    let mut lineas_requisitos: Vec<String> = Vec::new();
+    let mut lineas_puntajes: Vec<String> = Vec::new();
+    let mut lineas_cpc: Vec<String> = Vec::new();
+    let mut lineas_objeto: Vec<String> = Vec::new();
     let mut lineas_plazo: Vec<String> = Vec::new();
+    let mut lineas_pago: Vec<String> = Vec::new();
     for tipo in &tipos_presentes {
         let cuerpo_ref = secciones
             .iter()
@@ -1917,6 +3619,40 @@ fn contraste_basico(texto: &str) -> Vec<String> {
             )),
             (None, None) => {}
         }
+        let cpc_ref = cpc_seccion(cuerpo_ref);
+        match (cpc_ref.is_empty(), cpc_pliego.is_empty()) {
+            (false, false) => {
+                let comun = cpc_ref.iter().find(|c| cpc_pliego.contains(c));
+                match comun {
+                    Some(c) => lineas_cpc.push(format!("{tipo} vs pliego: CPC coincide ({c}).")),
+                    None => lineas_cpc.push(format!(
+                        "{tipo} vs pliego: CPC difiere — {tipo} [{}], pliego [{}].",
+                        cpc_ref.join(", "),
+                        cpc_pliego.join(", ")
+                    )),
+                }
+            }
+            (false, true) => lineas_cpc.push(format!(
+                "{tipo} vs pliego: CPC consta solo en {tipo} ([{}]).",
+                cpc_ref.join(", ")
+            )),
+            (true, false) => lineas_cpc.push(format!(
+                "{tipo} vs pliego: CPC consta solo en el pliego ([{}]).",
+                cpc_pliego.join(", ")
+            )),
+            (true, true) => {}
+        }
+        if let (Some(objeto_ref), Some(objeto_p)) = (
+            objeto_seccion(cuerpo_ref).map(|(_, toks)| toks),
+            &objeto_pliego,
+        ) {
+            let sim = jaccard(&objeto_ref, objeto_p);
+            if sim < 0.4 {
+                lineas_objeto.push(format!("{tipo} vs pliego: objeto difiere sustancialmente."));
+            } else if sim >= 0.8 {
+                lineas_objeto.push(format!("{tipo} vs pliego: objeto coincide."));
+            }
+        }
         if let (Some((_, dias_ref)), Some((_, dias_pliego))) = (
             plazo_de_seccion(cuerpo_ref),
             plazo_de_seccion(cuerpo_pliego),
@@ -1936,11 +3672,164 @@ fn contraste_basico(texto: &str) -> Vec<String> {
                 ));
             }
         }
+        let pago_ref = forma_pago_seccion(cuerpo_ref);
+        if !pago_ref.is_empty()
+            && !pago_pliego.is_empty()
+            && pago_ref.iter().any(|c| !pago_pliego.contains(c))
+            || (!pago_ref.is_empty()
+                && !pago_pliego.is_empty()
+                && pago_pliego.iter().any(|c| !pago_ref.contains(c)))
+        {
+            lineas_pago.push(format!(
+                "{tipo} vs pliego: forma de pago difiere ({tipo}: {}; pliego: {}).",
+                pago_ref.join(", "),
+                pago_pliego.join(", ")
+            ));
+        }
+        if let (Some(g_ref), Some(g_pliego)) =
+            (garantia_pct_seccion(cuerpo_ref), garantia_pliego)
+        {
+            if (g_ref - g_pliego).abs() > 0.01 {
+                lineas_garantia.push(format!(
+                    "{tipo} vs pliego: garantía de fiel cumplimiento difiere — {tipo} {}%, pliego {}%.",
+                    numero_contexto(g_ref),
+                    numero_contexto(g_pliego)
+                ));
+            }
+        }
+        if let (Some(g_ref), Some(g_pliego)) = (
+            garantia_anticipo_pct_seccion(cuerpo_ref),
+            garantia_anticipo_pliego,
+        ) {
+            if (g_ref - g_pliego).abs() > 0.01 {
+                lineas_garantia.push(format!(
+                    "{tipo} vs pliego: garantía de anticipo difiere — {tipo} {}%, pliego {}%.",
+                    numero_contexto(g_ref),
+                    numero_contexto(g_pliego)
+                ));
+            }
+        }
+        // Requisitos por categoría: lo que exige el pliego y la referencia
+        // no menciona.
+        for (marca, nombre) in [
+            ("experiencia", "experiencia"),
+            ("equipo minimo", "equipo mínimo"),
+            ("personal tecnico", "personal técnico"),
+            ("puntaje", "parámetros de calificación"),
+        ] {
+            let en_pliego = crate::sercop::sin_tildes(cuerpo_pliego)
+                .to_lowercase()
+                .contains(marca);
+            let en_ref = crate::sercop::sin_tildes(cuerpo_ref)
+                .to_lowercase()
+                .contains(marca);
+            if en_pliego && !en_ref {
+                lineas_requisitos.push(format!(
+                    "{tipo} vs pliego: el pliego exige «{nombre}» y {tipo} no lo menciona."
+                ));
+            }
+        }
+        // Puntajes: mismo criterio con distinto valor entre documentos.
+        for (criterio, puntos) in puntajes_seccion(cuerpo_ref) {
+            if let Some((_, puntos_pliego)) = puntajes_pliego
+                .iter()
+                .find(|(c, _)| misma_clave_puntaje(&criterio, c))
+            {
+                if (puntos - puntos_pliego).abs() > 0.01 {
+                    lineas_puntajes.push(format!(
+                        "{tipo} vs pliego: puntaje difiere en «{criterio}» — {tipo} {}, pliego {}.",
+                        numero_contexto(puntos),
+                        numero_contexto(*puntos_pliego)
+                    ));
+                }
+            }
+        }
     }
     lineas.extend(lineas_presupuesto);
+    lineas.extend(lineas_cpc);
+    lineas.extend(lineas_objeto);
     lineas.extend(lineas_plazo);
-    lineas.truncate(12);
+    lineas.extend(lineas_pago);
+    lineas.extend(lineas_garantia);
+    lineas.extend(lineas_requisitos);
+    lineas.extend(lineas_puntajes);
+    // Cronología documental: fechas por tipo en orden de flujo.
+    let mut crono: Vec<String> = Vec::new();
+    for tipo in [
+        "PAC",
+        "Informe de Necesidad",
+        "Estudio de Mercado",
+        "Especificaciones Técnicas",
+        "Términos de Referencia",
+        "Certificación Presupuestaria",
+        "Pliego",
+        "Resolución",
+        "Otro",
+    ] {
+        if let Some((_, cuerpo)) = secciones.iter().find(|(t, _)| t == tipo) {
+            if let Some((iso, _)) = fecha_seccion(cuerpo) {
+                crono.push(format!("{tipo} {iso}"));
+            }
+        }
+    }
+    if crono.len() >= 2 {
+        lineas.push(format!("Cronología documental: {}.", crono.join(" → ")));
+    }
+    lineas.truncate(14);
     lineas
+}
+
+/// Completa los campos estructurados que el modelo no trajo con la ficha
+/// determinista del texto: los criterios programados (garantías exigidas,
+/// parámetros de calificación, equipo técnico, experiencia del equipo,
+/// comparativa de ítems, criterios/caras/fases) se aplican igual con IA.
+/// Si el modelo aportó el campo, se respeta su valor.
+fn completar_ficha_determinista(destino: &mut AnalisisIA, texto: &str) {
+    let basico = resumen_basico(texto);
+    if destino.requisitos_minimos.is_empty() {
+        destino.requisitos_minimos = basico.requisitos_minimos;
+    }
+    if destino.criterios_analisis.is_empty() {
+        destino.criterios_analisis = basico.criterios_analisis;
+    }
+    if destino.caras_analisis.is_empty() {
+        destino.caras_analisis = basico.caras_analisis;
+    }
+    if destino.fases_proceso.is_empty() {
+        destino.fases_proceso = basico.fases_proceso;
+    }
+    if destino.comparativa_items.is_empty() {
+        destino.comparativa_items = basico.comparativa_items;
+    }
+    if destino.comparativa_resumen.is_empty() {
+        destino.comparativa_resumen = basico.comparativa_resumen;
+    }
+    if destino.garantias_exigidas.is_empty() {
+        destino.garantias_exigidas = basico.garantias_exigidas;
+    }
+    if destino.parametros_calificacion.is_empty() {
+        destino.parametros_calificacion = basico.parametros_calificacion;
+    }
+    if destino.equipo_tecnico.is_empty() {
+        destino.equipo_tecnico = basico.equipo_tecnico;
+    }
+    if destino.experiencia_equipo.is_empty() {
+        destino.experiencia_equipo = basico.experiencia_equipo;
+    }
+}
+
+/// Extiende los hallazgos con el cotejo determinista entre documentos del
+/// bundle (presupuestos, cobertura de requisitos de la oferta, CPC,
+/// cronología), sin duplicar títulos ya presentes (p. ej. del modelo IA).
+/// Único punto de cableado para los caminos IA y el cotejo local.
+fn extender_hallazgos_contraste(destino: &mut Vec<Hallazgo>, texto: &str) {
+    let clave = |t: &str| crate::sercop::sin_tildes(t).to_lowercase();
+    let existentes: Vec<String> = destino.iter().map(|h| clave(&h.titulo)).collect();
+    for h in hallazgos_contraste(texto) {
+        if !existentes.contains(&clave(&h.titulo)) {
+            destino.push(h);
+        }
+    }
 }
 
 /// Hallazgos graves del cotejo: presupuesto que difiere >10 % entre un
@@ -1953,33 +3842,173 @@ fn hallazgos_contraste(texto: &str) -> Vec<Hallazgo> {
     let Some((_, cuerpo_pliego)) = secciones.iter().find(|(t, _)| t == "Pliego") else {
         return Vec::new();
     };
-    let Some((_, monto_pliego)) = presupuesto_de_seccion(cuerpo_pliego) else {
-        return Vec::new();
-    };
-    if monto_pliego <= 0.0 {
-        return Vec::new();
-    }
-    let mut salida = Vec::new();
-    for tipo in TIPOS_REFERENCIA.iter().chain(["Otro"].iter()) {
+    let mut salida: Vec<Hallazgo> = Vec::new();
+    let monto_pliego = presupuesto_de_seccion(cuerpo_pliego).map(|(_, m)| m);
+    let cpc_pliego = cpc_seccion(cuerpo_pliego);
+    let objeto_pliego = objeto_seccion(cuerpo_pliego).map(|(_, toks)| toks);
+    for tipo in TIPOS_CANONICOS_COTEJO.iter() {
         let Some((_, cuerpo_ref)) = secciones.iter().find(|(t, _)| t == tipo) else {
             continue;
         };
-        let Some((oracion_ref, monto_ref)) = presupuesto_de_seccion(cuerpo_ref) else {
-            continue;
-        };
-        let pct = (monto_ref - monto_pliego) / monto_pliego * 100.0;
-        if pct.abs() > 10.0 {
+        if let (Some((oracion_ref, monto_ref)), Some(monto_p)) =
+            (presupuesto_de_seccion(cuerpo_ref), monto_pliego)
+        {
+            if monto_p > 0.0 {
+                let pct = (monto_ref - monto_p) / monto_p * 100.0;
+                // Oferta: una oferta MENOR al presupuesto es normal; solo es
+                // problema si lo SUPERA. Otros documentos: diferencia >10%.
+                let es_problema = if *tipo == "Oferta" {
+                    monto_ref > monto_p * 1.0001
+                } else {
+                    pct.abs() > 10.0
+                };
+                if es_problema {
+                    salida.push(Hallazgo {
+                        severidad: "grave".to_string(),
+                        titulo: format!("Presupuestos difieren entre {tipo} y el pliego"),
+                        detalle: format!(
+                            "{tipo} {} vs pliego {} ({}%).",
+                            formato_dinero(monto_ref),
+                            formato_dinero(monto_p),
+                            numero_contexto(porcentaje_1dec(pct))
+                        ),
+                        evidencia: Some(truncar_en(oracion_ref.trim(), 240)),
+                        referencia: None,
+                        base_legal: None,
+                        correccion: Some(format!(
+                            "Unificar el presupuesto referencial entre el {tipo} y el pliego con un mismo sustento de estudio de mercado."
+                        )),
+                    });
+                }
+            }
+        }
+        // Oferta vs pliego: debe acreditar cada requisito que el pliego
+        // exige (Fase 3). Un hallazgo por requisito no cubierto, con la
+        // oración del pliego como evidencia. Cubierto si la oferta menciona
+        // la marca del requisito o la mayoría de sus palabras clave.
+        if *tipo == "Oferta" {
+            let oferta_norm = crate::sercop::sin_tildes(cuerpo_ref).to_lowercase();
+            for fragmento in requisitos_basicos(cuerpo_pliego) {
+                let frag_norm = crate::sercop::sin_tildes(&fragmento).to_lowercase();
+                let marca_cubierta = MARCAS_REQUISITO
+                    .iter()
+                    .any(|m| frag_norm.contains(m) && oferta_norm.contains(m));
+                if marca_cubierta {
+                    continue;
+                }
+                let claves: Vec<&str> = frag_norm
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|t| t.len() >= 5)
+                    .collect();
+                let presentes = claves
+                    .iter()
+                    .filter(|t| oferta_norm.contains(**t))
+                    .count();
+                if !claves.is_empty() && (presentes as f64) / (claves.len() as f64) >= 0.6 {
+                    continue;
+                }
+                salida.push(Hallazgo {
+                    severidad: "medio".to_string(),
+                    titulo: format!(
+                        "La oferta no cubre el requisito: {}",
+                        truncar_en(&fragmento, 60)
+                    ),
+                    detalle: format!(
+                        "El pliego exige «{fragmento}» y la Oferta no lo acredita en el texto analizado."
+                    ),
+                    evidencia: Some(truncar_en(&fragmento, 240)),
+                    referencia: None,
+                    base_legal: None,
+                    correccion: Some(
+                        "Incorporar en la oferta la acreditación de este requisito antes de presentarla."
+                            .to_string(),
+                    ),
+                });
+            }
+            if presupuesto_de_seccion(cuerpo_ref).is_none() {
+                salida.push(Hallazgo {
+                    severidad: "leve".to_string(),
+                    titulo: "La oferta no indica monto".to_string(),
+                    detalle: "No se encontró el monto de la oferta; debe constar para compararlo con el presupuesto referencial.".to_string(),
+                    evidencia: None,
+                    referencia: None,
+                    base_legal: None,
+                    correccion: Some(
+                        "Incluir el monto total de la oferta con su detalle.".to_string(),
+                    ),
+                });
+            }
+        }
+        let cpc_ref = cpc_seccion(cuerpo_ref);
+        if !cpc_ref.is_empty()
+            && !cpc_pliego.is_empty()
+            && !cpc_ref.iter().any(|c| cpc_pliego.contains(c))
+        {
+            let evidencia_cpc = oraciones_legibles(cuerpo_ref)
+                .into_iter()
+                .find(|o| crate::sercop::sin_tildes(o).to_lowercase().contains("cpc"));
             salida.push(Hallazgo {
                 severidad: "grave".to_string(),
-                titulo: format!("Presupuestos difieren entre {tipo} y el pliego"),
+                titulo: format!("CPC no coincide entre {tipo} y el pliego"),
                 detalle: format!(
-                    "{tipo} {} vs pliego {} ({}%).",
-                    formato_dinero(monto_ref),
-                    formato_dinero(monto_pliego),
-                    numero_contexto(porcentaje_1dec(pct))
+                    "{tipo} [{}] vs pliego [{}].",
+                    cpc_ref.join(", "),
+                    cpc_pliego.join(", ")
                 ),
-                evidencia: Some(truncar_en(oracion_ref.trim(), 240)),
+                evidencia: evidencia_cpc.map(|o| truncar_en(o.trim(), 240)),
                 referencia: None,
+                base_legal: None,
+                correccion: Some(format!(
+                    "Alinear el CPC del pliego con el del {tipo} y verificar su coincidencia con la certificación PAC."
+                )),
+            });
+        }
+        if let (Some((oracion_obj, _)), Some(objeto_p)) =
+            (objeto_seccion(cuerpo_ref), &objeto_pliego)
+        {
+            let toks_ref = tokens_objeto(&oracion_obj);
+            if jaccard(&toks_ref, objeto_p) < 0.4 {
+                salida.push(Hallazgo {
+                    severidad: "medio".to_string(),
+                    titulo: format!("Objeto de contratación difiere entre {tipo} y el pliego"),
+                    detalle: format!(
+                        "El objeto descrito en el {tipo} y en el pliego difiere sustancialmente en el texto analizado."
+                    ),
+                    evidencia: Some(truncar_en(oracion_obj.trim(), 240)),
+                    referencia: None,
+                    base_legal: None,
+                    correccion: Some(format!(
+                        "Alinear el objeto de contratación del pliego con el descrito en el {tipo}."
+                    )),
+                });
+            }
+        }
+    }
+    // Cronología ilógica: estudio de mercado posterior al pliego.
+    let fecha_estudio = secciones
+        .iter()
+        .find(|(t, _)| t == "Estudio de Mercado")
+        .and_then(|(_, c)| fecha_seccion(c));
+    let fecha_pliego = fecha_seccion(cuerpo_pliego);
+    if let (Some((iso_estudio, oracion_estudio)), Some((iso_pliego, _))) =
+        (fecha_estudio, fecha_pliego)
+    {
+        if iso_estudio > iso_pliego {
+            salida.push(Hallazgo {
+                severidad: "medio".to_string(),
+                titulo:
+                    "Cronología documental ilógica: el Estudio de Mercado es posterior al pliego"
+                        .to_string(),
+                detalle: format!(
+                    "Estudio de Mercado {iso_estudio} posterior al pliego {iso_pliego} en el texto analizado."
+                ),
+                evidencia: Some(truncar_en(oracion_estudio.trim(), 240)),
+                referencia: None,
+                base_legal: None,
+                correccion: Some(
+                    "Rehacer la secuencia documental: el estudio de mercado debe preceder a la certificación presupuestaria y al pliego."
+                        .to_string(),
+                ),
             });
         }
     }
@@ -2016,6 +4045,8 @@ fn hallazgos_desde_modelo(valores: Vec<HallazgoParcial>) -> Vec<Hallazgo> {
             detalle: truncar_en(&detalle, 400),
             evidencia: limpio(h.evidencia),
             referencia: limpio(h.referencia),
+            base_legal: limpio(h.base_legal),
+            correccion: limpio(h.correccion),
         });
     }
     salida
@@ -2136,6 +4167,10 @@ struct HallazgoParcial {
     evidencia: Option<String>,
     #[serde(default)]
     referencia: Option<String>,
+    #[serde(default)]
+    base_legal: Option<String>,
+    #[serde(default)]
+    correccion: Option<String>,
 }
 
 /// Forma parcial devuelta por el modelo: claves del JSON pedido en el
@@ -2162,6 +4197,8 @@ struct AnalisisParcial {
     aspectos_correctos: Vec<String>,
     #[serde(default)]
     contraste_documentos: Vec<String>,
+    #[serde(default)]
+    checklist_faltantes: Vec<String>,
 }
 
 fn limpiar_lista_modelo_n(valores: Vec<String>, tope: usize) -> Vec<String> {
@@ -2635,7 +4672,7 @@ fn construir_prompt(
     } else {
         pasajes.join("\n\n")
     };
-    let mut instruccion_sistema = "Eres un analista de contratación pública ecuatoriana. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array), requisitos_minimos (array: requisitos mínimos o habilitantes exigidos en el pliego — experiencia, patrimonio, personal, certificaciones, equipo, plazos mínimos — solo lo que el texto diga), comparacion_contrato (array: SOLO si el contexto trae contrato firmado, divergencias concretas pliego vs contrato en precios, cantidades, montos o plazos; vacío si no hay contrato), hallazgos (array de objetos {severidad: \"grave\"|\"medio\"|\"leve\", titulo, detalle, evidencia (fragmento textual del documento, si aplica), referencia (pasaje [P#] relacionado, si aplica)}: errores u omisiones del pliego frente a la normativa vigente y a sus propios requisitos — graves: omisiones críticas como garantías ausentes, anticipo sin garantía que lo respalde, plazos imposibles o ausentes, requisitos imposibles de cumplir o excluyentes sin sustento, criterios de evaluación ausentes o discriminatorios, multas desproporcionadas; medios: garantía de fiel cumplimiento, plazo de ejecución, forma de pago, multas o presupuesto referencial no mencionados; leves: vigencia de la oferta, criterios de evaluación o cronograma no mencionados. Cita la evidencia textual exacta cuando exista; no afirmes incumplimientos que el texto no sustente), aspectos_correctos (array: aspectos del pliego que cumplen lo exigible según el propio texto — garantías, plazos, forma de pago, presupuesto, requisitos y demás menciones correctas — solo lo que el texto diga), contraste_documentos (array: cotejo del pliego contra las secciones presentes encabezadas === [Tipo] — Informe de Necesidad, Estudio de Mercado, Especificaciones Técnicas y Términos de Referencia — en objeto, cantidades y especificaciones/valores técnicos, presupuesto, plazos y requisitos; formato de línea \"{Tipo} vs pliego: ...\"; las diferencias de presupuesto, objeto o cantidades también deben ir como hallazgos graves). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
+    let mut instruccion_sistema = "Actúa como Auditor Experto en Contratación Pública del Ecuador (LOSNCP, RGLOSNCP, Normativa Secundaria SERCOP, COA, PGE y NCI grupo 406). Audita el expediente: 1) resumen ejecutivo y nivel de riesgo justificado; 2) matriz de consistencia entre documentos (objeto/CPC, presupuesto con/sin IVA, plazo, forma de pago, cronología y firmas: reporta solo discrepancias); 3) hallazgos con evidencia exacta (documento y texto), base legal SOLO si consta en los pasajes o el contexto entregados (nunca inventes artículos; sin respaldo en ese material, descríbela genérica sin número) y corrección recomendada; 4) checklist de documentos faltantes. Si un dato no consta, escribe 'NO CONSTA EN EL EXPEDIENTE'. Sé técnico y directo, sin glosas. Responde SOLO JSON válido con claves: resumen (string), puntos_clave (array de strings), riesgos (array), plazos (array), montos (array), requisitos_minimos (array: requisitos mínimos o habilitantes exigidos en el pliego — experiencia, patrimonio, personal, certificaciones, equipo, plazos mínimos — solo lo que el texto diga), comparacion_contrato (array: SOLO si el contexto trae contrato firmado, divergencias concretas pliego vs contrato en precios, cantidades, montos o plazos; vacío si no hay contrato), hallazgos (array de objetos {severidad: \"grave\"|\"medio\"|\"leve\", titulo, detalle, evidencia (fragmento textual del documento y su sección, si aplica), referencia (pasaje [P#] relacionado, si aplica), base_legal (norma/artículo SOLO si consta en los pasajes o el contexto entregados; nunca inventes artículos), correccion (acción correctiva recomendada concreta)}: errores u omisiones del pliego frente a la normativa vigente y a sus propios requisitos — graves: omisiones críticas como garantías ausentes, anticipo sin garantía que lo respalde, plazos imposibles o ausentes, requisitos imposibles de cumplir o excluyentes sin sustento, criterios de evaluación ausentes o discriminatorios, multas desproporcionadas; medios: garantía de fiel cumplimiento, plazo de ejecución, forma de pago, multas o presupuesto referencial no mencionados; leves: vigencia de la oferta, criterios de evaluación o cronograma no mencionados. Cita la evidencia textual exacta cuando exista; no afirmes incumplimientos que el texto no sustente), aspectos_correctos (array: aspectos del pliego que cumplen lo exigible según el propio texto — garantías, plazos, forma de pago, presupuesto, requisitos y demás menciones correctas — solo lo que el texto diga), contraste_documentos (array: cotejo del pliego contra las secciones presentes encabezadas === [Tipo] — Informe de Necesidad, Estudio de Mercado, Especificaciones Técnicas y Términos de Referencia — en objeto, cantidades y especificaciones/valores técnicos, presupuesto, plazos y requisitos; formato de línea \"{Tipo} vs pliego: ...\"; las diferencias de presupuesto, objeto o cantidades también deben ir como hallazgos graves), checklist_faltantes (array: documentos del expediente no encontrados entre los analizados — PAC, Informe de Necesidad, Estudio de Mercado, Términos de Referencia, Especificaciones Técnicas, Certificación Presupuestaria, Resolución, Pliego — con el formato \"No se encontró entre los documentos analizados: {Tipo}.\"). Básate únicamente en el texto del documento y los pasajes legales citados [P#]; no inventes normas ni cifras. En riesgos cita el pasaje [P#] cuando aplique.".to_string();
     let contenido_usuario = match contexto {
         Some(ctx) => {
             instruccion_sistema.push_str(
@@ -2690,6 +4727,105 @@ fn analisis_desde_contenido(
     let veredicto = veredicto_desde_hallazgos(&hallazgos);
     let aspectos_correctos = limpiar_lista_modelo(parcial.aspectos_correctos);
     let contraste_documentos = limpiar_lista_modelo_n(parcial.contraste_documentos, 12);
+    let checklist_modelo = limpiar_lista_modelo_n(parcial.checklist_faltantes, 12);
+    let normalizado = crate::sercop::sin_tildes(parcial.resumen.trim()).to_lowercase();
+    let mut criterios: Vec<String> = Vec::new();
+    if normalizado.contains("certific") {
+        criterios.push("certificación".to_string());
+    }
+    if normalizado.contains("poa") || normalizado.contains("plan anual") {
+        criterios.push("POA".to_string());
+    }
+    if normalizado.contains("especificacion") || normalizado.contains("especificaciones") {
+        criterios.push("especificaciones técnicas".to_string());
+    }
+    if normalizado.contains("termino") || normalizado.contains("terminos") {
+        criterios.push("términos del proceso".to_string());
+    }
+    if normalizado.contains("informe") || normalizado.contains("informes") {
+        criterios.push("informes".to_string());
+    }
+    if normalizado.contains("estudio de mercado") || normalizado.contains("estudios de mercado") {
+        criterios.push("estudios de mercado".to_string());
+    }
+    if normalizado.contains("resolucion") || normalizado.contains("resoluciones") {
+        criterios.push("resoluciones".to_string());
+    }
+    if normalizado.contains("garantia") || normalizado.contains("garantía") {
+        criterios.push("garantía de fiel cumplimiento".to_string());
+    }
+    if normalizado.contains("anticipo") {
+        criterios.push("anticipos y garantías".to_string());
+    }
+    if normalizado.contains("plazo") {
+        criterios.push("plazos de ejecución".to_string());
+    }
+    if normalizado.contains("presupuest") {
+        criterios.push("datos presupuestarios".to_string());
+    }
+    let criterios_analisis = if criterios.is_empty() {
+        vec!["revisión general".to_string()]
+    } else {
+        criterios
+    };
+
+    let mut caras: Vec<String> = Vec::new();
+    if normalizado.contains("pliego") || normalizado.contains("pliegos") {
+        caras.push("pliego".to_string());
+    }
+    if normalizado.contains("contrato") || normalizado.contains("contratos") {
+        caras.push("contrato".to_string());
+    }
+    if normalizado.contains("et") || normalizado.contains("tdr") {
+        caras.push("ET/TDR".to_string());
+    }
+    if normalizado.contains("presupuest") || normalizado.contains("budget") {
+        caras.push("presupuesto".to_string());
+    }
+    if normalizado.contains("garant") {
+        caras.push("garantías".to_string());
+    }
+    if normalizado.contains("anticipo") {
+        caras.push("anticipos".to_string());
+    }
+    if normalizado.contains("cronograma") || normalizado.contains("calendario") {
+        caras.push("cronograma".to_string());
+    }
+    if normalizado.contains("evaluaci") {
+        caras.push("criterios de evaluación".to_string());
+    }
+    let caras_analisis = if caras.is_empty() {
+        vec!["general".to_string()]
+    } else {
+        caras
+    };
+
+    let mut fases: Vec<String> = Vec::new();
+    if normalizado.contains("fase preparatoria") || normalizado.contains("preparatoria") {
+        fases.push("preparatoria".to_string());
+        fases.push("requisitos legales mínimos".to_string());
+    }
+    if normalizado.contains("fase de ejec") || normalizado.contains("ejecución") {
+        fases.push("ejecución".to_string());
+    }
+    if normalizado.contains("fase de cierre") || normalizado.contains("cierre") {
+        fases.push("cierre".to_string());
+    }
+    if normalizado.contains("resolucion") || normalizado.contains("resoluciones") {
+        fases.push("resoluciones".to_string());
+    }
+    if normalizado.contains("certific") {
+        fases.push("certificaciones".to_string());
+    }
+    if normalizado.contains("anticipo") && normalizado.contains("garant") {
+        fases.push("anticipo con garantía".to_string());
+    }
+    let fases_proceso = if fases.is_empty() {
+        vec!["desconocida".to_string()]
+    } else {
+        fases
+    };
+
     Ok(AnalisisIA {
         resumen: parcial.resumen,
         puntos_clave: parcial.puntos_clave,
@@ -2713,6 +4849,16 @@ fn analisis_desde_contenido(
         veredicto,
         aspectos_correctos,
         contraste_documentos,
+        checklist_faltantes: checklist_modelo,
+        comparativa_items: Vec::new(),
+        comparativa_resumen: String::new(),
+        criterios_analisis,
+        caras_analisis,
+        fases_proceso,
+        garantias_exigidas: vec![],
+        parametros_calificacion: vec![],
+        equipo_tecnico: vec![],
+        experiencia_equipo: vec![],
     })
 }
 
@@ -2823,10 +4969,11 @@ fn extractivo_con_contexto(
     }
     // Con pasajes reales las referencias de los hallazgos se resuelven
     // contra la base legal (resumen_basico las deja vacías).
-    basico.hallazgos = hallazgos_basicos(texto, pasajes, &basico.requisitos_minimos);
+    basico.hallazgos = hallazgos_basicos(texto, pasajes, &basico.requisitos_minimos, None);
     // Cotejo determinista entre documentos del bundle (si hay secciones)
     // y sus hallazgos graves de presupuesto ANTES de derivar el veredicto.
     basico.contraste_documentos = contraste_basico(texto);
+    basico.checklist_faltantes = checklist_faltantes(&secciones_del_texto(texto));
     basico.hallazgos.extend(hallazgos_contraste(texto));
     basico.veredicto = veredicto_desde_hallazgos(&basico.hallazgos);
     basico
@@ -2852,7 +4999,7 @@ async fn analizar_texto(
         let mut resultado =
             analizar_remoto_chat(&cfg, &sistema, &usuario, &pasajes, &contexto).await?;
         if resultado.hallazgos.is_empty() {
-            resultado.hallazgos = hallazgos_basicos(texto, &pasajes, &resultado.requisitos_minimos);
+            resultado.hallazgos = hallazgos_basicos(texto, &pasajes, &resultado.requisitos_minimos, None);
         }
         if resultado.aspectos_correctos.is_empty() {
             resultado.aspectos_correctos = aspectos_basicos(texto, &resultado.requisitos_minimos);
@@ -2860,6 +5007,10 @@ async fn analizar_texto(
         if resultado.contraste_documentos.is_empty() {
             resultado.contraste_documentos = contraste_basico(texto);
         }
+        // Checklist determinista: manda sobre la salida del modelo.
+        resultado.checklist_faltantes = checklist_faltantes(&secciones_del_texto(texto));
+        completar_ficha_determinista(&mut resultado, texto);
+        extender_hallazgos_contraste(&mut resultado.hallazgos, texto);
         resultado.veredicto = veredicto_desde_hallazgos(&resultado.hallazgos);
         return Ok(resultado);
     }
@@ -2941,7 +5092,7 @@ async fn analizar_texto(
     // los hallazgos finales (camino IA local; el extractivo ya lo trae).
     let mut resultado = resultado;
     if resultado.hallazgos.is_empty() {
-        resultado.hallazgos = hallazgos_basicos(texto, &pasajes, &resultado.requisitos_minimos);
+        resultado.hallazgos = hallazgos_basicos(texto, &pasajes, &resultado.requisitos_minimos, None);
     }
     if resultado.aspectos_correctos.is_empty() {
         resultado.aspectos_correctos = aspectos_basicos(texto, &resultado.requisitos_minimos);
@@ -2949,6 +5100,10 @@ async fn analizar_texto(
     if resultado.contraste_documentos.is_empty() {
         resultado.contraste_documentos = contraste_basico(texto);
     }
+    // Checklist determinista: manda sobre la salida del modelo.
+    resultado.checklist_faltantes = checklist_faltantes(&secciones_del_texto(texto));
+    completar_ficha_determinista(&mut resultado, texto);
+    extender_hallazgos_contraste(&mut resultado.hallazgos, texto);
     resultado.veredicto = veredicto_desde_hallazgos(&resultado.hallazgos);
     Ok(resultado)
 }
@@ -3104,6 +5259,7 @@ pub(crate) async fn analizar_pliego_en(
 
     let seleccion = seleccionar_cotejo(&ordenados);
     let mut partes: Vec<String> = Vec::new();
+    let mut ilegibles: Vec<String> = Vec::new();
     for doc in seleccion {
         let ext = if doc.nombre.contains('.') {
             doc.nombre
@@ -3114,20 +5270,22 @@ pub(crate) async fn analizar_pliego_en(
         } else {
             String::new()
         };
-        if ext.is_empty() {
-            continue;
-        }
+        // Se descarga SIEMPRE: el SERCOP entrega nombres numéricos sin
+        // extensión y el tipo real se detecta por la firma de los bytes.
         let bytes = match crate::soce::descargar_en(soce_base, &doc.url).await {
             Ok(b) => b,
-            Err(_) => continue,
+            Err(_) => {
+                ilegibles.push(format!("{} (no se pudo descargar)", doc.nombre));
+                continue;
+            }
         };
-        let texto = match extraer_texto_bytes_seguro(&bytes, &ext) {
+        let texto = match texto_de_anexo(app_data, &bytes, &ext) {
             Ok(t) => t,
-            Err(_) => continue,
+            Err(motivo) => {
+                ilegibles.push(format!("{} ({})", doc.nombre, motivo));
+                continue;
+            }
         };
-        if texto.trim().is_empty() {
-            continue;
-        }
         let categoria = doc
             .categoria
             .as_deref()
@@ -3142,7 +5300,9 @@ pub(crate) async fn analizar_pliego_en(
         ));
     }
     let bundle = truncar_en(&partes.join("\n\n"), 60_000);
-    if bundle.trim().chars().count() < MIN_TEXTO_CHARS {
+    // Con muy poco texto no se analiza: los hallazgos de ausencia serían
+    // falsos (el pliego puede estar en un anexo ilegible).
+    if bundle.trim().chars().count() < MIN_TEXTO_PLIEGO {
         return Err(err(
             "SIN_TEXTO",
             "No se encontró texto legible en los documentos del proceso.",
@@ -3153,7 +5313,7 @@ pub(crate) async fn analizar_pliego_en(
     let contexto = contexto_del_proceso(Some(sercop), Some(codigo)).await;
     let corpus = cargar_corpus_legal(app_data);
     let pasajes = pasajes_ampliados(&bundle, &corpus);
-    analizar_texto(
+    let mut resultado = analizar_texto(
         &bundle,
         pasajes,
         modelo.map(|m| m.to_string()),
@@ -3161,7 +5321,103 @@ pub(crate) async fn analizar_pliego_en(
         contexto,
         ia_remota,
     )
-    .await
+    .await?;
+    // Cobertura incompleta declarada: lo ilegible no se cuenta como ausente.
+    if !ilegibles.is_empty() {
+        resultado.hallazgos.push(Hallazgo {
+            severidad: "medio".to_string(),
+            titulo: format!(
+                "{} documentos del proceso no legibles",
+                ilegibles.len()
+            ),
+            detalle: format!(
+                "No se pudo extraer texto de: {}. El análisis NO cubre su contenido: revísalos a mano antes de concluir que algo falta.",
+                truncar_en(&ilegibles.join("; "), 500)
+            ),
+            evidencia: None,
+            referencia: None,
+            base_legal: None,
+            correccion: Some(
+                "Abrir esos documentos (p. ej. un PDF escaneado necesita OCR) y revisar su contenido."
+                    .to_string(),
+            ),
+        });
+        resultado.veredicto = veredicto_desde_hallazgos(&resultado.hallazgos);
+    }
+    Ok(resultado)
+}
+
+/// Texto de un anexo del SOCE a partir de sus bytes: si es un comprimido
+/// (RAR/ZIP/USHAY) se desempaqueta y se extrae el texto de cada entrada
+/// soportada; si es un documento, se extrae directamente. `Err` con el
+/// motivo legible cuando no aporta texto (nunca se afirma una ausencia
+/// por un documento que no se pudo leer).
+fn texto_de_anexo(
+    app_data: &Path,
+    bytes: &[u8],
+    ext_nombre: &str,
+) -> Result<String, String> {
+    // 1) Extensión del nombre soportada (ushay, docx, pdf…): manda el
+    //    extractor de documentos (el del USHAY entiende manifiesto y
+    //    proceso.xml). 2) Si no hay texto o el nombre no dice nada
+    //    (numérico del SERCOP), se decide por la firma de los bytes y un
+    //    comprimido se desempaqueta entrada por entrada.
+    let ext_nombre_soportada =
+        matches!(ext_nombre, "pdf" | "docx" | "xlsx" | "xls" | "doc" | "txt" | "ushay");
+    if ext_nombre_soportada {
+        if let Ok(t) = extraer_texto_bytes_seguro(bytes, ext_nombre) {
+            if !t.trim().is_empty() {
+                return Ok(t);
+            }
+        }
+    }
+    let ext_detectada = crate::explorador::extension_detectada(bytes);
+    let es_comprimido =
+        crate::explorador::es_rar(bytes) || matches!(ext_detectada, Some("zip"));
+    if !es_comprimido {
+        let ext = ext_detectada.unwrap_or(ext_nombre);
+        if ext.is_empty() {
+            return Err("tipo desconocido".to_string());
+        }
+        return match extraer_texto_bytes_seguro(bytes, ext) {
+            Ok(t) if !t.trim().is_empty() => Ok(t),
+            Ok(_) => Err(format!("sin texto extraíble ({ext})")),
+            Err(_) => Err(format!("no se pudo leer ({ext})")),
+        };
+    }
+    let entradas = crate::explorador::listar_entradas(app_data, bytes)
+        .map_err(|_| "comprimido ilegible".to_string())?;
+    let mut textos: Vec<String> = Vec::new();
+    for entrada in entradas.iter().take(MAX_ENTRADAS_ANEXO) {
+        let ext = entrada
+            .nombre
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let Ok(datos) = crate::explorador::extraer_entrada(app_data, bytes, &entrada.nombre)
+        else {
+            continue;
+        };
+        let texto = match ext.as_str() {
+            "pdf" | "docx" | "xlsx" | "xls" | "doc" | "txt" | "xml" | "json" => {
+                extraer_texto_bytes_seguro(&datos, &ext).unwrap_or_default()
+            }
+            _ if parece_texto(&datos) => String::from_utf8_lossy(&datos).into_owned(),
+            _ => String::new(),
+        };
+        if !texto.trim().is_empty() {
+            textos.push(format!(
+                "-- {} --\n{}",
+                entrada.nombre,
+                truncar_en(texto.trim(), 15_000)
+            ));
+        }
+    }
+    if textos.is_empty() {
+        return Err("comprimido sin documentos de texto".to_string());
+    }
+    Ok(textos.join("\n\n"))
 }
 
 /// Analiza UN documento remoto del portal SOCE (el que se está
@@ -3264,12 +5520,15 @@ pub(crate) async fn cotejar_en(
     ollama_base: &str,
     ia_remota: Option<&IaRemotaConfig>,
 ) -> Result<AnalisisIA, CommandError> {
-    const TIPOS_PERMITIDOS: [&str; 6] = [
+    const TIPOS_PERMITIDOS: [&str; 9] = [
         "Pliego",
         "Informe de Necesidad",
         "Estudio de Mercado",
         "Especificaciones Técnicas",
         "Términos de Referencia",
+        "PAC",
+        "Garantía",
+        "Oferta",
         "Otro",
     ];
     let mut partes: Vec<String> = Vec::new();
@@ -3343,6 +5602,80 @@ mod tests {
 
     fn dir_temporal() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn umbral_garantia_fiel_es_5pct_plano_losncp_art85() {
+        // Art. 85 LOSNCP: 5% plano del valor del contrato, sin tramos.
+        assert_eq!(umbral_garantia_fiel(500.0), 0.05);
+        assert_eq!(umbral_garantia_fiel(1_000.0), 0.05);
+        assert_eq!(umbral_garantia_fiel(10_000.0), 0.05);
+        assert_eq!(umbral_garantia_fiel(50_000.0), 0.05);
+        assert_eq!(umbral_garantia_fiel(1_000_000.0), 0.05);
+    }
+
+    #[test]
+    fn garantia_por_monto_sin_mencion_es_grave() {
+        let h = hallazgo_garantia_fiel_por_monto("Pliego sin cláusulas de garantía.", Some(10_000.0))
+            .expect("hallazgo de garantía");
+        assert_eq!(h.severidad, "grave");
+        assert!(h.titulo.contains("Garantía de fiel cumplimiento"));
+        assert!(h.detalle.contains("5%"), "{}", h.detalle);
+        assert!(
+            h.base_legal.as_deref().unwrap_or("").contains("Art. 85"),
+            "{h:?}"
+        );
+    }
+
+    #[test]
+    fn garantia_por_monto_con_porcentaje_no_marca_grave() {
+        let h = hallazgo_garantia_fiel_por_monto(
+            "La garantía de fiel cumplimiento será del 5% del monto adjudicado.",
+            Some(10_000.0),
+        );
+        assert!(h.is_none(), "{h:?}");
+    }
+
+    #[test]
+    fn garantia_por_monto_porcentaje_insuficiente_es_medio() {
+        let h = hallazgo_garantia_fiel_por_monto(
+            "La garantía de fiel cumplimiento será del 2% del monto adjudicado.",
+            Some(10_000.0),
+        )
+        .expect("hallazgo de garantía insuficiente");
+        assert_eq!(h.severidad, "medio");
+        assert!(h.titulo.contains("insuficiente"), "{}", h.titulo);
+    }
+
+    #[test]
+    fn garantia_por_monto_superior_al_5pct_es_leve() {
+        // >5% solo procede en EPC (hasta 20%) o por oferta baja (Art. 85):
+        // observación leve, no «mayor a la legal».
+        let h = hallazgo_garantia_fiel_por_monto(
+            "La garantía de fiel cumplimiento será del 10% del monto adjudicado.",
+            Some(10_000.0),
+        )
+        .expect("hallazgo de garantía superior");
+        assert_eq!(h.severidad, "leve");
+        assert!(h.titulo.contains("superior al 5%"), "{}", h.titulo);
+    }
+
+    #[test]
+    fn garantia_por_monto_sin_monto_no_hay_hallazgo() {
+        assert!(hallazgo_garantia_fiel_por_monto("Texto cualquiera.", None).is_none());
+    }
+
+    #[test]
+    fn monto_referencial_texto_parsea_formatos() {
+        assert_eq!(
+            monto_referencial_texto("Presupuesto: $1.200,50"),
+            Some(1200.5)
+        );
+        assert_eq!(
+            monto_referencial_texto("El valor es USD 50000"),
+            Some(50000.0)
+        );
+        assert_eq!(monto_referencial_texto("sin montos"), None);
     }
 
     /// DOCX mínimo válido (un `word/document.xml`) en memoria.
@@ -3710,7 +6043,7 @@ mod tests {
              cubre el monto adjudicado. Fin."
         );
         let pasajes = vec![mono, rg];
-        let hs = hallazgos_basicos("Un pliego breve sin las menciones buscadas.", &pasajes, &[]);
+        let hs = hallazgos_basicos("Un pliego breve sin las menciones buscadas.", &pasajes, &[], None);
         let g = hs
             .iter()
             .find(|h| h.titulo.starts_with("Garantía"))
@@ -3791,6 +6124,22 @@ mod tests {
             clasificar_tipo_documento("doc1.pdf", Some("Estudio de Mercado")),
             "Estudio de Mercado"
         );
+        assert_eq!(
+            clasificar_tipo_documento("CERTIFICACION PRESUPUESTARIA 2026.pdf", None),
+            "Certificación Presupuestaria"
+        );
+        assert_eq!(
+            clasificar_tipo_documento("PLAN ANUAL DE CONTRATACION.pdf", None),
+            "PAC"
+        );
+        assert_eq!(
+            clasificar_tipo_documento("certificacion_pac.pdf", None),
+            "PAC"
+        );
+        assert_eq!(
+            clasificar_tipo_documento("RESOLUCION DE INICIO.pdf", None),
+            "Resolución"
+        );
     }
 
     #[test]
@@ -3822,6 +6171,105 @@ mod tests {
         El plazo de entrega es de 30 días.\n\
         === [Informe de Necesidad] informe.pdf (SOCE) ===\n\
         El presupuesto referencial es de $100000.";
+
+    const BUNDLE_MATRIZ: &str = "=== [Pliego] pliego.ushay (SOCE) ===\n\
+        Objeto: adquisición de lavandería industrial e insumos hospitalarios. \
+        El CPC referencial es 381221115. \
+        El presupuesto referencial es de $100000. \
+        El plazo de ejecución es de 30 días. \
+        La forma de pago es contra entrega total.\n\
+        === [Estudio de Mercado] estudio.pdf (SOCE) ===\n\
+        Objeto: adquisición de mobiliario de oficina y estaciones de trabajo. \
+        El CPC referencial es 999999999. \
+        El presupuesto estimado es de $120000. \
+        El plazo de entrega es de 30 días. \
+        Se prevé anticipo del 40% al contratista.\n\
+        === [Informe de Necesidad] informe.pdf (SOCE) ===\n\
+        El CPC referencial es 381221115. \
+        El presupuesto referencial es de $100000.";
+
+    #[test]
+    fn contraste_matriz_multicampo() {
+        let lineas = contraste_basico(BUNDLE_MATRIZ);
+        assert!(
+            lineas.iter().any(|l| l.contains(
+                "Estudio de Mercado vs pliego: CPC difiere — Estudio de Mercado [999999999], pliego [381221115]."
+            )),
+            "{lineas:?}"
+        );
+        assert!(
+            lineas
+                .iter()
+                .any(|l| l.contains("Informe de Necesidad vs pliego: CPC coincide (381221115).")),
+            "{lineas:?}"
+        );
+        assert!(
+            lineas
+                .iter()
+                .any(|l| l.contains("objeto difiere sustancialmente")),
+            "{lineas:?}"
+        );
+        assert!(
+            lineas
+                .iter()
+                .any(|l| l.contains("plazo coincide (30 días)")),
+            "{lineas:?}"
+        );
+        assert!(
+            lineas.iter().any(|l| l.contains("forma de pago difiere")),
+            "{lineas:?}"
+        );
+        let hallazgos = hallazgos_contraste(BUNDLE_MATRIZ);
+        assert!(
+            hallazgos.iter().any(|h| h.severidad == "grave"
+                && h.titulo
+                    .contains("CPC no coincide entre Estudio de Mercado")),
+            "{hallazgos:?}"
+        );
+        assert!(
+            hallazgos.iter().any(|h| h.severidad == "medio"
+                && h.titulo
+                    .contains("Objeto de contratación difiere entre Estudio de Mercado")),
+            "{hallazgos:?}"
+        );
+    }
+
+    #[test]
+    fn contraste_cronologia_anacronica() {
+        let bundle = "=== [Estudio de Mercado] e.pdf (SOCE) ===\n\
+            Estudio elaborado con fecha 2026-03-01 para el proceso.\n\
+            === [Pliego] p.ushay (SOCE) ===\n\
+            Pliego publicado el 15 de enero de 2026 con presupuesto referencial de $50000.";
+        let lineas = contraste_basico(bundle);
+        assert!(
+            lineas
+                .iter()
+                .any(|l| l.starts_with("Cronología documental:")
+                    && l.contains("Estudio de Mercado 2026-03-01")
+                    && l.contains("Pliego 2026-01-15")),
+            "{lineas:?}"
+        );
+        let hallazgos = hallazgos_contraste(bundle);
+        assert!(
+            hallazgos
+                .iter()
+                .any(|h| h.severidad == "medio"
+                    && h.titulo.contains("Cronología documental ilógica")),
+            "{hallazgos:?}"
+        );
+        // Checklist: faltantes con solo Estudio+Pliego.
+        let faltantes = checklist_faltantes(&secciones_del_texto(bundle));
+        assert!(
+            faltantes.iter().any(|l| l.ends_with(": PAC.")),
+            "{faltantes:?}"
+        );
+        assert!(
+            !faltantes.iter().any(|l| l.ends_with(": Pliego.")),
+            "{faltantes:?}"
+        );
+        // Documento único: sin checklist.
+        assert!(checklist_faltantes(&secciones_del_texto("texto plano")).is_empty());
+    }
 
     #[test]
     fn contraste_basico_coteja_presupuestos_y_plazos() {
@@ -3860,16 +6308,137 @@ mod tests {
         );
         // Hallazgo grave por presupuesto >10% distinto.
         let graves = hallazgos_contraste(BUNDLE_COTEJO);
-        assert_eq!(graves.len(), 1, "{graves:?}");
-        assert_eq!(graves[0].severidad, "grave");
+        assert_eq!(
+            graves.iter().filter(|h| h.severidad == "grave").count(),
+            1,
+            "{graves:?}"
+        );
+        let grave_presupuesto = graves
+            .iter()
+            .find(|h| h.severidad == "grave")
+            .expect("hallazgo grave de presupuesto");
         assert!(
-            graves[0]
+            grave_presupuesto
                 .titulo
                 .contains("Presupuestos difieren entre Estudio de Mercado y el pliego"),
             "{graves:?}"
         );
         // Sin secciones (documento único): sin cotejo.
         assert!(contraste_basico("Texto plano con presupuesto $5 y plazo de 3 días.").is_empty());
+    }
+
+    #[test]
+    fn oferta_cubre_requisitos_del_pliego_con_evidencia() {
+        let texto = "=== [Pliego] pliego.txt ===\n\
+            El presupuesto referencial es de USD 50000. \
+            Se exige experiencia minima de 3 años en contratos similares. \
+            El oferente debe acreditar un patrimonio minimo de USD 20000. \
+            Se requiere equipo minimo consistente en una volqueta.\n\
+            === [Oferta] oferta.txt ===\n\
+            El presupuesto de la oferta es de USD 48000. \
+            Ofrezco entregar los bienes en el plazo indicado.";
+        let hallazgos = hallazgos_contraste(texto);
+        let cobertura: Vec<_> = hallazgos
+            .iter()
+            .filter(|h| h.titulo.starts_with("La oferta no cubre el requisito:"))
+            .collect();
+        assert_eq!(cobertura.len(), 3, "{hallazgos:?}");
+        assert!(
+            cobertura.iter().all(|h| h.severidad == "medio"
+                && h.evidencia.as_deref().is_some_and(|e| !e.is_empty())),
+            "{cobertura:?}"
+        );
+        // Oferta que sí acredita las marcas exigidas: sin hallazgos.
+        let texto2 = "=== [Pliego] pliego.txt ===\n\
+            El presupuesto referencial es de USD 50000. \
+            Se exige experiencia minima de 3 años en contratos similares. \
+            El oferente debe acreditar un patrimonio minimo de USD 20000. \
+            Se requiere equipo minimo consistente en una volqueta.\n\
+            === [Oferta] oferta.txt ===\n\
+            Acredito experiencia minima en contratos similares, patrimonio minimo \
+            de USD 20000 y equipo minimo con volqueta. \
+            El presupuesto de la oferta es de USD 48000.";
+        assert_eq!(
+            hallazgos_contraste(texto2)
+                .iter()
+                .filter(|h| h.titulo.starts_with("La oferta no cubre el requisito:"))
+                .count(),
+            0,
+            "{:?}",
+            hallazgos_contraste(texto2)
+        );
+    }
+
+    #[test]
+    fn checklist_ushay_faltantes_por_nombre_interno() {
+        let nombres = vec![
+            "contratacion.ushay » 01-Pliego.pdf".to_string(),
+            "12-Anexo-TDR.docx".to_string(),
+            "03-Oferta.pdf".to_string(),
+            "proceso.xml".to_string(),
+        ];
+        let faltantes = checklist_ushay_faltantes(&nombres);
+        assert!(!faltantes.contains(&"Pliego".to_string()), "{faltantes:?}");
+        assert!(
+            !faltantes.contains(&"Términos de Referencia".to_string()),
+            "{faltantes:?}"
+        );
+        assert!(!faltantes.contains(&"Oferta".to_string()), "{faltantes:?}");
+        assert!(faltantes.contains(&"PAC".to_string()), "{faltantes:?}");
+        assert!(faltantes.contains(&"Garantía".to_string()), "{faltantes:?}");
+        // El padre `.ushay` no debe sesgar a «Pliego» un interno sin marca.
+        let solo = checklist_ushay_faltantes(&["contratacion.ushay » proceso.xml".to_string()]);
+        assert!(solo.contains(&"Pliego".to_string()), "{solo:?}");
+    }
+
+    #[tokio::test]
+    async fn cotejar_en_con_oferta_cubrimiento() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let ruta_pliego = dir.path().join("pliego.txt");
+        let ruta_oferta = dir.path().join("oferta.txt");
+        fs::write(
+            &ruta_pliego,
+            "Pliego de contratación. El presupuesto referencial es de $100000. \
+             Se exige experiencia minima de 3 años en contratos similares. \
+             La garantía de fiel cumplimiento será del 5% del monto total.",
+        )
+        .unwrap();
+        fs::write(
+            &ruta_oferta,
+            "Oferta económica. El presupuesto de la oferta es de $90000. \
+             Me comprometo a entregar en el plazo indicado.",
+        )
+        .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": []
+            })))
+            .mount(&server)
+            .await;
+        let documentos = vec![
+            DocumentoCotejo {
+                ruta: ruta_pliego.to_string_lossy().into_owned(),
+                tipo: "Pliego".to_string(),
+            },
+            DocumentoCotejo {
+                ruta: ruta_oferta.to_string_lossy().into_owned(),
+                tipo: "Oferta".to_string(),
+            },
+        ];
+        let analisis = cotejar_en(&app_data, &documentos, None, &server.uri(), None)
+            .await
+            .unwrap();
+        assert!(
+            analisis
+                .hallazgos
+                .iter()
+                .any(|h| h.titulo.starts_with("La oferta no cubre el requisito:")),
+            "{:?}",
+            analisis.hallazgos
+        );
     }
 
     #[tokio::test]
@@ -3931,17 +6500,69 @@ mod tests {
     }
 
     #[test]
-    fn hallazgos_basicos_texto_completo_sin_ausencias() {
-        let texto = "La garantía de fiel cumplimiento será del 10% del monto total. \
+    fn hallazgos_basicos_marca_requisitos_y_certificacion_faltantes() {
+        let texto = "El plazo de ejecución es de 30 días. La forma de pago es contra entrega. \
+                     Se impondrán multas. El presupuesto referencial es USD 1000. \
+                     La vigencia de la oferta es 30 días. Criterios de evaluación: precio. \
+                     Cronograma del proceso. La garantía de fiel cumplimiento será del 5%.";
+        let hallazgos = hallazgos_basicos(texto, &[], &[], Some(1000.0));
+        assert!(
+            hallazgos
+                .iter()
+                .any(|h| h.titulo == "Requisitos mínimos incompletos"),
+            "{hallazgos:?}"
+        );
+        assert!(
+            hallazgos
+                .iter()
+                .any(|h| h.titulo == "Certificación presupuestaria no mencionada"),
+            "{hallazgos:?}"
+        );
+        assert!(
+            hallazgos
+                .iter()
+                .any(|h| h.titulo == "Criterios de mejor valor por dinero no mencionados"),
+            "{hallazgos:?}"
+        );
+        // 5% cumple el Art. 85 de la LOSNCP (5% plano): sin hallazgo de garantía.
+        assert!(
+            !hallazgos
+                .iter()
+                .any(|h| h.titulo.contains("Garantía de fiel cumplimiento")),
+            "{hallazgos:?}"
+        );
+    }
+
+    #[test]
+    fn certificado_integridad_aprobado_y_observado() {
+        let completo = "Oferente: CONSTRUCTORA ABC S.A. RUC 0160048390001. Entidad: GAD X. \
+            Codigo del procedimiento: LICO-1. Objeto: obra vial. Representante legal: Juan Pérez. \
+            Firma electrónica (FirmaEC). Licitación de Obra - Versión Modelo LICO-2026-001. \
+            Declaración 1, declaración 2, declaración 3 y declaración 4. Me comprometo a denunciar ante Fiscalía.";
+        let cert = revisar_perfil_integridad(completo);
+        assert!(cert.aprobado, "{cert:?}");
+        assert!(cert.veredicto.contains("APROBADO"));
+
+        let cert = revisar_perfil_integridad("Texto sin datos del oferente.");
+        assert!(!cert.aprobado);
+        assert!(cert.veredicto.contains("OBSERVADO"));
+        assert!(cert.items.iter().any(|i| !i.ok));
+    }
+
+    #[test]
+    fn hallazgos_basicos_texto_completo_sin_ausencias() {        let texto = "La garantía de fiel cumplimiento será del 10% del monto total. \
                      El plazo de ejecución es de 90 días. \
                      La forma de pago es contra entrega total. \
                      Se impondrán multas por atraso en la entrega. \
                      El presupuesto referencial es de USD 50000. \
                      La vigencia de la oferta será de 90 días. \
-                     Los criterios de evaluación incluyen precio y experiencia. \
-                     El cronograma incluye las fechas de preguntas y respuestas.";
+                     Los criterios de evaluación incluyen mejor valor por dinero, precio y experiencia. \
+                     El cronograma incluye las fechas de preguntas y respuestas. \
+                     Se exige equipo mínimo, personal técnico, apoyo tecnológico, vigencia tecnológica y experiencia mínima de 2 años. \
+                     La certificación presupuestaria consta en el expediente.";
+        let pasajes = vec!["[P1] (RGLOSNCP) Art. 1.- Objeto y ámbito.".to_string()];
         let requisitos = vec!["Experiencia mínima de 2 años".to_string()];
-        let hallazgos = hallazgos_basicos(texto, &[], &requisitos);
+        let hallazgos = hallazgos_basicos(texto, &pasajes, &requisitos, None);
         assert!(hallazgos.is_empty(), "{hallazgos:?}");
         assert_eq!(
             veredicto_desde_hallazgos(&hallazgos),
@@ -3957,7 +6578,7 @@ mod tests {
             "[P1] (Ley) El anticipo debe respaldarse con garantía del anticipo por igual valor."
                 .to_string(),
         ];
-        let hallazgos = hallazgos_basicos(texto, &pasajes, &[]);
+        let hallazgos = hallazgos_basicos(texto, &pasajes, &[], None);
         let grave = hallazgos
             .iter()
             .find(|h| h.severidad == "grave")
@@ -3981,12 +6602,43 @@ mod tests {
                 .contains("anticipo"),
             "{grave:?}"
         );
+        assert!(
+            grave
+                .correccion
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("garantía de anticipo"),
+            "{grave:?}"
+        );
         assert_eq!(veredicto_desde_hallazgos(&hallazgos), "CON ERRORES GRAVES");
         // Solo medios ⇒ observaciones.
         let solo_medios =
-            hallazgos_basicos("Un texto sin ninguna de las menciones buscadas.", &[], &[]);
+            hallazgos_basicos("Un texto sin ninguna de las menciones buscadas.", &[], &[], None);
         assert!(solo_medios.iter().all(|h| h.severidad != "grave"));
         assert_eq!(veredicto_desde_hallazgos(&solo_medios), "CON OBSERVACIONES");
+    }
+
+    #[test]
+    fn ficha_determinista_completa_lo_que_el_modelo_no_trajo() {
+        let mut analisis: AnalisisIA = serde_json::from_str(
+            r#"{"resumen":"x","puntos_clave":[],"riesgos":[],"plazos":[],"montos":[],"modelo":"m","generado_en":"f","fundamento":false}"#,
+        )
+        .unwrap();
+        analisis.garantias_exigidas = vec!["fiel cumplimiento 5%".to_string()];
+        let texto = "=== [Pliego] pliego.txt ===\n\
+             El presupuesto referencial es USD 50000. \
+             La garantía de fiel cumplimiento será del 5% del contrato. \
+             Se exige equipo mínimo y personal técnico con experiencia. \
+             La calificación otorga un puntaje de 30 por experiencia.";
+        completar_ficha_determinista(&mut analisis, texto);
+        // El valor del modelo se respeta…
+        assert_eq!(analisis.garantias_exigidas, vec!["fiel cumplimiento 5%"]);
+        // …y lo vacío se completa con la ficha determinista.
+        assert!(!analisis.parametros_calificacion.is_empty(), "{analisis:?}");
+        assert!(!analisis.equipo_tecnico.is_empty(), "{analisis:?}");
+        assert!(!analisis.criterios_analisis.is_empty(), "{analisis:?}");
+        assert!(!analisis.fases_proceso.is_empty(), "{analisis:?}");
     }
 
     #[test]
@@ -4744,6 +7396,60 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
 
+    #[test]
+    fn une_partes_descartando_manifiesto() {
+        let datos = b"PK\x03\x04DATOS-DEL-ZIP".to_vec();
+        let manifiesto = b"part0.ushay:abc;part1.ushay:def;".to_vec();
+        let mut p0 = manifiesto.clone();
+        p0.extend_from_slice(&datos[..6]);
+        let mut p1 = manifiesto.clone();
+        p1.extend_from_slice(&datos[6..]);
+        let unido = unir_partes(&[p0, p1, manifiesto]);
+        assert_eq!(unido, datos);
+    }
+
+    #[test]
+    fn desempaqueta_ushay_en_documentos_internos() {
+        let dir = dir_temporal();
+        let app_data = dir.path();
+        let ruta = app_data.join("pliego.ushay");
+        std::fs::write(&ruta, ushay_bytes_sintetico()).unwrap();
+        // El .ushay ya es aceptado al agregarse (allowlist de extensiones).
+        let agregados =
+            agregar_documentos(app_data, &[ruta], DestinoAnalisis::Analisis).unwrap();
+        assert_eq!(agregados.len(), 1);
+        let nuevos = desempaquetar_ushay(
+            app_data,
+            DestinoAnalisis::Analisis,
+            &[agregados[0].id.clone()],
+        )
+        .unwrap();
+        // proceso.xml + el anexo DOCX (zip.info se ignora).
+        assert_eq!(nuevos.len(), 2, "{nuevos:?}");
+        assert!(nuevos
+            .iter()
+            .any(|d| d.nombre_original.contains("proceso.xml")));
+        assert!(nuevos
+            .iter()
+            .any(|d| d.nombre_original.contains("12-Anexo-TDR.docx")));
+        for d in &nuevos {
+            assert!(d.texto_chars > 0);
+            assert!(d.nombre_original.starts_with("pliego.ushay"));
+            assert!(!leer_texto(app_data, DestinoAnalisis::Analisis, &d.id)
+                .unwrap()
+                .is_empty());
+        }
+        let indice = listar(app_data, DestinoAnalisis::Analisis);
+        assert_eq!(indice.len(), 1 + nuevos.len());
+        // Un id inexistente devuelve error genérico, sin pánico.
+        assert!(desempaquetar_ushay(
+            app_data,
+            DestinoAnalisis::Analisis,
+            &["no-existe".to_string()]
+        )
+        .is_err());
+    }
+
     /// Monta en UN mock server: pestaña SOCE del fixture, la descarga del
     /// USHAY sintético, el record OCDS y Ollama (con modelos o vacío).
     async fn montar_pliego_mocks(server: &MockServer, con_modelos: bool) {
@@ -4841,6 +7547,15 @@ mod tests {
             !texto.contains("QU1PUiBQT1IgQ1VFTkNBIEVNVVJQTEFHLmpwZw=="),
             "{texto}"
         );
+    }
+
+    #[test]
+    fn salida_del_ocr_se_limpia_de_marcadores() {
+        let salida = "PAGINAS=2\n=== PAGINA 1 ===\nContrato de obra civil.\n=== PAGINA 2 ===\nGarantía de fiel cumplimiento.\n";
+        let texto = limpiar_salida_ocr(salida).unwrap();
+        assert_eq!(texto, "Contrato de obra civil.\nGarantía de fiel cumplimiento.");
+        assert!(limpiar_salida_ocr("PAGINAS=0\n").is_none());
+        assert!(limpiar_salida_ocr("SIN_MOTOR_OCR\n").is_some());
     }
 
     #[test]
@@ -4954,6 +7669,133 @@ mod tests {
         );
     }
 
+    /// ZIP con una entrada de texto (anexo comprimido del SOCE en la prueba).
+    fn zip_con_texto(nombre: &str, contenido: &str) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opciones = zip::write::SimpleFileOptions::default();
+        zip.start_file(nombre, opciones).unwrap();
+        zip.write_all(contenido.as_bytes()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// HTML de tab de documentos con UNA fila de nombre dado (como el SOCE);
+    /// incluye el código visible del proceso (la guarda de pertenencia
+    /// rechaza el HTML de otro proceso).
+    fn tab_con_documento(nombre: &str, token: &str) -> String {
+        format!(
+            "<fieldset id=cuadro><table border=0 width=100%><tr><td align=left>\
+             <div class=\"frontal\" >Documentos Anexos</div></td>\
+             <td align=right><div class=\"frontal\" >SIE-HGLPS-2026-020</div></td></tr></table>\
+             <table width=\"100%\" border=\"0\"><tr><td width=\"100%\">\
+             <div align=\"left\">{nombre}</div></td><td>\
+             <a href='../PC/bajarArchivo.cpe?Archivo={token},' \
+             onmouseover=\"return overlib('<strong>Fecha:</strong> 2026-12-10 15:00:01', ABOVE);\">\
+             <img src='../img/bajar.gif' /></a></td></tr></table></fieldset>"
+        )
+    }
+
+    /// Mocks de tab (un anexo), su descarga y el record; Ollama sin modelos.
+    async fn montar_pliego_un_anexo(server: &MockServer, nombre: &str, cuerpo: Vec<u8>) {
+        let tab = tab_con_documento(nombre, "TOKENPRUEBA");
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/tab.php"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(tab, "text/html; charset=utf-8"))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/ProcesoContratacion/compras/PC/bajarArchivo.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(cuerpo, "application/octet-stream"))
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/record"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(RECORD_JSON.to_string(), "application/json"),
+            )
+            .mount(server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": []
+            })))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn analizar_pliego_desempaqueta_anexo_numerico_y_no_afirma_ausencias() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let server = MockServer::start().await;
+        let interno = "El presupuesto referencial es USD 50000. \
+             La garantía de fiel cumplimiento será del 5% del contrato. \
+             El plazo de ejecución es de 45 días. La forma de pago es contra entrega. \
+             Se aplicarán multas por atraso. La vigencia de la oferta es 60 días. \
+             Criterios de evaluación: mejor valor por dinero y experiencia. \
+             Cronograma con fechas por etapa. Certificación presupuestaria emitida. \
+             Se exige experiencia mínima de 3 años, equipo mínimo, personal técnico, \
+             apoyo tecnológico y vigencia tecnológica.";
+        let cuerpo = zip_con_texto("TDR-Obligatorio.txt", interno);
+        // Nombre NUMÉRICO sin extensión legible, como lo entrega el SERCOP.
+        montar_pliego_un_anexo(&server, "8973862", cuerpo).await;
+        let (_dir_sercop, cliente) = cliente_sercop_mock(&server);
+
+        let analisis = analizar_pliego_en(
+            &app_data,
+            "SIE-HGLPS-2026-020-2038476",
+            None,
+            &cliente,
+            &server.uri(),
+            &server.uri(),
+            None,
+        )
+        .await
+        .expect("el anexo comprimido debe leerse");
+        assert!(
+            !analisis
+                .hallazgos
+                .iter()
+                .any(|h| h.titulo.contains("Garantía de fiel cumplimiento no mencionada")),
+            "{:?}",
+            analisis.hallazgos
+        );
+        assert!(
+            !analisis
+                .hallazgos
+                .iter()
+                .any(|h| h.titulo == "Presupuesto referencial no mencionado"),
+            "{:?}",
+            analisis.hallazgos
+        );
+    }
+
+    #[tokio::test]
+    async fn analizar_pliego_sin_texto_legible_es_error_honesto() {
+        let dir = dir_temporal();
+        let app_data = dir.path().join("app");
+        let server = MockServer::start().await;
+        // PDF escaneado sin capa de texto (binario sin oraciones legibles).
+        let cuerpo = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n1 0 obj\n<< /Type /Catalog >>\nendobj\n".to_vec();
+        montar_pliego_un_anexo(&server, "escaneado.pdf", cuerpo).await;
+        let (_dir_sercop, cliente) = cliente_sercop_mock(&server);
+
+        let error = analizar_pliego_en(
+            &app_data,
+            "SIE-HGLPS-2026-020-2038476",
+            None,
+            &cliente,
+            &server.uri(),
+            &server.uri(),
+            None,
+        )
+        .await
+        .err()
+        .expect("sin texto legible no debe haber análisis");
+        assert_eq!(error.codigo, "SIN_TEXTO", "{error:?}");
+    }
+
     // --- IA remota (OpenAI-compatible) -------------------------------------
 
     fn cfg_remota(server: &MockServer) -> IaRemotaConfig {
@@ -5008,7 +7850,7 @@ mod tests {
             "aspectos_correctos": [" Garantía de fiel cumplimiento mencionada "],
             "contraste_documentos": ["Estudio de Mercado vs pliego: presupuesto difiere — Estudio $120,000.00, pliego $100,000.00 (20%)."],
             "hallazgos": [
-                {"severidad": "grave", "titulo": "Anticipo sin garantía", "detalle": "Anticipo del 50% sin respaldo.", "evidencia": "anticipo del 50%", "referencia": "[P1] garantía de anticipo"},
+                {"severidad": "grave", "titulo": "Anticipo sin garantía", "detalle": "Anticipo del 50% sin respaldo.", "evidencia": "anticipo del 50%", "referencia": "[P1] garantía de anticipo", "base_legal": "RGLOSNCP (pasaje P1)", "correccion": "Exigir garantía de anticipo."},
                 {"severidad": "ALTA", "titulo": "Sin cronograma", "detalle": "No hay cronograma en el texto."},
                 {"severidad": "leve", "titulo": "", "detalle": "sin título válido"}
             ],
@@ -5043,6 +7885,14 @@ mod tests {
         assert_eq!(
             analisis.hallazgos[0].evidencia.as_deref(),
             Some("anticipo del 50%")
+        );
+        assert_eq!(
+            analisis.hallazgos[0].base_legal.as_deref(),
+            Some("RGLOSNCP (pasaje P1)")
+        );
+        assert_eq!(
+            analisis.hallazgos[0].correccion.as_deref(),
+            Some("Exigir garantía de anticipo.")
         );
         assert_eq!(analisis.hallazgos[1].severidad, "medio");
         assert_eq!(analisis.veredicto, "CON ERRORES GRAVES");

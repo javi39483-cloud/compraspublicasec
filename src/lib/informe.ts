@@ -16,6 +16,21 @@ export function veredictoDe(a: Pick<AnalisisIA, "veredicto" | "hallazgos">): str
   return "SIN ERRORES GRAVES DETECTADOS";
 }
 
+/**
+ * Semáforo del expediente derivado del veredicto/hallazgos:
+ * grave ⇒ "Riesgo Alto"; medio ⇒ "Con Observaciones"; si no,
+ * "Sin errores graves". Puro.
+ */
+export function semaforoDe(
+  a: Pick<AnalisisIA, "veredicto" | "hallazgos">,
+): string {
+  const v = veredictoDe(a);
+  if (v.includes("SIN ERRORES")) return "Sin errores graves";
+  if (v.includes("OBSERVACIONES")) return "Con Observaciones";
+  if (v.includes("ERRORES GRAVES")) return "Riesgo Alto";
+  return "Sin errores graves";
+}
+
 const ORDEN_SEVERIDAD: Record<string, number> = { grave: 0, medio: 1, leve: 2 };
 
 function seccion(lineas: string[], titulo: string, items: string[]): void {
@@ -37,6 +52,7 @@ export function generarInformeCompleto(a: AnalisisIA): string {
     "INFORME COMPLETO DE REVISIÓN DEL PLIEGO",
     `Generado: ${formatearFechaHora(a.generado_en)} · Modelo: ${a.modelo}`,
     `VEREDICTO: ${veredictoDe(a)}`,
+    `SEMÁFORO: ${semaforoDe(a)}`,
     "",
     "RESUMEN",
     a.resumen !== "" ? a.resumen : "—",
@@ -71,11 +87,26 @@ export function generarInformeCompleto(a: AnalisisIA): string {
         if (h.referencia != null && h.referencia !== "") {
           lineas.push(`  Referencia: “${h.referencia}”`);
         }
+        if (h.base_legal != null && h.base_legal !== "") {
+          lineas.push(`  Base legal: “${h.base_legal}”`);
+        }
+        if (h.correccion != null && h.correccion !== "") {
+          lineas.push(`  Corrección: ${h.correccion}`);
+        }
       }
     }
   }
 
-  seccion(lineas, "CONTRASTE DE DOCUMENTOS", a.contraste_documentos ?? []);
+  seccion(
+    lineas,
+    "MATRIZ DE TRAZABILIDAD Y CONSISTENCIA",
+    a.contraste_documentos ?? [],
+  );
+
+  seccion(lineas, "DOCUMENTOS FALTANTES", a.checklist_faltantes ?? []);
+  seccion(lineas, "CRITERIOS DE ANÁLISIS", a.criterios_analisis ?? []);
+  seccion(lineas, "CARAS DEL PROCESO REVISADAS", a.caras_analisis ?? []);
+  seccion(lineas, "FASES DEL PROCESO", a.fases_proceso ?? []);
 
   seccion(lineas, "PUNTOS CLAVE", a.puntos_clave);
   seccion(lineas, "PLAZOS", a.plazos);

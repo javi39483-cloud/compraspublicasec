@@ -1,8 +1,12 @@
 pub mod alerts;
 pub mod analisis;
 pub mod backup;
+pub mod catalogo;
 pub mod commands;
 pub mod cpc;
+pub mod explorador;
+pub mod firma;
+pub mod pac;
 pub mod sercop;
 pub mod soce;
 pub mod store;
@@ -73,6 +77,7 @@ pub fn run() {
             commands::preguntas_respuestas,
             commands::buscar_necesidades_soce,
             commands::buscar_infimas_soce,
+            commands::buscar_pac_ejecutado_por_ente,
             commands::url_soce_directa,
             commands::productos_soce,
             commands::ficha_soce,
@@ -102,9 +107,25 @@ pub fn run() {
             commands::listar_documentos_analisis,
             commands::eliminar_documento_analisis,
             commands::ver_texto_documento,
+            commands::verificar_integridad,
+            commands::firmar_documento_p12,
+            commands::verificar_firma_p12,
+            commands::guardar_texto_archivo,
+            commands::consultar_proveedor_sri,
+            commands::generar_perfil_integridad,
+            commands::desempaquetar_ushay,
+            commands::desempaquetar_ushay_rutas,
+            commands::checklist_ushay,
+            commands::iniciar_captcha_catalogo,
+            commands::buscar_ordenes_catalogo,
+            commands::explorar_archivo,
+            commands::extraer_entrada_archivo,
+            commands::documentos_necesidad,
+            commands::guardar_documento_soce,
             commands::agregar_documentos_legales,
             commands::listar_documentos_legales,
             commands::eliminar_documento_legal,
+            commands::ver_texto_documento_legal,
             commands::detectar_ia,
             commands::analizar_documento,
             commands::analizar_pliego,

@@ -29,6 +29,7 @@ import type {
 import { CLASE_BOTON_PRIMARIO, CLASE_BOTON_SECUNDARIO } from "./clases";
 import { ContractDetail } from "./ContractDetail";
 import { StateBanner, type TipoBanner } from "./StateBanner";
+import { useTauriCommand } from "../lib/useTauriCommand";
 
 const COLUMNAS: readonly { id: string; titulo: string }[] = [
   { id: "interesado", titulo: "Interesado" },
@@ -74,7 +75,7 @@ function resumenDesdeTarjeta(card: PipelineCard): ProcesoResumen {
 }
 
 /**
- * Vista «Pipeline»: Kanban de 5 columnas con HTML5 drag & drop y modal de
+ * Vista «Oportunidades»: Kanban de 5 columnas con HTML5 drag & drop y modal de
  * edición/adjuntos por tarjeta. Todos los textos (remotos o del usuario)
  * se renderizan como texto React, nunca HTML. El modal se cierra solo con
  * Cancelar/Guardar (sin cierre al clic en el fondo: evita perder la
@@ -92,17 +93,17 @@ export function PipelineView({ onAnalizarProceso }: PipelineViewProps) {
     useState<PipelineCard | null>(null);
   const [procesoSeleccionado, setProcesoSeleccionado] =
     useState<ProcesoResumen | null>(null);
+  const { ejecutar } = useTauriCommand();
 
   async function cargar(): Promise<void> {
-    setCargando(true);
-    setError(null);
     try {
-      setCards(await listCards());
+      const resultado = await ejecutar(listCards());
+      if (resultado !== null) setCards(resultado);
     } catch (e) {
       setError(
         aCommandError(
           e,
-          "No se pudieron cargar las tarjetas del pipeline. Inténtalo de nuevo.",
+          "No se pudieron cargar tus oportunidades. Inténtalo de nuevo.",
         ),
       );
     } finally {
@@ -127,13 +128,13 @@ export function PipelineView({ onAnalizarProceso }: PipelineViewProps) {
     columna: string,
   ): Promise<void> {
     if (card.columna === columna || moviendoId !== null) return;
-    setMoviendoId(card.id);
-    setError(null);
     try {
-      const actualizada = await moveCard(card.id, columna);
-      setCards((prev) =>
-        prev.map((c) => (c.id === actualizada.id ? actualizada : c)),
-      );
+      const actualizada = await ejecutar(moveCard(card.id, columna));
+      if (actualizada !== null) {
+        setCards((prev) =>
+          prev.map((c) => (c.id === actualizada.id ? actualizada : c)),
+        );
+      }
     } catch (e) {
       setError(
         aCommandError(e, "No se pudo mover la tarjeta. Inténtalo de nuevo."),
@@ -180,7 +181,7 @@ export function PipelineView({ onAnalizarProceso }: PipelineViewProps) {
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       <div className="px-6 pt-5">
-        <h2 className="text-xl font-semibold text-slate-900">Pipeline</h2>
+        <h2 className="text-xl font-semibold text-slate-900">Oportunidades</h2>
         <p className="mt-1 text-sm text-slate-600">
           Tus procesos guardados, por estado. Arrastra una tarjeta a otra
           columna para moverla, o ábrela para editarla y adjuntar archivos
@@ -292,6 +293,7 @@ export function PipelineView({ onAnalizarProceso }: PipelineViewProps) {
             );
             setTarjetaSeleccionada(null);
           }}
+          ejecutar={ejecutar}
         />
       ) : null}
     </section>
@@ -371,6 +373,7 @@ interface ModalProps {
   onSaved: (actualizada: PipelineCard) => void;
   /** Cierra el modal y abre la ficha completa del proceso. */
   onVerFicha: () => void;
+  ejecutar: (comando: Promise<any>) => Promise<any | null>;
 }
 
 /**
@@ -384,6 +387,7 @@ function PipelineCardModal({
   onClose,
   onSaved,
   onVerFicha,
+  ejecutar,
 }: ModalProps) {
   const [titulo, setTitulo] = useState(tarjeta.titulo);
   const [montoTexto, setMontoTexto] = useState(
@@ -467,10 +471,8 @@ function PipelineCardModal({
       }
       montoUsd = parsed;
     }
-    setGuardando(true);
-    setError(null);
     try {
-      const actualizada = await updateCard({
+      const actualizada = await ejecutar(updateCard({
         id: tarjeta.id,
         // El tipo compartido exige ocid; el comando update_card no lo
         // acepta y el wrapper no lo envía (el OCID es de solo lectura).
@@ -480,8 +482,8 @@ function PipelineCardModal({
         columna,
         notas,
         responsable,
-      });
-      onSaved(actualizada);
+      }));
+      if (actualizada !== null) onSaved(actualizada);
     } catch (err) {
       setError(
         aCommandError(err, "No se pudo guardar la tarjeta. Inténtalo de nuevo.")
@@ -504,11 +506,8 @@ function PipelineCardModal({
       return;
     }
     if (ruta === null) return; // Cancelado en el selector: silencio.
-    setAdjuntando(true);
-    setErrorAdjuntos(null);
-    setAvisoAdjuntos(null);
     try {
-      await attachFile(tarjeta.id, ruta);
+      await ejecutar(attachFile(tarjeta.id, ruta));
       if (await recargarAdjuntosTrasMutacion()) {
         setAvisoAdjuntos({
           tipo: "exito",
@@ -527,10 +526,8 @@ function PipelineCardModal({
 
   async function abrir(id: number): Promise<void> {
     if (abriendoId !== null) return;
-    setAbriendoId(id);
-    setErrorAdjuntos(null);
     try {
-      await openAttachment(id);
+      await ejecutar(openAttachment(id));
     } catch (e) {
       setErrorAdjuntos(
         aCommandError(e, "No se pudo abrir el archivo. Inténtalo de nuevo.")
@@ -543,11 +540,8 @@ function PipelineCardModal({
 
   async function quitar(id: number): Promise<void> {
     if (quitandoId !== null) return;
-    setQuitandoId(id);
-    setErrorAdjuntos(null);
-    setAvisoAdjuntos(null);
     try {
-      await deleteAttachment(id);
+      await ejecutar(deleteAttachment(id));
       setConfirmandoQuitarId(null);
       await recargarAdjuntosTrasMutacion();
     } catch (e) {
@@ -577,7 +571,7 @@ function PipelineCardModal({
           id="titulo-modal-tarjeta"
           className="text-lg font-semibold text-slate-900"
         >
-          Tarjeta del pipeline
+          Tarjeta de oportunidad
         </h3>
 
         {error !== null ? (

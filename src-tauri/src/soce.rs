@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use crate::commands::CommandError;
 
 /// Base pública del portal SOCE (rutas `ProcesoContratacion/…` y `PC/…`).
-pub(crate) const BASE_PROD: &str = "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras";
+pub const BASE_PROD: &str = "https://www.compraspublicas.gob.ec/ProcesoContratacion/compras";
 /// Raíz del host SOCE (solo scheme+host), para reescribir URLs de descarga.
 pub(crate) const HOST_BASE_PROD: &str = "https://www.compraspublicas.gob.ec";
 /// Host único permitido para redirects (mismo criterio que el cliente SERCOP).
@@ -736,6 +736,148 @@ pub(crate) async fn documentos_soce_en(
     Ok(Vec::new())
 }
 
+/// Documentos anexos de una necesidad de contratación (NIC/NC) desde su
+/// página pública de detalle (`NCORegistroDetalle.cpe`): la tabla
+/// «Documentos Anexos» enlaza cada archivo por
+/// `ExeGENBajarArchivoGeneral.cpe?Archivo=…&idPath=…`.
+pub async fn documentos_necesidad(url: &str) -> Result<Vec<DocumentoSorce>, CommandError> {
+    documentos_necesidad_en(BASE_PROD, url).await
+}
+
+/// Como [`documentos_necesidad`] pero con base configurable (tests con mock).
+/// Solo acepta URLs del host del SOCE.
+pub(crate) async fn documentos_necesidad_en(
+    base: &str,
+    url: &str,
+) -> Result<Vec<DocumentoSorce>, CommandError> {
+    let base_limpia = base.trim_end_matches('/');
+    let url_base = reqwest::Url::parse(base_limpia).map_err(|_| error_generico())?;
+    let host = url_base
+        .host_str()
+        .map(|h| h.to_string())
+        .unwrap_or_else(|| HOST_SOCE.to_string());
+    let pedida = reqwest::Url::parse(url).map_err(|_| error_generico())?;
+    if pedida.host_str() != Some(host.as_str()) {
+        return Err(error_generico());
+    }
+    let solo_https = url_base.scheme() == "https";
+    let http = construir_cliente(&host, solo_https, TIMEOUT_HTTP)?;
+    let html = fetch_html(&http, url).await?;
+    Ok(parsear_documentos_necesidad(&html, base_limpia))
+}
+
+/// Sanea el título de un anexo: corta en el tooltip del enlace («Razón
+/// Social», «Usuario:», «Fecha:») o en la cabecera de columnas, y lo acota
+/// a 120 caracteres.
+fn sanear_titulo_anexo(titulo: &str) -> String {
+    let mut t = titulo.to_string();
+    for marca in [
+        "Razón Social",
+        "Razon Social",
+        "Usuario:",
+        "Fecha:",
+        "Descripción del Archivo",
+        "Descripcion del Archivo",
+    ] {
+        if let Some(pos) = t.find(marca) {
+            t.truncate(pos);
+        }
+    }
+    t.trim()
+        .trim_end_matches([',', ';', ':'])
+        .trim()
+        .chars()
+        .take(120)
+        .collect()
+}
+
+/// Parsea la tabla «Documentos Anexos» de la página pública de una necesidad
+/// (NIC/NC). Cada ancla `ExeGENBajarArchivoGeneral.cpe?Archivo=…` genera un
+/// documento: nombre = último `<th>` de la tabla (título del grupo),
+/// categoría = último `<td>` previo (p. ej. «etapa preparatoria») y fecha /
+/// usuario / razón social del tooltip `overlib`. Deduplica por URL.
+pub fn parsear_documentos_necesidad(html: &str, base: &str) -> Vec<DocumentoSorce> {
+    const MARCA: &str = "ExeGENBajarArchivoGeneral.cpe?Archivo=";
+    let inicio_anexos = html.find("Documentos Anexos").unwrap_or(0);
+    let mut documentos: Vec<DocumentoSorce> = Vec::new();
+    let mut vistos: HashSet<String> = HashSet::new();
+    let mut desde = 0usize;
+    while desde < html.len() {
+        let Some(rel) = html[desde..].find(MARCA) else {
+            break;
+        };
+        let idx = desde + rel;
+        desde = idx + MARCA.len();
+        if idx < inicio_anexos {
+            continue;
+        }
+        let inicio_token = idx + MARCA.len();
+        let fin_token = html[inicio_token..]
+            .find(|c: char| c == '"' || c == '\'' || c == '<' || c == '&' || c.is_whitespace())
+            .map(|p| inicio_token + p)
+            .unwrap_or(html.len());
+        let archivo = &html[inicio_token..fin_token];
+        if archivo.is_empty() {
+            continue;
+        }
+        let ventana_fin = (idx + 4096).min(html.len());
+        let ventana = &html[idx..ventana_fin];
+        let id_path = ventana
+            .find("idPath=")
+            .map(|p| {
+                let ini = p + "idPath=".len();
+                let fin = ventana[ini..]
+                    .find(|c: char| c == '"' || c == '\'' || c == '<' || c == '&' || c.is_whitespace())
+                    .map(|q| ini + q)
+                    .unwrap_or(ventana.len());
+                &ventana[ini..fin]
+            })
+            .unwrap_or("");
+        let url = format!(
+            "{base}/GE/ExeGENBajarArchivoGeneral.cpe?Archivo={archivo}&idPath={id_path}"
+        );
+        if !vistos.insert(url.clone()) {
+            continue;
+        }
+        // Título del grupo: último <th> antes del ancla, saneado (a veces el
+        // th abarca el tooltip del enlace y mete texto de JS).
+        let titulo = html[..idx]
+            .rfind("<th")
+            .and_then(|p| {
+                let ini = p + html[p..].find('>')? + 1;
+                let fin = ini + html[ini..].find("</th>")?;
+                Some(texto_limpio(&html[ini..fin]))
+            })
+            .map(|t| sanear_titulo_anexo(&t))
+            .filter(|t| !t.is_empty());
+        // Descripción de la fila: último <td> antes del ancla.
+        let descripcion = html[..idx]
+            .rfind("<td")
+            .and_then(|p| {
+                let ini = p + html[p..].find('>')? + 1;
+                let fin = ini + html[ini..].find("</td>")?;
+                Some(texto_limpio(&html[ini..fin]))
+            })
+            .filter(|t| !t.is_empty());
+        let nombre = titulo
+            .or_else(|| descripcion.clone())
+            .unwrap_or_else(|| "Documento".to_string());
+        documentos.push(DocumentoSorce {
+            nombre,
+            categoria: descripcion,
+            fecha: campo_tooltip(ventana, &["Fecha:</strong>", "Fecha:"])
+                .map(|f| normalizar_fecha(&f)),
+            subido_por: campo_tooltip(ventana, &["Usuario:</strong>", "Usuario:"]),
+            razon_social: campo_tooltip(
+                ventana,
+                &["Social:</strong>", "Razón Social:", "Razon Social:"],
+            ),
+            url,
+        });
+    }
+    documentos
+}
+
 /// Documentos anexos con UN token dado: `Some(lista)` si el HTML supera
 /// la guarda de pertenencia (aunque la lista sea vacía), `None` si el
 /// HTML es de otro proceso.
@@ -1421,7 +1563,7 @@ pub(crate) async fn url_soce_directa_en(base: &str, codigo: &str) -> Result<Stri
 // El flujo productivo usa `descargar_en` con la base del portal; este
 // wrapper queda como API de producción validada (y lo ejercitan los tests).
 #[allow(dead_code)]
-pub(crate) async fn descargar_bytes(url: &str) -> Result<Vec<u8>, CommandError> {
+pub async fn descargar_bytes(url: &str) -> Result<Vec<u8>, CommandError> {
     if !url_soce_permitida(url) {
         return Err(CommandError {
             codigo: "INVALID_FILE_TYPE".to_string(),
@@ -1804,6 +1946,42 @@ pub fn parsear_necesidades(html_o_json: &str) -> Vec<NecesidadSoce> {
     parsear_necesidades_html(html_o_json)
 }
 
+/// ID numérico del estado en el selector oficial del listado NCO: el
+/// servidor filtra por ese valor (`sSearch_5`), no por el texto. Probado
+/// en vivo 2026-12: sin estado devuelve solo «En Curso» (799) y con
+/// `476` las finalizadas (1.152.128). Cualquier otro texto se envía tal
+/// cual (el portal lo ignora y el frontend filtra en cliente).
+/// Estados que se consultan para un filtro dado. «Todos» (o vacío) debe
+/// pedir AMBOS estados: el listado sin estado solo devuelve «En Curso».
+pub fn estados_a_consultar(estado: &str) -> Vec<String> {
+    let id = estado_nco_id(estado);
+    if id.is_empty() {
+        vec!["384".to_string(), "476".to_string()]
+    } else {
+        vec![id]
+    }
+}
+
+/// Normaliza el texto de búsqueda NIC: un RUC (13 dígitos) se busca por el
+/// prefijo del código de la necesidad (`NIC-<RUC>-`), que es como el portal
+/// indexa al ente. Cualquier otro texto queda tal cual.
+pub fn normalizar_texto_nic(texto: &str) -> String {
+    let t = texto.trim();
+    if t.len() == 13 && t.chars().all(|c| c.is_ascii_digit()) {
+        format!("NIC-{t}-")
+    } else {
+        t.to_string()
+    }
+}
+
+pub fn estado_nco_id(estado: &str) -> String {
+    match crate::sercop::sin_tildes(estado).to_lowercase().trim() {
+        "en curso" => "384".to_string(),
+        "finalizada" | "finalizado" => "476".to_string(),
+        otro => otro.to_string(),
+    }
+}
+
 /// Columnas NCO en el orden del endpoint (para los parámetros legados
 /// DataTables 1.9 que el servidor sí entiende) y su ordenabilidad.
 const COLUMNAS_NCO: [&str; 10] = [
@@ -1822,15 +2000,39 @@ const ORDENABLES_NCO: [bool; 10] = [
     false, true, false, false, false, true, false, false, false, true,
 ];
 
-/// Parámetros legados DataTables 1.9 para buscar `termino`: si
-/// `columna` es `Some(1)` va a `sSearch_1` (código; verificado en vivo
-/// que devuelve exactamente esa fila); si es `None` va al `sSearch`
-/// global (todas las columnas buscables: código, descripción, entidad,
-/// provincia…), que es como filtra la página pública al escribir en
-/// cualquier filtro. Orden por código descendente (como la página).
+/// Criterios de búsqueda NIC (argumento del comando). Todos opcionales:
+/// sin ningún criterio ⇒ lista vacía sin red. `provincia`/`canton` viajan
+/// en la consulta pero el portal los ignora como filtro de servidor
+/// (probado en vivo 2026-12); el frontend los aplica en cliente. El
+/// `estado` SÍ filtra en servidor, pero con el ID numérico del selector
+/// oficial (`384` En Curso, `476` Finalizada): ver [`estado_nco_id`]. Sin
+/// estado, el listado devuelve solo «En Curso».
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BusquedaNecesidadSoce {
+    #[serde(default)]
+    pub texto: Option<String>,
+    #[serde(default)]
+    pub entidad: Option<String>,
+    #[serde(default)]
+    pub provincia: Option<String>,
+    #[serde(default)]
+    pub canton: Option<String>,
+    #[serde(default)]
+    pub estado: Option<String>,
+}
+
+/// Parámetros legados DataTables 1.9: `termino` va a `sSearch_1` si
+/// `columna` es `Some(1)` (código `NIC-…`, verificado en vivo) o al
+/// `sSearch` global si es `None` (cruza columnas: descripción, empresa,
+/// código, lugar). `entidad` no vacía va a `sSearch_7` (razón social,
+/// verificado en vivo: filtra exacto por empresa). El estado se envía en
+/// `sSearch_5` (la columna oficial) para poder pedir «En Curso» y
+/// finalizadas por separado; si el portal lo ignora, se descarta en cliente.
 fn params_nco(
     termino: &str,
     columna: Option<usize>,
+    entidad: &str,
+    estado: &str,
     inicio: usize,
     largo: usize,
     eco: u32,
@@ -1848,6 +2050,10 @@ fn params_nco(
             format!("sSearch_{i}"),
             if columna == Some(i) {
                 termino.to_string()
+            } else if i == 7 {
+                entidad.to_string()
+            } else if i == 5 {
+                estado.to_string()
             } else {
                 String::new()
             },
@@ -1874,32 +2080,68 @@ fn params_nco(
     pares
 }
 
-/// Busca necesidades de contratación (NIC) en el listado público NCO del
-/// SOCE: si el término (recortado) empieza con `NIC-` (sin importar caso)
-/// se busca por la columna de código (`sSearch_1`, devuelve exactamente
-/// esa necesidad — verificado en vivo); si no, por la búsqueda global
-/// `sSearch` (cualquier columna: código, descripción, entidad, lugar).
-/// Término vacío ⇒ lista vacía SIN tocar la red. Una sola página de
-/// hasta 500 filas por variante de tilde.
-pub async fn buscar_necesidades(descripcion: &str) -> Result<Vec<NecesidadSoce>, CommandError> {
-    buscar_necesidades_en(BASE_PROD, descripcion).await
+/// Pares `(texto, entidad)` por clase de variante de tilde: original,
+/// con tildes del diccionario y sin tildes, deduplicados por par. Así
+/// texto y empresa se buscan con la MISMA clase de variante por pedido.
+fn variantes_conjuntas_nic(texto: &str, entidad: &str) -> Vec<(String, String)> {
+    fn por_clase(termino: &str, clase: usize) -> String {
+        let t = termino.trim();
+        match clase {
+            0 => t.to_string(),
+            1 => crate::sercop::con_tildes_diccionario(t),
+            _ => crate::sercop::sin_tildes(t),
+        }
+    }
+    let mut salida: Vec<(String, String)> = Vec::new();
+    let mut vistos: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    for clase in 0..3 {
+        let par = (por_clase(texto, clase), por_clase(entidad, clase));
+        if vistos.insert(par.clone()) {
+            salida.push(par);
+        }
+    }
+    salida
 }
 
-/// Una búsqueda NCO con UN término tal cual (columna 1 si es código
-/// `NIC-…`, columna 4 en caso contrario).
+/// Busca necesidades de contratación (NIC) en el listado público NCO del
+/// SOCE con criterios combinados tipo portal: texto (código `NIC-…` →
+/// `sSearch_1`; si no, búsqueda global `sSearch`), empresa
+/// (`sSearch_7`). Provincia/cantón/estado quedan para el filtro cliente
+/// del frontend (el portal los ignora en servidor, probado en vivo).
+/// Sin ningún criterio ⇒ lista vacía SIN tocar la red.
+pub async fn buscar_necesidades(
+    consulta: &BusquedaNecesidadSoce,
+) -> Result<Vec<NecesidadSoce>, CommandError> {
+    buscar_necesidades_en(BASE_PROD, consulta).await
+}
+
+/// Tope de filas NIC acumuladas por búsqueda (con dos estados consultados).
+const TOPE_NIC: usize = 2000;
+
+/// Una búsqueda NCO con UN par (texto, entidad) y estado opcional.
 async fn buscar_necesidades_termino(
     http: &reqwest::Client,
     base_limpia: &str,
     cookie: &str,
-    termino: &str,
+    texto: &str,
+    entidad: &str,
+    estado: &str,
 ) -> Result<Vec<NecesidadSoce>, CommandError> {
     let mut url = reqwest::Url::parse(&format!("{base_limpia}/NCO/NCORetornaRegistros.cpe"))
         .map_err(|_| error_busqueda_soce())?;
     url.query_pairs_mut().append_pair("lot", "1");
-    let es_codigo = termino
+    let es_codigo = texto
         .get(..4)
         .is_some_and(|p| p.eq_ignore_ascii_case("NIC-"));
-    let pares = params_nco(termino, if es_codigo { Some(1) } else { None }, 0, 500, 1);
+    let pares = params_nco(
+        texto,
+        if es_codigo { Some(1) } else { None },
+        entidad,
+        estado,
+        0,
+        500,
+        1,
+    );
     let (cuerpo, _x_json) = post_form_cuerpo(
         http,
         url.as_str(),
@@ -1915,49 +2157,100 @@ async fn buscar_necesidades_termino(
 /// Como [`buscar_necesidades`] pero con base configurable (tests).
 /// POST DataTables legado a `{base}/NCO/NCORetornaRegistros.cpe?lot=1`,
 /// con sesión cebada desde la página pública de listado. El endpoint es
-/// sensible a tildes (verificado en vivo: «VEHICULOS» ⇒ 12 filas,
-/// «VEHÍCULOS» ⇒ 0), así que con variantes de tilde se pide una página
-/// por variante y se fusiona deduplicando por código (tope 500);
-/// si una variante falla y otra responde, se continúa con la sana.
+/// sensible a tildes, así que se pide una página por clase de variante
+/// conjunta (texto+entidad) y se fusiona deduplicando por código (tope
+/// 500); si una variante falla y otra responde, se continúa con la sana.
 pub(crate) async fn buscar_necesidades_en(
     base: &str,
-    descripcion: &str,
+    consulta: &BusquedaNecesidadSoce,
 ) -> Result<Vec<NecesidadSoce>, CommandError> {
-    let desc = descripcion.trim();
-    if desc.is_empty() {
+    let texto = normalizar_texto_nic(consulta.texto.as_deref().unwrap_or(""));
+    let texto = texto.trim();
+    let entidad = consulta.entidad.as_deref().unwrap_or("").trim();
+    let estados = estados_a_consultar(consulta.estado.as_deref().unwrap_or("").trim());
+    let sin_criterios = texto.is_empty()
+        && entidad.is_empty()
+        && consulta
+            .provincia
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty()
+        && consulta.canton.as_deref().unwrap_or("").trim().is_empty()
+        && consulta.estado.as_deref().unwrap_or("").trim().is_empty();
+    if sin_criterios {
         return Ok(Vec::new());
     }
     let (http, base_limpia) = cliente_para_base(base, TIMEOUT_DESCARGA)?;
     let cookie = primar_sesion(&http, &format!("{base_limpia}/NCO/FrmNCOListado.cpe")).await;
-    let variantes = crate::sercop::variantes_busqueda(desc);
-    if variantes.len() <= 1 {
-        return buscar_necesidades_termino(&http, &base_limpia, &cookie, desc).await;
-    }
+    let pares_variantes = variantes_conjuntas_nic(texto, entidad);
     let mut acumulado: Vec<NecesidadSoce> = Vec::new();
     let mut vistos: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut primer_error: Option<CommandError> = None;
-    for variante in &variantes {
-        match buscar_necesidades_termino(&http, &base_limpia, &cookie, variante).await {
-            Ok(filas) => {
+    for (t, e) in &pares_variantes {
+        for estado_id in &estados {
+            match buscar_necesidades_termino(&http, &base_limpia, &cookie, t, e, estado_id).await {
+                Ok(filas) => {
+                    for fila in filas {
+                        if vistos.insert(fila.codigo.clone()) {
+                            acumulado.push(fila);
+                            if acumulado.len() >= TOPE_NIC {
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if primer_error.is_none() {
+                        primer_error = Some(e);
+                    }
+                }
+            }
+            if acumulado.len() >= TOPE_NIC {
+                break;
+            }
+        }
+        if acumulado.len() >= TOPE_NIC {
+            break;
+        }
+    }
+
+    // Reintentos tolerantes si la búsqueda exacta no devolvió nada:
+    // - el nombre del ente escrito en el campo de texto libre (el portal
+    //   solo lo encuentra en la columna Entidad),
+    // - la entidad recortada a sus primeras palabras (sufijos, siglas o
+    //   diferencias al final del nombre registrado).
+    if acumulado.is_empty() {
+        let mut alternativas: Vec<(String, String)> = Vec::new();
+        let palabras_texto: Vec<&str> = texto.split_whitespace().collect();
+        if entidad.is_empty() && palabras_texto.len() >= 2 {
+            alternativas.extend(variantes_conjuntas_nic("", texto));
+        }
+        let palabras_entidad: Vec<&str> = entidad.split_whitespace().collect();
+        if palabras_entidad.len() > 4 {
+            let corta = palabras_entidad[..4].join(" ");
+            alternativas.extend(variantes_conjuntas_nic(texto, &corta));
+        }
+        for (t, e) in alternativas {
+            let estado_retry = estados.first().map(String::as_str).unwrap_or("");
+            if let Ok(filas) =
+                buscar_necesidades_termino(&http, &base_limpia, &cookie, &t, &e, estado_retry).await
+            {
                 for fila in filas {
                     if vistos.insert(fila.codigo.clone()) {
                         acumulado.push(fila);
-                        if acumulado.len() >= 500 {
+                        if acumulado.len() >= TOPE_NIC {
                             break;
                         }
                     }
                 }
             }
-            Err(e) => {
-                if primer_error.is_none() {
-                    primer_error = Some(e);
-                }
+            if !acumulado.is_empty() {
+                break;
             }
         }
-        if acumulado.len() >= 500 {
-            break;
-        }
     }
+
     if acumulado.is_empty() {
         if let Some(e) = primer_error {
             return Err(e);
@@ -2370,11 +2663,19 @@ pub(crate) async fn previsualizar_documento_en(
         Some("pdf")
     } else {
         match extension.as_str() {
-            "docx" | "xlsx" | "ushay" => Some(extension.as_str()),
+            "docx" | "doc" | "xlsx" | "xls" | "ushay" => Some(extension.as_str()),
             "zip" => Some("ushay"),
-            // txt y afines (md/csv/json/xml/…) o sin extensión conocida:
-            // intento de texto sin pérdidas vía el extractor txt.
-            _ => Some("txt"),
+            // RAR y otros binarios: el explorador de comprimidos se encarga.
+            "rar" => None,
+            // Texto y afines (md/csv/json/xml/…) SOLO si de verdad es texto:
+            // nunca binario como texto (produce caracteres ilegibles).
+            _ => {
+                if crate::analisis::parece_texto(&bytes) {
+                    Some("txt")
+                } else {
+                    None
+                }
+            }
         }
     };
     let (mut texto, mut texto_truncado) = (None, false);
@@ -3391,19 +3692,32 @@ mod tests {
             .mount(&server)
             .await;
 
-        let filas = buscar_necesidades_en(&server.uri(), "SERVICIO")
-            .await
-            .expect("la búsqueda NCO del mock debe responder");
+        let filas = buscar_necesidades_en(
+            &server.uri(),
+            &BusquedaNecesidadSoce {
+                texto: Some("SERVICIO".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("la búsqueda NCO del mock debe responder");
         assert_eq!(filas.len(), 2, "{filas:?}");
         assert!(filas[0].codigo.starts_with("NIC-"));
         let peticiones = server.received_requests().await.expect("peticiones");
-        assert_eq!(peticiones.len(), 2, "cebado de sesión + POST");
+        // Cebado de sesión + un POST por estado (sin estado = «En Curso» y
+        // «Finalizada»: el listado por defecto solo trae las abiertas).
+        assert_eq!(peticiones.len(), 3, "cebado de sesión + 2 POST");
         let cuerpo = String::from_utf8_lossy(&peticiones[1].body).into_owned();
         assert!(
             cuerpo.contains("sSearch=SERVICIO&"),
-            "la descripción va en sSearch_4: {cuerpo}"
+            "el texto va en la búsqueda global sSearch: {cuerpo}"
         );
         assert!(cuerpo.contains("iDisplayLength=500"), "{cuerpo}");
+        let cuerpo2 = String::from_utf8_lossy(&peticiones[2].body).into_owned();
+        assert!(
+            cuerpo.contains("sSearch_5=384") && cuerpo2.contains("sSearch_5=476"),
+            "se piden ambos estados: {cuerpo} / {cuerpo2}"
+        );
     }
 
     #[tokio::test]
@@ -3424,9 +3738,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let filas = buscar_necesidades_en(&server.uri(), "nic-0968503790001-2026-12345")
-            .await
-            .expect("la búsqueda por código del mock debe responder");
+        let filas = buscar_necesidades_en(
+            &server.uri(),
+            &BusquedaNecesidadSoce {
+                texto: Some("nic-0968503790001-2026-12345".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("la búsqueda por código del mock debe responder");
         assert_eq!(filas.len(), 2, "{filas:?}");
         let peticiones = server.received_requests().await.expect("peticiones");
         let cuerpo = String::from_utf8_lossy(&peticiones[1].body).into_owned();
@@ -3438,6 +3758,153 @@ mod tests {
             cuerpo.contains("sSearch_4=&"),
             "sSearch_4 queda vacío buscando por código: {cuerpo}"
         );
+    }
+
+    #[tokio::test]
+    async fn buscar_necesidades_empresa_solo_usa_columna_7() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/NCO/FrmNCOListado.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/NCO/NCORetornaRegistros.cpe"))
+            .and(query_param("lot", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(FIXTURE_NCO.to_string(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let consulta = BusquedaNecesidadSoce {
+            texto: None,
+            entidad: Some("MONTUBIAS".to_string()),
+            provincia: None,
+            canton: None,
+            estado: None,
+        };
+        let filas = buscar_necesidades_en(&server.uri(), &consulta)
+            .await
+            .expect("la búsqueda por empresa debe responder");
+        assert_eq!(filas.len(), 2, "{filas:?}");
+        let peticiones = server.received_requests().await.expect("peticiones");
+        let cuerpo = String::from_utf8_lossy(&peticiones[1].body).into_owned();
+        assert!(
+            cuerpo.contains("sSearch_7=MONTUBIAS"),
+            "la empresa va en sSearch_7: {cuerpo}"
+        );
+        assert!(
+            cuerpo.contains("sSearch=&"),
+            "sin texto, la búsqueda global queda vacía: {cuerpo}"
+        );
+    }
+
+    #[test]
+    fn estado_nco_usa_el_id_del_selector_oficial() {
+        // El servidor NCO filtra por el ID del select (384/476), no por texto.
+        assert_eq!(estado_nco_id("En Curso"), "384");
+        assert_eq!(estado_nco_id("en curso"), "384");
+        assert_eq!(estado_nco_id("Finalizada"), "476");
+        assert_eq!(estado_nco_id("Finalizado"), "476");
+        assert_eq!(estado_nco_id("Borrador"), "borrador");
+        assert_eq!(estado_nco_id(""), "");
+    }
+
+    #[tokio::test]
+    async fn buscar_necesidades_combinado_envia_estado_y_no_provincia() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/NCO/FrmNCOListado.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/NCO/NCORetornaRegistros.cpe"))
+            .and(query_param("lot", "1"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(FIXTURE_NCO.to_string(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let consulta = BusquedaNecesidadSoce {
+            texto: Some("SERVICIO".to_string()),
+            entidad: Some("MONTUBIAS".to_string()),
+            provincia: Some("GUAYAS".to_string()),
+            canton: Some("DAULE".to_string()),
+            estado: Some("En Curso".to_string()),
+        };
+        let _filas = buscar_necesidades_en(&server.uri(), &consulta)
+            .await
+            .expect("la búsqueda combinada debe responder");
+        let peticiones = server.received_requests().await.expect("peticiones");
+        let cuerpo = String::from_utf8_lossy(&peticiones[1].body).into_owned();
+        assert!(cuerpo.contains("sSearch=SERVICIO&"), "{cuerpo}");
+        assert!(cuerpo.contains("sSearch_7=MONTUBIAS"), "{cuerpo}");
+        assert!(
+            !cuerpo.contains("sSearch_3=GUAYAS"),
+            "el portal ignora sSearch_3 (provincia va en cliente): {cuerpo}"
+        );
+        assert!(
+            cuerpo.contains("sSearch_5=384"),
+            "el estado se envía en sSearch_5 (columna oficial): {cuerpo}"
+        );
+    }
+
+    #[tokio::test]
+    async fn buscar_necesidades_fusiona_variantes_de_entidad() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/NCO/FrmNCOListado.cpe"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .mount(&server)
+            .await;
+        let fila = |codigo: &str| {
+            format!(
+                "{{\"codigo_contratacion\":\"{codigo}\",\"objeto_contratacion\":\"VEHICULOS Varios\",\"provincia\":\"GUAYAS - DAULE\"}}"
+            )
+        };
+        let cuerpo_a = format!(
+            "{{\"iTotalRecords\":\"10\",\"iTotalDisplayRecords\":\"1\",\"data\":[{}]}}",
+            fila("NIC-A")
+        );
+        let cuerpo_b = format!(
+            "{{\"iTotalRecords\":\"10\",\"iTotalDisplayRecords\":\"2\",\"data\":[{},{}]}}",
+            fila("NIC-A"),
+            fila("NIC-B")
+        );
+        Mock::given(method("POST"))
+            .and(path("/NCO/NCORetornaRegistros.cpe"))
+            .and(wiremock::matchers::body_string_contains(
+                "sSearch_7=VEH%C3%8DCULOS",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(cuerpo_a, "application/json"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/NCO/NCORetornaRegistros.cpe"))
+            .and(wiremock::matchers::body_string_contains(
+                "sSearch_7=VEHICULOS",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(cuerpo_b, "application/json"))
+            .mount(&server)
+            .await;
+
+        let consulta = BusquedaNecesidadSoce {
+            texto: None,
+            entidad: Some("VEHÍCULOS".to_string()),
+            provincia: None,
+            canton: None,
+            estado: None,
+        };
+        let filas = buscar_necesidades_en(&server.uri(), &consulta)
+            .await
+            .expect("la fusión por variantes de empresa debe responder");
+        let codigos: Vec<&str> = filas.iter().map(|f| f.codigo.as_str()).collect();
+        assert_eq!(codigos, vec!["NIC-A", "NIC-B"], "{filas:?}");
     }
 
     #[tokio::test]
@@ -3523,9 +3990,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let filas = buscar_necesidades_en(&server.uri(), "VEHICULOS")
-            .await
-            .expect("la fusión por variantes debe responder");
+        let filas = buscar_necesidades_en(
+            &server.uri(),
+            &BusquedaNecesidadSoce {
+                texto: Some("VEHICULOS".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("la fusión por variantes debe responder");
         let codigos: Vec<&str> = filas.iter().map(|f| f.codigo.as_str()).collect();
         assert_eq!(codigos, vec!["NIC-A", "NIC-B", "NIC-C"], "{filas:?}");
     }
@@ -3679,9 +4152,262 @@ mod tests {
         }
     }
 
+    /// Vivo contra el SOCE real (manual): búsqueda NIC por entidad, por
+    /// código NIC y con el nombre pegado sin espacios. Ignorado por
+    /// defecto: requiere red. Correr con `cargo test -- --ignored --nocapture`.
     #[tokio::test]
-    async fn buscar_infimas_envia_entidad_y_fechas_y_valida() {
-        let server = MockServer::start().await;
+    #[ignore = "live: requiere red contra el SOCE real (manual)"]
+    async fn vivo_buscar_necesidades_entidad_devuelve_filas() {
+        let ente = "EMPRESA PÚBLICA MUNICIPAL DE SERVICIOS DE RASTRO Y PLAZAS DE GANADO";
+        let base = BusquedaNecesidadSoce {
+            texto: None,
+            entidad: Some(ente.to_string()),
+            provincia: None,
+            canton: None,
+            estado: None,
+        };
+        let inicio = std::time::Instant::now();
+        let filas = buscar_necesidades(&base)
+            .await
+            .expect("la búsqueda NCO viva debe responder sin error");
+        eprintln!(
+            "vivo NCO entidad: {} filas en {:?}",
+            filas.len(),
+            inicio.elapsed()
+        );
+        for f in filas.iter().take(5) {
+            eprintln!(
+                "  {} | {} | {} | detalle: {:?}",
+                f.codigo,
+                f.entidad.clone().unwrap_or_default(),
+                f.estado.clone().unwrap_or_default(),
+                f.url_detalle
+            );
+        }
+        assert!(
+            !filas.is_empty(),
+            "la búsqueda NCO viva por entidad devolvió 0 filas"
+        );
+
+        // Código NIC exacto del primer resultado.
+        if let Some(codigo) = filas.first().map(|f| f.codigo.clone()) {
+            let por_codigo = BusquedaNecesidadSoce {
+                texto: Some(codigo.clone()),
+                ..base.clone()
+            };
+            let res = buscar_necesidades(&por_codigo)
+                .await
+                .expect("búsqueda NCO por código");
+            eprintln!("vivo NCO código {codigo}: {} filas", res.len());
+            // Prefijo NIC-<RUC>-: filtra todo lo del ente por RUC.
+            if let Some(ruc) = codigo.strip_prefix("NIC-").and_then(|r| r.get(..13)) {
+                let prefijo = BusquedaNecesidadSoce {
+                    texto: Some(format!("NIC-{ruc}-")),
+                    ..base.clone()
+                };
+                match buscar_necesidades(&prefijo).await {
+                    Ok(res) => {
+                        eprintln!("vivo NCO prefijo NIC-{ruc}-: {} filas", res.len());
+                        let mut estados: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                        let mut tipos: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                        for f in res.iter().take(20) {
+                            eprintln!(
+                                "  {} | tipo={:?} | estado={:?}",
+                                f.codigo, f.tipo_necesidad, f.estado
+                            );
+                            estados.insert(f.estado.clone().unwrap_or_default());
+                            tipos.insert(f.tipo_necesidad.clone().unwrap_or_default());
+                        }
+                        eprintln!("  estados vistos: {estados:?}");
+                        eprintln!("  tipos vistos: {tipos:?}");
+
+                        // ¿El estado filtra en el servidor? (columna 5)
+                        let (http2, base2) =
+                            cliente_para_base(BASE_PROD, TIMEOUT_DESCARGA).unwrap();
+                        let cookie2 = primar_sesion(
+                            &http2,
+                            &format!("{base2}/NCO/FrmNCOListado.cpe"),
+                        )
+                        .await;
+                        for est in [
+                            "",
+                            "En Curso",
+                            "Finalizada",
+                            "Finalizado",
+                            "Terminada",
+                            "Cerrada",
+                            "Anulada",
+                        ] {
+                            match buscar_necesidades_termino(
+                                &http2,
+                                &base2,
+                                &cookie2,
+                                &format!("NIC-{ruc}-"),
+                                "",
+                                est,
+                            )
+                            .await
+                            {
+                                Ok(res) => eprintln!("estado {est:?}: {} filas", res.len()),
+                                Err(e) => eprintln!("estado {est:?}: error {e:?}"),
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("vivo NCO prefijo: error {e:?}"),
+                }
+            }
+        }
+
+        // Nombre pegado sin espacios (como lo escribe el usuario a veces).
+        let sin_espacios = ente.split_whitespace().collect::<Vec<_>>().join("");
+        let pegado = BusquedaNecesidadSoce {
+            texto: None,
+            entidad: Some(sin_espacios.clone()),
+            provincia: None,
+            canton: None,
+            estado: None,
+        };
+        match buscar_necesidades(&pegado).await {
+            Ok(res) => eprintln!("vivo NCO entidad sin espacios: {} filas", res.len()),
+            Err(e) => eprintln!("vivo NCO entidad sin espacios: error {e:?}"),
+        }
+
+        // Nombre escrito en el campo de TEXTO libre (no en «Entidad»).
+        let como_texto = BusquedaNecesidadSoce {
+            texto: Some(ente.to_string()),
+            entidad: None,
+            provincia: None,
+            canton: None,
+            estado: None,
+        };
+        match buscar_necesidades(&como_texto).await {
+            Ok(res) => eprintln!("vivo NCO texto libre con nombre: {} filas", res.len()),
+            Err(e) => eprintln!("vivo NCO texto libre con nombre: error {e:?}"),
+        }
+
+        // Documentos anexos de la necesidad encontrada.
+        if let Some(url_detalle) = filas.first().and_then(|f| f.url_detalle.clone()) {
+            match documentos_necesidad(&url_detalle).await {
+                Ok(docs) => {
+                    eprintln!("vivo NCO documentos: {} anexos", docs.len());
+                    for d in docs.iter().take(5) {
+                        eprintln!(
+                            "  {} | {} | {}",
+                            d.nombre,
+                            d.categoria.clone().unwrap_or_default(),
+                            d.url
+                        );
+                    }
+                }
+                Err(e) => eprintln!("vivo NCO documentos: error {e:?}"),
+            }
+        }
+    }
+
+    /// Vivo contra el SOCE real (manual): documentos anexos del GAD de Ludo.
+    #[tokio::test]
+    #[ignore = "live: requiere red contra el SOCE real (manual)"]
+    async fn vivo_documentos_gad_ludo() {
+        let consulta = BusquedaNecesidadSoce {
+            texto: None,
+            entidad: Some("GOBIERNO AUTONOMO DESCENTRALIZADO PARROQUIAL DE LUDO".to_string()),
+            provincia: None,
+            canton: None,
+            estado: None,
+        };
+        let filas = buscar_necesidades(&consulta).await.expect("búsqueda NCO");
+        eprintln!("filas: {}", filas.len());
+        for f in filas.iter().take(5) {
+            eprintln!("  {} | {:?}", f.codigo, f.url_detalle);
+            if let Some(url) = f.url_detalle.clone() {
+                match documentos_necesidad(&url).await {
+                    Ok(docs) => {
+                        for d in docs {
+                            eprintln!("    DOC nombre={:?}", d.nombre);
+                            eprintln!("        url={}", d.url);
+                            match descargar_bytes(&d.url).await {
+                                Ok(b) => eprintln!("        descarga OK: {} bytes", b.len()),
+                                Err(e) => eprintln!("        descarga ERROR: {e:?}"),
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("    documentos ERROR: {e:?}"),
+                }
+            }
+        }
+    }
+
+    /// Vivo contra el SOCE real (manual): la búsqueda IC por entidad
+    /// («EMPRESA PÚBLICA MUNICIPAL DE SERVICIOS DE RASTRO Y PLAZAS DE
+    /// GANADO») debe devolver filas. Ignorado por defecto: requiere red.
+    #[tokio::test]
+    #[ignore = "live: requiere red contra el SOCE real (manual)"]
+    async fn vivo_buscar_infimas_entidad_devuelve_filas() {
+        let consulta = BusquedaInfimaSoce {
+            factura: None,
+            cpc: None,
+            objeto: None,
+            tipo_compra: None,
+            entidad: Some(
+                "EMPRESA PÚBLICA MUNICIPAL DE SERVICIOS DE RASTRO Y PLAZAS DE GANADO"
+                    .to_string(),
+            ),
+            fecha_desde: None,
+            fecha_hasta: None,
+        };
+        let inicio = std::time::Instant::now();
+        let filas = buscar_infimas_soce(&consulta)
+            .await
+            .expect("la búsqueda IC viva debe responder sin error");
+        eprintln!(
+            "vivo IC entidad: {} filas en {:?}",
+            filas.len(),
+            inicio.elapsed()
+        );
+        for f in filas.iter().take(10) {
+            eprintln!(
+                "  {} | {} | {}",
+                f.numero_factura.clone().unwrap_or_default(),
+                f.razon_social.clone().unwrap_or_default(),
+                f.objeto_compra.clone().unwrap_or_default()
+            );
+        }
+        assert!(
+            !filas.is_empty(),
+            "la búsqueda IC viva por entidad devolvió 0 filas"
+        );
+
+        // Entidad imposible: si devuelve filas, el portal IGNORA el filtro
+        // por entidad (dato decisivo para saber si se puede confiar en él).
+        let imposible = BusquedaInfimaSoce {
+            entidad: Some("ZZZZZZ ENTIDAD QUE NO EXISTE".to_string()),
+            ..consulta.clone()
+        };
+        match buscar_infimas_soce(&imposible).await {
+            Ok(res) => eprintln!("vivo IC entidad imposible: {} filas", res.len()),
+            Err(e) => eprintln!("vivo IC entidad imposible: error {e:?}"),
+        }
+
+        // Ventanas del año 2026 (las que usa el PAC).
+        for (desde, hasta) in [
+            ("2026-01-01", "2026-07-18"),
+            ("2026-07-19", "2026-12-31"),
+        ] {
+            let ventana = BusquedaInfimaSoce {
+                entidad: consulta.entidad.clone(),
+                fecha_desde: Some(desde.to_string()),
+                fecha_hasta: Some(hasta.to_string()),
+                ..consulta.clone()
+            };
+            match buscar_infimas_soce(&ventana).await {
+                Ok(res) => eprintln!("vivo IC ventana {desde}..{hasta}: {} filas", res.len()),
+                Err(e) => eprintln!("vivo IC ventana {desde}..{hasta}: error {e:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buscar_infimas_envia_entidad_y_fechas_y_valida() {        let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/IC/buscarInfima.cpe"))
             .respond_with(ResponseTemplate::new(200).set_body_string(""))
@@ -3737,9 +4463,15 @@ mod tests {
     #[tokio::test]
     async fn busquedas_sin_criterios_no_piden() {
         let server = MockServer::start().await;
-        let nco = buscar_necesidades_en(&server.uri(), "   ")
-            .await
-            .expect("descripción vacía ⇒ vacío sin red");
+        let nco = buscar_necesidades_en(
+            &server.uri(),
+            &BusquedaNecesidadSoce {
+                texto: Some("   ".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("sin criterios ⇒ vacío sin red");
         assert!(nco.is_empty());
         let consulta_vacia = BusquedaInfimaSoce {
             factura: None,

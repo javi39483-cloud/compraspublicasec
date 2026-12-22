@@ -8,3 +8,13 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <App />
   </React.StrictMode>,
 );
+
+// PWA: service worker solo en la versión web (navegador sin Tauri);
+// en escritorio/APK no se registra.
+if (
+  typeof window !== "undefined" &&
+  !("__TAURI_INTERNALS__" in window) &&
+  "serviceWorker" in navigator
+) {
+  navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+}

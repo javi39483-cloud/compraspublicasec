@@ -1,4 +1,5 @@
 import type {
+  BusquedaNecesidadSoce,
   ContratoProceso,
   FacturaProceso,
   ItemProceso,
@@ -202,6 +203,13 @@ export function sugerirTipoDocumento(nombre: string): TipoDocumento {
   if (norm.includes("estudio de mercado") || norm.includes("estudio_mercado")) {
     return "Estudio de Mercado";
   }
+  if (norm.includes("certificacion presupuestaria")) {
+    return "Certificación Presupuestaria";
+  }
+  const segmentos = norm.split(/[^a-z0-9]+/);
+  if (norm.includes("plan anual") || segmentos.includes("pac")) {
+    return "PAC";
+  }
   if (
     norm.includes("especificaciones tecnicas") ||
     norm.includes("especificacion tecnica")
@@ -214,14 +222,60 @@ export function sugerirTipoDocumento(nombre: string): TipoDocumento {
   ) {
     return "Informe de Necesidad";
   }
-  if (
-    norm.includes("terminos de referencia") ||
-    norm.split(/[^a-z0-9]+/).includes("tdr")
-  ) {
+  if (norm.includes("terminos de referencia") || segmentos.includes("tdr")) {
     return "Términos de Referencia";
   }
+  if (norm.includes("resolucion")) return "Resolución";
+  if (norm.includes("garantia")) return "Garantía";
+  if (norm.includes("oferta")) return "Oferta";
   if (norm.includes("pliego") || norm.includes("ushay")) return "Pliego";
   return "Otro";
+}
+
+/** Entradas crudas del formulario NIC (tal como están en los inputs). */
+export interface EntradasConsultaNic {
+  texto: string;
+  entidad: string;
+  provincia: string;
+  canton: string;
+  estado: string;
+}
+
+/**
+ * Construye la consulta NIC para el backend desde el formulario:
+ * recorta textos; vacío ⇒ `null` por campo (provincia/cantón `""` =
+ * todas/os; estado `"todos"` = todos). Sin ningún criterio ⇒ `null`.
+ * Puro.
+ */
+export function construirConsultaNic(
+  entradas: EntradasConsultaNic,
+): BusquedaNecesidadSoce | null {
+  const limpio = (v: string): string | null => {
+    const t = v.trim();
+    return t === "" ? null : t;
+  };
+  const estadoCrudo = entradas.estado.trim();
+  const consulta: BusquedaNecesidadSoce = {
+    texto: limpio(entradas.texto),
+    entidad: limpio(entradas.entidad),
+    provincia: limpio(entradas.provincia),
+    canton: limpio(entradas.canton),
+    estado:
+      estadoCrudo === "" || estadoCrudo === "todos" ? null : estadoCrudo,
+  };
+  return hayCriterioNic(consulta) ? consulta : null;
+}
+
+/** ¿La consulta NIC tiene al menos un criterio? (habilita «Buscar»). */
+export function hayCriterioNic(consulta: BusquedaNecesidadSoce | null): boolean {
+  return (
+    consulta !== null &&
+    (consulta.texto !== null ||
+      consulta.entidad !== null ||
+      consulta.provincia !== null ||
+      consulta.canton !== null ||
+      consulta.estado !== null)
+  );
 }
 
 /** ¿El término parece un código CPC (solo dígitos ≥4, o dígitos con puntos)? */

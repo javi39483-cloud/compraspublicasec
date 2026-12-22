@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useTauriCommand } from "../lib/useTauriCommand";
 import {
   aCommandError,
   addCpc,
@@ -13,7 +14,12 @@ import {
   setCpcSettings,
 } from "../lib/api";
 import { codigoProcesoVisible, formatearFechaHora } from "../lib/format";
-import type { Alert, CommandError, CpcSettings } from "../lib/types";
+import type {
+  Alert,
+  CommandError,
+  CpcSettings,
+  OutcomeRevision,
+} from "../lib/types";
 import {
   CLASE_BOTON_PRIMARIO,
   CLASE_BOTON_SECUNDARIO,
@@ -60,6 +66,8 @@ export function CpcAlertsView() {
   const [guardandoAjustes, setGuardandoAjustes] = useState(false);
   const [error, setError] = useState<CommandError | string | null>(null);
   const [aviso, setAviso] = useState<Aviso | null>(null);
+  const [ultimaRevision, setUltimaRevision] =
+    useState<OutcomeRevision | null>(null);
   const [intervaloSel, setIntervaloSel] = useState(60);
   const [maxPaginasInput, setMaxPaginasInput] = useState("3");
   // Vuelos en curso por acción CRUD: deshabilitan sus propios botones
@@ -84,7 +92,9 @@ export function CpcAlertsView() {
     setError(null);
     setAviso(null);
     try {
-      const outcome = await checkAlerts();
+      // Usar hook para el comando principal de revisión
+      const outcome = await ejecutar(checkAlerts());
+      setUltimaRevision(outcome);
       let recargaFallo = false;
       try {
         const [alertsRes, settingsRes] = await Promise.all([
@@ -106,37 +116,42 @@ export function CpcAlertsView() {
       // Aviso según el outcome (la notificación al SO va siempre que haya
       // novedades, aunque la recarga haya fallado). Si la recarga falló ya
       // hay banner de error: NO se muestra también el aviso de outcome.
-      let avisoOutcome: Aviso;
-      if (outcome.motivo === "sin_cpc") {
-        avisoOutcome = {
-          tipo: "info",
-          mensaje: "Agrega tus códigos CPC para revisar novedades.",
-        };
-      } else if (outcome.detenido_por !== null) {
-        // Parcial: manda el aviso de detención; si algo se encontró, igual
-        // se notifica al SO.
-        if (outcome.nuevas > 0) void notificarNovedades(outcome.nuevas);
-        avisoOutcome = {
-          tipo: "aviso",
-          mensaje:
-            "Revisión parcial: el SERCOP limitó o falló durante la revisión (se guardó lo encontrado hasta ahí). Intenta más tarde.",
-        };
-      } else if (outcome.nuevas > 0) {
-        avisoOutcome = {
-          tipo: "exito",
-          mensaje: `${outcome.nuevas} ${outcome.nuevas === 1 ? "contrato nuevo coincide" : "contratos nuevos coinciden"} con tus CPC.`,
-        };
-        void notificarNovedades(outcome.nuevas);
-      } else {
-        avisoOutcome = {
-          tipo: "info",
-          mensaje: "Sin novedades nuevas por ahora.",
-        };
+      // Outcome puede ser null si el comando falló; manejar null para TS.
+      let avisoOutcome: Aviso = {
+        tipo: "info",
+        mensaje: "Sin novedades nuevas por ahora.",
+      };
+      if (outcome !== null) {
+        // Outcome es válido, mostrar aviso según el resultado
+        if (outcome.motivo === "sin_cpc") {
+          avisoOutcome = {
+            tipo: "info",
+            mensaje: "Agrega tus códigos CPC para activar las alertas.",
+          };
+        } else if (outcome.detenido_por !== null) {
+          // Parcial: manda el aviso de detención; si algo se encontró, igual
+          // se notifica al SO.
+          if (outcome.nuevas > 0) void notificarNovedades(outcome.nuevas);
+          avisoOutcome = {
+            tipo: "aviso",
+            mensaje:
+              "Revisión parcial: el SERCOP limitó o falló durante la revisión (se guardó lo encontrado hasta ahí). Intenta más tarde.",
+          };
+        } else if (outcome.nuevas > 0) {
+          avisoOutcome = {
+            tipo: "exito",
+            mensaje: `${outcome.nuevas} ${outcome.nuevas === 1 ? "contrato nuevo coincide" : "contratos nuevos coinciden"} con tus CPC.`,
+          };
+          void notificarNovedades(outcome.nuevas);
+        }
+        // El else del info ya está cubierto por la inicialización arriba
       }
+      // Si outcome es null, usamos el aviso por defecto (error del hook ya se muestra)
       if (!recargaFallo) {
         setAviso(avisoOutcome);
       }
     } catch (e) {
+      // Fallback: si el hook falló, mostrar error genérico
       setError(
         aCommandError(e, "No se pudo revisar las novedades. Inténtalo de nuevo."),
       );
@@ -200,17 +215,21 @@ export function CpcAlertsView() {
     recargar: () => Promise<T>,
     aplicar: (valor: T) => void,
   ): Promise<boolean> {
-    try {
-      aplicar(await recargar());
+    // Usar hook para manejar loading/error del comando de recarga
+    const resultado = await ejecutar(recargar());
+    if (resultado !== null) {
+      aplicar(resultado);
       return true;
-    } catch {
-      setAviso({
-        tipo: "aviso",
-        mensaje: "La acción se aplicó, pero no se pudo refrescar la lista.",
-      });
-      return false;
     }
+    // Hook ya mostró error; aviso adicional si la recarga de lista falló
+    setAviso({
+      tipo: "aviso",
+      mensaje: "La acción se aplicó, pero no se pudo refrescar la lista.",
+    });
+    return false;
   }
+
+  const { ejecutar } = useTauriCommand();
 
   async function agregarCpc(e: FormEvent<HTMLFormElement>): Promise<void> {
     e.preventDefault();
@@ -222,22 +241,28 @@ export function CpcAlertsView() {
     setError(null);
     setAgregandoCpc(true);
     try {
-      await addCpc(limpio);
+      // Usar hook para manejar loading/error del comando Tauri
+      // Nuevo patrón: pasar mensaje personalizado opcional al hook
+      const resultado = await ejecutar(addCpc(limpio), "No se pudo agregar el CPC. Inténtalo de nuevo.");
       setNuevoCpc("");
-      await recargarTrasMutacion(listCpcs, setCpcs);
+      if (resultado !== null) await recargarTrasMutacion(listCpcs, setCpcs);
     } catch (err) {
+      // Fallback: si el hook falló (aunque debería capturarse en el try/catch del hook)
       setError(aCommandError(err, "No se pudo agregar el CPC. Inténtalo de nuevo."));
     } finally {
       setAgregandoCpc(false);
     }
   }
 
+  // useTauriCommand llamado al inicio del componente (línea 224)
+  // 'ejecutar' está disponible en todo el componente
+
   async function eliminarCpc(cpc: string): Promise<void> {
     setError(null);
     setCpcEliminando(cpc);
     try {
-      await removeCpc(cpc);
-      await recargarTrasMutacion(listCpcs, setCpcs);
+      const resultado = await ejecutar(removeCpc(cpc));
+      if (resultado !== null) await recargarTrasMutacion(listCpcs, setCpcs);
     } catch (err) {
       setError(aCommandError(err, "No se pudo eliminar el CPC. Inténtalo de nuevo."));
     } finally {
@@ -257,19 +282,20 @@ export function CpcAlertsView() {
       setError("Revisa el número de páginas por revisión (un entero entre 1 y 10).");
       return;
     }
-    setGuardandoAjustes(true);
     setError(null);
+    setGuardandoAjustes(true);
     try {
-      const res = await setCpcSettings({
+      const res = await ejecutar(setCpcSettings({
         maxPaginas,
         intervaloMinutos: intervaloSel,
-      });
-      aplicarSettings(res);
-      setAviso({ tipo: "exito", mensaje: "Ajustes guardados." });
+      }));
+      if (res !== null) {
+        aplicarSettings(res);
+        setAviso({ tipo: "exito", mensaje: "Ajustes guardados." });
+      }
     } catch (err) {
-      setError(
-        aCommandError(err, "No se pudieron guardar los ajustes. Inténtalo de nuevo."),
-      );
+      // Hook ya manejo error, pero añadimos contexto específico
+      setError(aCommandError(err, "No se pudieron guardar los ajustes. Inténtalo de nuevo."));
     } finally {
       setGuardandoAjustes(false);
     }
@@ -279,8 +305,8 @@ export function CpcAlertsView() {
     setError(null);
     setAlertaMarcando(id);
     try {
-      await markAlertRead(id);
-      await recargarTrasMutacion(listAlerts, setAlerts);
+      const resultado = await ejecutar(markAlertRead(id));
+      if (resultado !== null) await recargarTrasMutacion(listAlerts, setAlerts);
     } catch (err) {
       setError(aCommandError(err, "No se pudo marcar la alerta como leída."));
     } finally {
@@ -292,8 +318,8 @@ export function CpcAlertsView() {
     setError(null);
     setMarcandoTodas(true);
     try {
-      await markAllAlertsRead();
-      await recargarTrasMutacion(listAlerts, setAlerts);
+      const resultado = await ejecutar(markAllAlertsRead());
+      if (resultado !== null) await recargarTrasMutacion(listAlerts, setAlerts);
     } catch (err) {
       setError(aCommandError(err, "No se pudieron marcar las alertas como leídas."));
     } finally {
@@ -486,6 +512,19 @@ export function CpcAlertsView() {
           </button>
         </div>
         <p className="mt-2 text-sm text-slate-600">{ultimaTexto}</p>
+        {ultimaRevision !== null ? (
+          <p className="mt-1 text-xs text-slate-500">
+            Revisión: {ultimaRevision.revisados} procesos examinados,{" "}
+            {ultimaRevision.nuevas}{" "}
+            {ultimaRevision.nuevas === 1 ? "alerta nueva" : "alertas nuevas"}
+            {ultimaRevision.detenido_por === "RATE_LIMIT"
+              ? " — detenida por límite del SERCOP (429), se reintentará en la próxima revisión"
+              : ultimaRevision.detenido_por !== null
+                ? ` — detenida (${ultimaRevision.detenido_por})`
+                : ""}
+            .
+          </p>
+        ) : null}
         {revisando ? (
           <p role="status" className="mt-1 text-sm text-slate-600">
             Revisando contratos en el SERCOP… Si el SERCOP limita las
