@@ -297,6 +297,35 @@ fn prefijo_comun(a: &str, b: &str) -> usize {
         .count()
 }
 
+/// ¿El título parece un código de proceso más que el objeto? El SERCOP a
+/// veces publica el código en `tender.title` (`SIE-GADGPA-2026-001-2038476`,
+/// `CE-20260003143378`, `OCDS-…`): eso no es el objeto de contratación.
+fn titulo_es_codigo(titulo: &str, codigo: Option<&str>) -> bool {
+    let t = titulo.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if let Some(c) = codigo.filter(|c| !c.trim().is_empty()) {
+        let (t_lc, c_lc) = (t.to_lowercase(), c.trim().to_lowercase());
+        if t_lc == c_lc || c_lc.contains(&t_lc) {
+            return true;
+        }
+    }
+    !t.contains(' ')
+        && (t.chars().filter(|c| c.is_ascii_digit()).count() >= 4 || t.contains('-'))
+}
+
+/// Objeto de contratación del proceso: el primer título que NO sea el
+/// código del proceso (p. ej. «Adquisición de …»); vacío si todos lo son.
+fn objeto_de_proceso(titulos: &[Option<&str>], codigo: Option<&str>) -> Option<String> {
+    titulos
+        .iter()
+        .flatten()
+        .map(|t| t.trim())
+        .find(|t| !titulo_es_codigo(t, codigo))
+        .map(str::to_string)
+}
+
 /// ¿La entidad del proceso corresponde al ente pedido? La variante de
 /// nombre corto puede traer OTROS entes («EMPRESA PUBLICA MUNICIPAL» lo
 /// comparten muchos): se exige el mismo RUC, o que la mayoría de las
@@ -732,15 +761,44 @@ async fn barrer_ente(
     salida: &mut Vec<ProcesoResumen>,
 ) {
     for termino in terminos {
+        let mut encontrados_termino = 0usize;
         for por_buyer in [true, false] {
+            // La búsqueda libre es RESPALDO del comprador: si el comprador ya
+            // devolvió procesos para este término, no se repite (mitad de
+            // peticiones y tiempo cuando el nombre coincide).
+            if !por_buyer && encontrados_termino > 0 {
+                continue;
+            }
             match barrer_paginas(client, termino, anio, max_paginas, por_buyer, &mut *on_pagina)
                 .await
             {
                 Ok((encontrados, paginas)) => {
                     metricas.paginas_barridas += paginas;
+                    encontrados_termino += encontrados.len();
                     salida.extend(encontrados);
                 }
-                Err(e) => metricas.advertencias.push(e),
+                Err(_) => {
+                    // Un fallo transitorio (429/red) reduciría el PAC en
+                    // silencio: se reintenta una vez tras una pausa corta.
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    match barrer_paginas(
+                        client,
+                        termino,
+                        anio,
+                        max_paginas,
+                        por_buyer,
+                        &mut *on_pagina,
+                    )
+                    .await
+                    {
+                        Ok((encontrados, paginas)) => {
+                            metricas.paginas_barridas += paginas;
+                            encontrados_termino += encontrados.len();
+                            salida.extend(encontrados);
+                        }
+                        Err(e) => metricas.advertencias.push(e),
+                    }
+                }
             }
         }
     }
@@ -1048,7 +1106,10 @@ pub async fn buscar_pac_ejecutado_por_ente(
                         proceso.metodo.clone(),
                         proceso.tipo_proceso.clone(),
                     ),
-                    objeto_proceso: detalle.titulo.clone().or_else(|| proceso.titulo.clone()),
+                    objeto_proceso: objeto_de_proceso(
+                        &[detalle.titulo.as_deref(), proceso.titulo.as_deref()],
+                        detalle.codigo_proceso.as_deref().or(Some(proceso.ocid.as_str())),
+                    ),
                     codigo_proceso: detalle
                         .codigo_proceso
                         .clone()
@@ -1094,7 +1155,10 @@ pub async fn buscar_pac_ejecutado_por_ente(
                         proceso.metodo.clone(),
                         proceso.tipo_proceso.clone(),
                     ),
-                    objeto_proceso: detalle.titulo.clone().or_else(|| proceso.titulo.clone()),
+                    objeto_proceso: objeto_de_proceso(
+                        &[detalle.titulo.as_deref(), proceso.titulo.as_deref()],
+                        detalle.codigo_proceso.as_deref().or(Some(proceso.ocid.as_str())),
+                    ),
                     codigo_proceso: detalle
                         .codigo_proceso
                         .clone()
@@ -1148,7 +1212,10 @@ pub async fn buscar_pac_ejecutado_por_ente(
                             proceso.metodo.clone(),
                             proceso.tipo_proceso.clone(),
                         ),
-                        objeto_proceso: detalle.titulo.clone().or_else(|| proceso.titulo.clone()),
+                        objeto_proceso: objeto_de_proceso(
+                        &[detalle.titulo.as_deref(), proceso.titulo.as_deref()],
+                        detalle.codigo_proceso.as_deref().or(Some(proceso.ocid.as_str())),
+                    ),
                     codigo_proceso: detalle
                         .codigo_proceso
                         .clone()
@@ -1186,7 +1253,10 @@ pub async fn buscar_pac_ejecutado_por_ente(
                         proceso.metodo.clone(),
                         proceso.tipo_proceso.clone(),
                     ),
-                    objeto_proceso: detalle.titulo.clone().or_else(|| proceso.titulo.clone()),
+                    objeto_proceso: objeto_de_proceso(
+                        &[detalle.titulo.as_deref(), proceso.titulo.as_deref()],
+                        detalle.codigo_proceso.as_deref().or(Some(proceso.ocid.as_str())),
+                    ),
                     codigo_proceso: detalle
                         .codigo_proceso
                         .clone()
@@ -1436,6 +1506,30 @@ pub async fn buscar_pac_ejecutado_por_ente(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn objeto_del_proceso_descarta_codigos() {
+        assert_eq!(
+            objeto_de_proceso(
+                &[Some("SIE-GADGPA-2026-001-2038476")],
+                Some("SIE-GADGPA-2026-001-2038476")
+            ),
+            None
+        );
+        assert_eq!(objeto_de_proceso(&[Some("CE-20260003143378")], None), None);
+        assert_eq!(
+            objeto_de_proceso(
+                &[Some("Adquisición de equipos de cómputo")],
+                Some("SIE-1")
+            ),
+            Some("Adquisición de equipos de cómputo".to_string())
+        );
+        // Si el primer título es el código, se usa el siguiente.
+        assert_eq!(
+            objeto_de_proceso(&[Some("SIE-1"), Some("Adquisición de equipos")], Some("SIE-1")),
+            Some("Adquisición de equipos".to_string())
+        );
+    }
 
     #[test]
     fn busqueda_pac_sin_topos_de_oc_deserializa_con_defectos() {

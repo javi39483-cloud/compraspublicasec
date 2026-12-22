@@ -64,6 +64,67 @@ pub struct BusquedaOrdenesCe {
     pub hasta: String,
 }
 
+/// Una entidad contratante resuelta en el portal del catálogo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntidadCe {
+    pub id_entidad: String,
+    pub rs_entidad: String,
+    pub ruc_entidad: Option<String>,
+}
+
+/// Resuelve la entidad por RUC o razón social (GET
+/// `/consulta_entidad_proveedor/<texto>/E`, JSON del propio portal). Con
+/// esto se llena el campo oculto `entidad` del formulario de búsqueda.
+pub async fn resolver_entidad_ce(texto: &str) -> Result<Vec<EntidadCe>, CommandError> {
+    let cliente = cliente_ce()?;
+    let limpio = texto.trim().replace(' ', "%20");
+    let url = format!("{BASE_CE}/consulta_entidad_proveedor/{limpio}/E");
+    let respuesta = cliente.get(url).send().await.map_err(|_| error_ce())?;
+    let cuerpo = respuesta.text().await.map_err(|_| error_ce())?;
+    let valor: serde_json::Value = serde_json::from_str(&cuerpo).map_err(|_| error_ce())?;
+    Ok(parsear_entidades_ce(&valor))
+}
+
+/// Texto de un campo JSON que puede venir como string o número.
+fn texto_json(valor: &serde_json::Value, clave: &str) -> Option<String> {
+    match valor.get(clave)? {
+        serde_json::Value::String(s) => {
+            let t = s.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        }
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Monto de un campo JSON (número o texto con separadores).
+fn numero_json(valor: &serde_json::Value, clave: &str) -> Option<f64> {
+    match valor.get(clave)? {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => monto_orden(s),
+        _ => None,
+    }
+}
+
+/// Entidades del JSON de `/consulta_entidad_proveedor` (array o envuelto).
+pub fn parsear_entidades_ce(valor: &serde_json::Value) -> Vec<EntidadCe> {
+    let lista = valor
+        .as_array()
+        .cloned()
+        .or_else(|| valor.get("datos").and_then(|d| d.as_array()).cloned())
+        .unwrap_or_default();
+    lista
+        .iter()
+        .filter_map(|e| {
+            Some(EntidadCe {
+                id_entidad: texto_json(e, "id_entidad")?,
+                rs_entidad: texto_json(e, "rs_entidad").unwrap_or_default(),
+                ruc_entidad: texto_json(e, "ruc_entidad"),
+            })
+        })
+        .collect()
+}
+
 /// Una orden de compra de catálogo tal como la lista el portal.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OrdenCompraCe {
@@ -92,8 +153,28 @@ fn sesiones() -> &'static Mutex<HashMap<String, SesionCe>> {
 }
 
 fn cliente_ce() -> Result<reqwest::Client, CommandError> {
+    // El WAF del portal rechaza peticiones sin cabeceras de navegador:
+    // se envían un User-Agent real y los Accept habituales.
     reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
+             (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        )
+        .default_headers({
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert(
+                reqwest::header::ACCEPT,
+                reqwest::header::HeaderValue::from_static(
+                    "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+                ),
+            );
+            h.insert(
+                reqwest::header::ACCEPT_LANGUAGE,
+                reqwest::header::HeaderValue::from_static("es-EC,es;q=0.9"),
+            );
+            h
+        })
         .build()
         .map_err(|_| error_ce())
 }
@@ -181,18 +262,61 @@ pub async fn buscar_ordenes_ce(
         mapa.remove(token).ok_or_else(error_captcha)?
     };
     let cliente = cliente_ce()?;
+    // El campo `entidad` del formulario es el id interno del portal: se
+    // resuelve por RUC o razón social (búsqueda inicial, sin CAPTCHA).
+    let texto_entidad = consulta
+        .ruc
+        .clone()
+        .or_else(|| consulta.entidad.clone())
+        .unwrap_or_default();
+    let mut id_entidad = String::new();
+    if !texto_entidad.trim().is_empty() {
+        if let Ok(entidades) = resolver_entidad_ce(&texto_entidad).await {
+            let elegida = consulta
+                .ruc
+                .as_ref()
+                .and_then(|r| {
+                    entidades
+                        .iter()
+                        .find(|e| e.ruc_entidad.as_deref() == Some(r.trim()))
+                })
+                .or_else(|| entidades.first());
+            if let Some(e) = elegida {
+                id_entidad = e.id_entidad.clone();
+            }
+        }
+    }
+    // Valida el CAPTCHA escrito por la persona ANTES de buscar (el portal lo
+    // revisa en /validar_datos/); si responde inválido, no se envía nada.
+    let validacion: serde_json::Value = match cliente
+        .post(format!("{BASE_CE}/validar_datos/"))
+        .header(reqwest::header::COOKIE, &sesion.cookie)
+        .header("X-CSRFToken", &sesion.csrf)
+        .form(&[
+            ("captcha_key", sesion.captcha_0.clone()),
+            ("captcha_value", captcha.trim().to_string()),
+            ("desde", consulta.desde.clone()),
+            ("hasta", consulta.hasta.clone()),
+        ])
+        .send()
+        .await
+    {
+        Ok(r) => r
+            .text()
+            .await
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(serde_json::Value::Null),
+        Err(_) => serde_json::Value::Null,
+    };
+    if validacion.get("is_valid").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(error_captcha());
+    }
     let pares: Vec<(String, String)> = vec![
         ("csrfmiddlewaretoken".to_string(), sesion.csrf),
         ("captcha_0".to_string(), sesion.captcha_0),
         ("captcha_1".to_string(), captcha.trim().to_string()),
-        (
-            "entidad".to_string(),
-            consulta
-                .ruc
-                .clone()
-                .or_else(|| consulta.entidad.clone())
-                .unwrap_or_default(),
-        ),
+        ("entidad".to_string(), id_entidad),
         ("proveedor".to_string(), String::new()),
         ("producto".to_string(), String::new()),
         ("tipo".to_string(), consulta.tipo.clone().unwrap_or_default()),
@@ -290,6 +414,31 @@ fn monto_orden(texto: &str) -> Option<f64> {
 /// 7 columnas: Código, Entidad, Tipo catálogo, Estado, Proveedor, Monto y
 /// Fecha de Emisión (verificado con la página real).
 pub fn parsear_ordenes_ce(html: &str) -> Vec<OrdenCompraCe> {
+    // El endpoint real responde JSON con la clave `context` (una entrada por
+    // orden); si no es JSON, se parsea la tabla HTML de la página.
+    if let Ok(valor) = serde_json::from_str::<serde_json::Value>(html) {
+        if let Some(context) = valor.get("context").and_then(|c| c.as_array()) {
+            return context
+                .iter()
+                .filter_map(|o| {
+                    Some(OrdenCompraCe {
+                        codigo: texto_json(o, "oc_orden_compra_cod")?,
+                        entidad: texto_json(o, "oc_ent_nombre").unwrap_or_default(),
+                        ruc_entidad: texto_json(o, "oc_ent_ruc"),
+                        tipo_catalogo: texto_json(o, "nombre_catalogo")
+                            .or_else(|| texto_json(o, "t_catalogo"))
+                            .unwrap_or_default(),
+                        estado: texto_json(o, "oc_txt_estado_orden").unwrap_or_default(),
+                        proveedor: texto_json(o, "oc_prov_razon_social").unwrap_or_default(),
+                        ruc_proveedor: texto_json(o, "oc_prov_ruc"),
+                        monto: numero_json(o, "oc_total_monto"),
+                        fecha_emision: texto_json(o, "oc_fecha_hora_emision")
+                            .unwrap_or_default(),
+                    })
+                })
+                .collect();
+        }
+    }
     let mut salida = Vec::new();
     let mut desde = 0usize;
     while let Some(rel) = html[desde..].find("<tr") {
@@ -350,6 +499,35 @@ mod tests {
         assert_eq!(ordenes[0].monto, Some(563.5));
         assert_eq!(ordenes[0].fecha_emision, "2026-12-09 15:55:22");
         assert_eq!(ordenes[1].monto, Some(51852.545));
+    }
+
+    #[test]
+    fn parsea_la_respuesta_json_de_ordenes() {
+        // Estructura documentada del endpoint: dataSrc «context».
+        let json = r#"{"draw":1,"context":[{"oc_id":"a1","t_catalogo":"1","oc_orden_compra_cod":"CE-20260003143378","oc_ent_nombre":"EMPRESA X","oc_ent_ruc":"0160048390001","nombre_catalogo":"Catálogo de vigencia tecnológica","oc_txt_estado_orden":"Revisada","oc_prov_razon_social":"KMSOLUTIONS S.A.","oc_prov_ruc":"1792094429001","oc_total_monto":"563.5000","oc_fecha_hora_emision":"2026-12-09 15:55:22"}]}"#;
+        let ordenes = parsear_ordenes_ce(json);
+        assert_eq!(ordenes.len(), 1, "{ordenes:?}");
+        assert_eq!(ordenes[0].codigo, "CE-20260003143378");
+        assert_eq!(ordenes[0].entidad, "EMPRESA X");
+        assert_eq!(ordenes[0].ruc_entidad.as_deref(), Some("0160048390001"));
+        assert_eq!(ordenes[0].tipo_catalogo, "Catálogo de vigencia tecnológica");
+        assert_eq!(ordenes[0].estado, "Revisada");
+        assert_eq!(ordenes[0].proveedor, "KMSOLUTIONS S.A.");
+        assert_eq!(ordenes[0].ruc_proveedor.as_deref(), Some("1792094429001"));
+        assert_eq!(ordenes[0].monto, Some(563.5));
+        assert_eq!(ordenes[0].fecha_emision, "2026-12-09 15:55:22");
+    }
+
+    #[test]
+    fn parsea_entidades_del_portal() {
+        let json = serde_json::json!([
+            {"id_entidad": 1234, "rs_entidad": "EMPRESA X", "ruc_entidad": "0160048390001"}
+        ]);
+        let entidades = parsear_entidades_ce(&json);
+        assert_eq!(entidades.len(), 1);
+        // El id puede venir como número: se normaliza a texto.
+        assert_eq!(entidades[0].id_entidad, "1234");
+        assert_eq!(entidades[0].ruc_entidad.as_deref(), Some("0160048390001"));
     }
 
     #[test]

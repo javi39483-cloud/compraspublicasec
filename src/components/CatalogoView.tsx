@@ -40,16 +40,23 @@ export function CatalogoView() {
   const [cargando, setCargando] = useState(false);
   const [error, setError] = useState<CommandError | null>(null);
 
+  // El portal admite como máximo 4 meses por búsqueda: el año se cubre en
+  // tres períodos, cada uno con su propio CAPTCHA.
   const periodos: Periodo[] = [
     {
       desde: `${anio}-01-01`,
-      hasta: `${anio}-06-30`,
-      etiqueta: `1er período ${anio} (01/01–30/06)`,
+      hasta: `${anio}-04-30`,
+      etiqueta: `1er período ${anio} (01/01–30/04)`,
     },
     {
-      desde: `${anio}-07-01`,
+      desde: `${anio}-05-01`,
+      hasta: `${anio}-08-31`,
+      etiqueta: `2do período ${anio} (01/05–31/08)`,
+    },
+    {
+      desde: `${anio}-09-01`,
       hasta: `${anio}-12-31`,
-      etiqueta: `2do período ${anio} (01/07–31/12)`,
+      etiqueta: `3er período ${anio} (01/09–31/12)`,
     },
   ];
 
