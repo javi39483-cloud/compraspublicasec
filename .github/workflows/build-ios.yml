@@ -1,0 +1,53 @@
+﻿name: Build iOS (Tauri)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "src-tauri/**"
+      - ".github/workflows/build-ios.yml"
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Install frontend deps
+        run: bun install
+
+      - name: Install Tauri CLI
+        run: bun add -d @tauri-apps/cli
+
+      - name: Init iOS project (generates src-tauri/gen/apple)
+        run: bunx tauri ios init
+
+      - name: Build frontend
+        run: bun run build
+
+      - name: Build iOS (unsigned)
+        run: bunx tauri ios build -- --export-method debugging
+        continue-on-error: true
+
+      - name: Upload iOS bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-build
+          path: |
+            src-tauri/gen/apple/build/**
+          if-no-files-found: warn
