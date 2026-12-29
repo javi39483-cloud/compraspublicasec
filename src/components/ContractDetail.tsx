@@ -353,6 +353,7 @@ export function ContractDetail({
           tituloProcesoVisible(
             detalle.titulo ?? proceso.titulo,
             detalle.ocid,
+            proceso.productos?.[0] ?? null,
           ),
         montoUsd: detalle.monto_usd ?? proceso.monto_usd,
         columna: "interesado",
@@ -827,6 +828,7 @@ export function ContractDetail({
               {tituloProcesoVisible(
                 detalle?.titulo ?? proceso.titulo,
                 detalle?.ocid ?? proceso.ocid,
+                proceso.productos?.[0] ?? null,
               )}
             </h2>
             <div className="mt-2 flex flex-wrap items-center gap-2">

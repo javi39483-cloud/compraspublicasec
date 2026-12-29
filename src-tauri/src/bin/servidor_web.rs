@@ -592,6 +592,39 @@ async fn comando(
                     .map_err(con_error)?,
             )
         }
+        "buscar_ordenes_catalogo_auto" => {
+            let consulta: BusquedaOrdenesCe =
+                de(&args["consulta"], "Consulta de catálogo inválida.")?;
+            let max_intentos = u32_opt(&args, "max_intentos", "maxIntentos");
+            json(
+                catalogo::buscar_ordenes_ce_auto(&consulta, max_intentos.unwrap_or(5))
+                    .await
+                    .map_err(con_error)?,
+            )
+        }
+        "buscar_entidades_ce" => {
+            let texto = leer_campo::<String>(&peticion, "texto").unwrap_or_default();
+            a_json(&commands::buscar_entidades_ce(texto).await)
+        }
+        "buscar_ordenes_catalogo_complementarias" => {
+            let entidad = txt(&args, "entidad", "entidad");
+            let anio = num_i64(&args, "anio", "anio") as i32;
+            let codigos_api = vec_str(&args, "codigos_api", "codigosApi");
+            json(
+                catalogo::ordenes_complementarias(&entidad, anio, &codigos_api)
+                    .await
+                    .map_err(con_error)?,
+            )
+        }
+        "detalle_orden_catalogo" => {
+            let oc_id = txt(&args, "oc_id", "ocId");
+            let t_catalogo = txt(&args, "t_catalogo", "tCatalogo");
+            json(
+                catalogo::detalle_orden(&oc_id, &t_catalogo)
+                    .await
+                    .map_err(con_error)?,
+            )
+        }
         // --- Firma y perfil de integridad ---
         "firmar_documento_p12" => {
             let ruta_p12 = txt(&args, "ruta_p12", "rutaP12");

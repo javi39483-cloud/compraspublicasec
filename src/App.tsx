@@ -7,6 +7,7 @@ import { PipelineView } from "./components/PipelineView";
 import { RevisarView } from "./components/RevisarView";
 import { SearchView } from "./components/SearchView";
 import { SettingsView } from "./components/SettingsView";
+import { AvisoLegalView } from "./components/AvisoLegalView";
 import { Sidebar, type Vista } from "./components/Sidebar";
 
 /**
@@ -21,11 +22,23 @@ function App() {
   const [vista, setVista] = useState<Vista>("buscar");
   const [codigoAnalisis, setCodigoAnalisis] = useState<string>("");
   const [analisisNonce, setAnalisisNonce] = useState(0);
+  const [ordenCatalogo, setOrdenCatalogo] = useState<{
+    oc_id: string;
+    t_catalogo: string;
+  } | null>(null);
+  const [catalogoNonce, setCatalogoNonce] = useState(0);
 
   function analizarProceso(ocid: string): void {
     setCodigoAnalisis(ocid);
     setAnalisisNonce((n) => n + 1);
     setVista("revisar");
+  }
+
+  /** Abre en Catálogos el detalle de una orden del catálogo (desde el PAC). */
+  function abrirCatalogo(ocId: string, tCatalogo: string): void {
+    setOrdenCatalogo({ oc_id: ocId, t_catalogo: tCatalogo });
+    setCatalogoNonce((n) => n + 1);
+    setVista("catalogos");
   }
 
   return (
@@ -37,9 +50,9 @@ function App() {
         ) : vista === "infimas" ? (
           <InfimasView onAnalizarProceso={analizarProceso} />
         ) : vista === "pac" ? (
-          <PACView />
+          <PACView onAbrirCatalogo={abrirCatalogo} />
         ) : vista === "catalogos" ? (
-          <CatalogoView />
+          <CatalogoView key={catalogoNonce} ordenInicial={ordenCatalogo} />
         ) : vista === "alertas" ? (
           <CpcAlertsView />
         ) : vista === "pipeline" ? (
@@ -49,6 +62,8 @@ function App() {
             key={analisisNonce}
             initialCodigoProceso={codigoAnalisis}
           />
+        ) : vista === "aviso" ? (
+          <AvisoLegalView />
         ) : (
           <SettingsView />
         )}

@@ -28,8 +28,15 @@ import {
 } from "./clases";
 import { ContractDetail } from "./ContractDetail";
 import { StateBanner } from "./StateBanner";
+import { AutocompletarEntidad } from "./AutocompletarEntidad";
 
 const ANO_ACTUAL = new Date().getFullYear();
+
+/** ?El proceso es de ?nfima Cuant?a? (tipo o t?tulo oficial). */
+function esInfimaProceso(p: ProcesoResumen): boolean {
+  const texto = `${p.tipo_proceso ?? ""} ${p.titulo ?? ""}`.toLowerCase();
+  return texto.includes("infima") || texto.includes("?nfima");
+}
 
 interface SearchViewProps {
   /** Navega a Revisar con el proceso (ficha completa → Analizar con IA). */
@@ -200,7 +207,13 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
     buscarConParamsBase(destino);
   }
 
-  const procesosPagina = resultado?.pagina.procesos ?? [];
+  // En Buscar solo van procesos: el cat?logo electr?nico y las ?nfimas
+  // tienen su propia vista (Cat?logos / ?nfimas), as? que se retiran de
+  // esta lista aunque el API los devuelve mezclados.
+  const procesosPagina = (resultado?.pagina.procesos ?? []).filter(
+    (p) =>
+      !esCatalogoElectronico(p.ocid, p.tipo_proceso) && !esInfimaProceso(p),
+  );
   const visibles =
     estadoFiltro === "todos"
       ? procesosPagina
@@ -297,20 +310,16 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                 «VEHÍCULOS».
               </p>
             </div>
-            <div>
-              <label htmlFor="filtro-entidad" className={claseEtiqueta}>
-                Entidad contratante
-              </label>
-              <input
-                id="filtro-entidad"
-                type="text"
-                maxLength={200}
-                value={entidad}
-                disabled={loading}
-                onChange={(e) => setEntidad(e.currentTarget.value)}
-                className={claseInput}
-              />
-            </div>
+            <AutocompletarEntidad
+              id="filtro-entidad"
+              label="Entidad contratante"
+              value={entidad}
+              onChange={setEntidad}
+              disabled={loading}
+              inputClassName={claseInput}
+              labelClassName={claseEtiqueta}
+              placeholder="Nombre o RUC (filtra al escribir)"
+            />
             <div>
               <label htmlFor="filtro-proveedor" className={claseEtiqueta}>
                 Proveedor
@@ -451,8 +460,45 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
             </p>
           ) : null}
 
-          {resultado !== null || loading ? (
-            <div className="overflow-x-auto rounded-lg border border-slate-200">
+                    {resultado !== null || loading ? (
+            <div>
+              {/* Vista movil: tarjetas */}
+              <div className="space-y-3 md:hidden">
+                {loading
+                  ? [1, 2, 3, 4].map((n) => (
+                      <div key={n} className="rounded-lg border border-slate-200 bg-white p-3">
+                        <div className="h-4 w-full animate-pulse rounded bg-slate-200" />
+                        <div className="mt-2 h-4 w-2/3 animate-pulse rounded bg-slate-100" />
+                      </div>
+                    ))
+                  : visiblesOrdenados.map((p) => (
+                      <button
+                        key={p.ocid}
+                        type="button"
+                        onClick={() => setSeleccionado(p)}
+                        className="w-full rounded-lg border border-slate-200 bg-white p-3 text-left shadow-sm active:bg-slate-50"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="min-w-0 font-mono text-[11px] text-slate-600 break-all">{codigoProcesoVisible(p.ocid)}</span>
+                          <span className="shrink-0 text-sm font-semibold text-emerald-800">{formatearUSD(p.monto_usd)}</span>
+                        </div>
+                        <p className="mt-1 text-sm font-medium leading-snug text-slate-900">
+                          {tituloProcesoVisible(p.titulo, p.ocid, p.productos?.[0] ?? null)}
+                        </p>
+                        <p className="mt-1 text-xs text-slate-600">{p.entidad ?? "-"}</p>
+                        <div className="mt-1 flex flex-wrap items-center gap-2">
+                          <span className="text-xs text-slate-500">{etiquetaTipoProceso(p)}</span>
+                          {esCatalogoElectronico(p.ocid, p.tipo_proceso) ? (
+                            <span className="inline-block rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium text-amber-900">Catalogo electronico</span>
+                          ) : null}
+                        </div>
+                      </button>
+                    ))}
+              </div>
+
+              {/* Vista escritorio: tabla */}
+              <div className="hidden md:block">
+<div className="overflow-x-auto rounded-lg border border-slate-200">
               <table className="w-full text-sm" aria-busy={loading}>
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-left text-xs text-slate-500">
@@ -517,7 +563,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                             ) : null}
                           </td>
                           <td className="px-4 py-2.5 text-slate-900">
-                            {tituloProcesoVisible(p.titulo, p.ocid)}
+                            {tituloProcesoVisible(p.titulo, p.ocid, p.productos?.[0] ?? null)}
                             {(() => {
                               const prod = primerProductoCoincidente(
                                 p.productos,
@@ -546,9 +592,11 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                 )}
               </table>
             </div>
+              </div>
+            </div>
           ) : null}
 
-          {resultado !== null ? (
+{resultado !== null ? (
             <div className="flex flex-wrap items-center gap-2 pb-2">
               <button
                 type="button"
@@ -559,12 +607,12 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
                 Anterior
               </button>
               <span className="text-sm text-slate-700">
-                Página {pagina}
+                Pagina {pagina}
                 {resultado.pagina.paginas != null
                   ? ` de ${resultado.pagina.paginas}`
                   : ""}
                 {resultado.pagina.total != null
-                  ? ` · ${resultado.pagina.total} resultados`
+                  ? ` (${resultado.pagina.total} resultados en esta busqueda)`
                   : ""}
               </span>
               <button
@@ -581,7 +629,7 @@ export function SearchView({ onAnalizarProceso }: SearchViewProps) {
               </button>
               <span className="ml-3 flex items-center gap-2">
                 <label htmlFor="pagina-ir" className="text-sm text-slate-600">
-                  Ir a la página
+                  Ir a la pagina
                 </label>
                 <input
                   id="pagina-ir"

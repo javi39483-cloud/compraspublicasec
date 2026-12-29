@@ -51,6 +51,9 @@ sha2 = { version = "0.10", features = ["oid"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 tokio = { version = "1", features = ["time", "net", "macros", "rt-multi-thread"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# OCR local del CAPTCHA del catálogo: modelo ONNX de ddddocr ejecutado con tract (Rust puro).
+tract-onnx = "0.23"
+image = { version = "0.25", default-features = false, features = ["png"] }
 rars = { version = "0.13", default-features = false }
 pdf-extract = "0.12.1"
 calamine = "0.40.0"

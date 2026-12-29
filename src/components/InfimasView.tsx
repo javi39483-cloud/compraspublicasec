@@ -446,7 +446,7 @@ export function InfimasView({ onAnalizarProceso }: InfimasViewProps) {
             onClick={() => setSeleccionado(p)}
             className="min-w-0 flex-1 text-left text-base font-semibold text-slate-900 hover:underline focus-visible:outline-2 focus-visible:outline-emerald-700"
           >
-            {tituloProcesoVisible(p.titulo, p.ocid)}
+            {tituloProcesoVisible(p.titulo, p.ocid, p.productos?.[0] ?? null)}
           </button>
         </div>
         <p className="mt-1.5">

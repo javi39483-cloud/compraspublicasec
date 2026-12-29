@@ -78,6 +78,8 @@ export interface ItemProceso {
   codigo_cpc: string | null;
   descripcion: string | null;
   cantidad: number | null;
+  /** Unidad OCDS (`unit.name`), si el ítem la trae. */
+  unidad?: string | null;
   precio_unitario: number | null;
 }
 
@@ -222,6 +224,13 @@ export interface BusquedaOrdenesCe {
 }
 
 /** Una orden de compra del Catálogo Electrónico. */
+/** Entidad del catálogo electrónico (autocompletado). */
+export interface EntidadCe {
+  id_entidad: string;
+  rs_entidad: string;
+  ruc_entidad: string | null;
+}
+
 export interface OrdenCompraCe {
   codigo: string;
   entidad: string;
@@ -232,6 +241,51 @@ export interface OrdenCompraCe {
   ruc_proveedor: string | null;
   monto: number | null;
   fecha_emision: string;
+  /** Id interno de la orden en el portal (para su detalle público). */
+  oc_id?: string | null;
+  /** Tipo de catálogo interno (para su detalle público). */
+  t_catalogo?: string | null;
+  /** Objeto de contratación (descripción del producto, del detalle). */
+  objeto?: string | null;
+}
+
+/** Órdenes de catálogo complementarias al API de compras públicas. */
+export interface ComplementoCatalogoCe {
+  /** Órdenes que no aparecen en el API (con su objeto de contratación). */
+  ordenes: OrdenCompraCe[];
+  /** Órdenes que ya aparecían en el API y se omitieron. */
+  omitidas: number;
+}
+
+/** Un ítem del detalle público de una orden de compra. */
+export interface ItemOrdenCe {
+  cpc: string | null;
+  descripcion: string;
+  cantidad: number | null;
+  valor_unitario: number | null;
+  descuento: number | null;
+  subtotal: number | null;
+  impuesto: string | null;
+  valor_total: number | null;
+}
+
+/** Detalle público de una orden de compra del catálogo (sin CAPTCHA). */
+export interface DetalleOrdenCe {
+  oc_id: string;
+  t_catalogo: string;
+  codigo: string | null;
+  estado: string | null;
+  fecha_emision: string | null;
+  entidad: string | null;
+  ruc_entidad: string | null;
+  proveedor: string | null;
+  ruc_proveedor: string | null;
+  nombre_comercial: string | null;
+  items: ItemOrdenCe[];
+  subtotal: number | null;
+  iva: number | null;
+  total: number | null;
+  numero_items: number | null;
 }
 
 /** Una fila del PAC ejecutado: un proceso/contrato desglosado. */
@@ -263,10 +317,16 @@ export interface PacEjecutadoEntidad {
   ente: string;
   ruc: string | null;
   items: PacItemEjecutado[];
+  /** Ítems de Catálogo Electrónico (apartado propio). */
+  items_catalogo?: PacItemEjecutado[];
   items_infima_cuantia: PacItemEjecutado[];
   total_ejecutado: number;
+  /** Suma de `items_catalogo`. */
+  total_catalogo?: number;
   total_infima_cuantia: number;
   total_items: number;
+  /** Cantidad de `items_catalogo`. */
+  total_items_catalogo?: number;
   total_items_infima: number;
 }
 
@@ -279,8 +339,12 @@ export interface PacMetricas {
   procesos_con_error: number;
   contratos_leidos: number;
   items_regulares: number;
+  /** Ítems del apartado Catálogo Electrónico. */
+  items_catalogo?: number;
   items_infima: number;
   monto_regular: number;
+  /** Monto del apartado Catálogo Electrónico (USD). */
+  monto_catalogo?: number;
   monto_infima: number;
   duracion_ms: number;
   advertencias: string[];
@@ -300,6 +364,8 @@ export interface CertificacionPac {
 export interface PacEjecutadoRespuesta {
   entidades: PacEjecutadoEntidad[];
   total_general: number;
+  /** Suma del apartado Catálogo Electrónico. */
+  total_catalogo?: number;
   total_infima_cuantia: number;
   fecha_desde: string | null;
   fecha_hasta: string | null;
@@ -309,6 +375,8 @@ export interface PacEjecutadoRespuesta {
   cumplimiento?: CumplimientoPac | null;
   /** Certificaciones presupuestarias halladas en los procesos. */
   certificaciones?: CertificacionPac[];
+  /** Órdenes del Catálogo Electrónico consultadas para este PAC. */
+  catalogo?: OrdenCompraCe[];
 }
 
 /** Una entrada interna de un archivo comprimido (RAR/ZIP/USHAY). */
@@ -426,6 +494,11 @@ export type EventoPac =
       monto_regular: number;
       monto_infima: number;
       entidades: PacEjecutadoEntidad[];
+    }
+  | {
+      tipo: "catalogo";
+      anio: number;
+      ordenes: number;
     };
 
 /** Niveles de cumplimiento del PAC. */

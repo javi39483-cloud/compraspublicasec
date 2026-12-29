@@ -55,7 +55,10 @@ import type {
   SearchParams,
   BusquedaOrdenesCe,
   CaptchaCe,
+  ComplementoCatalogoCe,
+  DetalleOrdenCe,
   OrdenCompraCe,
+  EntidadCe,
 } from "./types";
 
 /** En un navegador SIN Tauri (versión web) se usa el servidor HTTP; en la
@@ -706,6 +709,47 @@ export function buscarOrdenesCatalogo(
     captcha,
     consulta,
   });
+}
+
+/** Busca órdenes de catálogo resolviendo el CAPTCHA con el OCR local de la
+ * app (sin intervención de la persona). Args `consulta` y `maxIntentos`
+ * opcional (defecto 5 en el backend). */
+export function buscarOrdenesCatalogoAuto(
+  consulta: BusquedaOrdenesCe,
+  maxIntentos?: number,
+): Promise<OrdenCompraCe[]> {
+  return invoke<OrdenCompraCe[]>("buscar_ordenes_catalogo_auto", {
+    consulta,
+    maxIntentos: maxIntentos ?? null,
+  });
+}
+
+/** Busca órdenes de catálogo de una entidad en un año y devuelve solo las
+ * que NO aparecen ya en el API de compras públicas (`codigosApi` = códigos
+ * CE listados por el API), con su objeto de contratación. El CAPTCHA se
+ * resuelve con OCR local. */
+export function buscarOrdenesCatalogoComplementarias(
+  entidad: string,
+  anio: number,
+  codigosApi: string[],
+): Promise<ComplementoCatalogoCe> {
+  return invoke<ComplementoCatalogoCe>(
+    "buscar_ordenes_catalogo_complementarias",
+    { entidad, anio, codigosApi },
+  );
+}
+
+/** Detalle público de una orden de compra del catálogo (sin CAPTCHA).
+ * Args `ocId` y `tCatalogo` (los que devuelve la búsqueda de órdenes). */
+export function buscarEntidadesCe(texto: string): Promise<EntidadCe[]> {
+  return invokeTauri<EntidadCe[]>("buscar_entidades_ce", { texto });
+}
+
+export function detalleOrdenCatalogo(
+  ocId: string,
+  tCatalogo: string,
+): Promise<DetalleOrdenCe> {
+  return invoke<DetalleOrdenCe>("detalle_orden_catalogo", { ocId, tCatalogo });
 }
 
 /** Detecta Ollama local (loopback). Sin argumentos; nunca rechaza por ausencia de IA. */

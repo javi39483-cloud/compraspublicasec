@@ -59,22 +59,30 @@ pub struct PacItemEjecutado {
     pub periodo: Option<String>,
 }
 
-/// Ejecución del PAC de un ente: todos sus procesos ejecutados en el rango
-/// de fechas solicitado, separados por tipo de procedimiento y con el
-/// apartado Ínfima Cuantía aparte.
+/// Ejecución del PAC de un ente: procesos regulares, órdenes del Catálogo
+/// Electrónico e Ínfima Cuantía en tres apartados disjuntos (sin duplicados).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PacEjecutadoEntidad {
     pub ente: String,
     pub ruc: Option<String>,
-    /// Ítems de procesos NO ínfima cuantía (catálogo, SIE, licitación, etc.).
+    /// Ítems de procesos regulares (SIE, licitación, etc.; sin CE ni Ínfima).
     pub items: Vec<PacItemEjecutado>,
+    /// Órdenes del Catálogo Electrónico (apartado propio).
+    #[serde(default)]
+    pub items_catalogo: Vec<PacItemEjecutado>,
     /// Ítems de procesos Ínfima Cuantía (apartado aparte).
     pub items_infima_cuantia: Vec<PacItemEjecutado>,
-    /// Suma de `items` (sin Ínfima Cuantía).
+    /// Suma de `items` (sin Catálogo Electrónico ni Ínfima Cuantía).
     pub total_ejecutado: f64,
+    /// Suma de `items_catalogo`.
+    #[serde(default)]
+    pub total_catalogo: f64,
     /// Suma de `items_infima_cuantia`.
     pub total_infima_cuantia: f64,
     pub total_items: u32,
+    /// Cantidad de `items_catalogo`.
+    #[serde(default)]
+    pub total_items_catalogo: u32,
     pub total_items_infima: u32,
 }
 
@@ -96,10 +104,16 @@ pub struct PacMetricas {
     pub contratos_leidos: u32,
     /// Ítems generados en el apartado regular.
     pub items_regulares: u32,
+    /// Ítems generados en el apartado Catálogo Electrónico.
+    #[serde(default)]
+    pub items_catalogo: u32,
     /// Ítems generados en el apartado Ínfima Cuantía.
     pub items_infima: u32,
     /// Monto acumulado regular (USD).
     pub monto_regular: f64,
+    /// Monto acumulado Catálogo Electrónico (USD).
+    #[serde(default)]
+    pub monto_catalogo: f64,
     /// Monto acumulado Ínfima Cuantía (USD).
     pub monto_infima: f64,
     /// Duración total de la consulta en milisegundos.
@@ -131,8 +145,15 @@ pub enum EventoPac {
         procesos_consultados: u32,
         procesos_con_error: u32,
         monto_regular: f64,
+        #[serde(default)]
+        monto_catalogo: f64,
         monto_infima: f64,
         entidades: Vec<PacEjecutadoEntidad>,
+    },
+    /// Avance del complemento del Catálogo Electrónico por año.
+    Catalogo {
+        anio: u32,
+        ordenes: u32,
     },
 }
 
@@ -151,8 +172,11 @@ pub struct CertificacionPac {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PacEjecutadoRespuesta {
     pub entidades: Vec<PacEjecutadoEntidad>,
-    /// Suma de `total_ejecutado` de todas las entidades (sin Ínfima Cuantía).
+    /// Suma de `total_ejecutado` de todas las entidades (sin CE ni Ínfima).
     pub total_general: f64,
+    /// Suma de `total_catalogo` de todas las entidades.
+    #[serde(default)]
+    pub total_catalogo: f64,
     /// Suma de `total_infima_cuantia` de todas las entidades.
     pub total_infima_cuantia: f64,
     pub fecha_desde: Option<String>,
@@ -165,6 +189,9 @@ pub struct PacEjecutadoRespuesta {
     /// Certificaciones presupuestarias halladas en los procesos.
     #[serde(default)]
     pub certificaciones: Vec<CertificacionPac>,
+    /// Órdenes del Catálogo Electrónico (para detalle y cotejo en la interfaz).
+    #[serde(default)]
+    pub catalogo: Vec<crate::catalogo::OrdenCompraCe>,
 }
 
 /// Argumentos del comando `buscar_pac_ejecutado_por_ente`.
@@ -324,6 +351,70 @@ fn objeto_de_proceso(titulos: &[Option<&str>], codigo: Option<&str>) -> Option<S
         .map(|t| t.trim())
         .find(|t| !titulo_es_codigo(t, codigo))
         .map(str::to_string)
+}
+
+/// Código de proceso exhibible: quita el prefijo `ocds-5wno2w-` y el sufijo
+/// interno de solicompra (`-282237`), p. ej.
+/// `ocds-5wno2w-LICO-EMURPLAG-2026-00002-282237` → `LICO-EMURPLAG-2026-00002`.
+/// El consecutivo del proceso (`00002`, valor < 1000) NO se recorta. Las
+/// órdenes CE conservan solo `CE-<dígitos>` y las NIC quedan intactas.
+fn codigo_visible_pac(codigo: &str) -> String {
+    let mut limpio = codigo.trim();
+    if limpio.len() >= 12 && limpio[..12].eq_ignore_ascii_case("ocds-5wno2w-") {
+        limpio = limpio[12..].trim();
+    }
+    let partes: Vec<&str> = limpio.split('-').collect();
+    // CE-<≥10 dígitos>[-<sufijo>] → CE-<dígitos>
+    if partes.len() >= 2
+        && partes[0].eq_ignore_ascii_case("CE")
+        && partes[1].len() >= 10
+        && partes[1].chars().all(|c| c.is_ascii_digit())
+    {
+        return format!("CE-{}", partes[1]);
+    }
+    // NIC queda intacto.
+    if limpio.len() >= 4 && limpio[..4].eq_ignore_ascii_case("NIC-") {
+        return limpio.to_string();
+    }
+    // Sufijo interno: último segmento numérico ≥ 1000 tras un año de 4 dígitos.
+    if partes.len() >= 4 {
+        let ultimo = partes[partes.len() - 1];
+        if !ultimo.is_empty()
+            && ultimo.chars().all(|c| c.is_ascii_digit())
+            && ultimo.parse::<u64>().unwrap_or(0) >= 1000
+            && partes[..partes.len() - 1]
+                .iter()
+                .any(|p| p.len() == 4 && p.chars().all(|c| c.is_ascii_digit()))
+        {
+            return partes[..partes.len() - 1].join("-");
+        }
+    }
+    limpio.to_string()
+}
+
+/// Descripción del ítem del PAC: `<código visible> · <objeto de contratación>`.
+/// Si falta el objeto queda solo el código y si falta el código, el objeto.
+fn descripcion_pac(codigo: Option<&str>, objeto: Option<&str>) -> String {
+    let codigo = codigo
+        .map(codigo_visible_pac)
+        .filter(|c| !c.is_empty());
+    let objeto = objeto
+        .map(str::trim)
+        .filter(|o| !o.is_empty() && !titulo_es_codigo(o, None));
+    match (codigo, objeto) {
+        (Some(c), Some(o)) => format!("{c} · {o}"),
+        (Some(c), None) => c,
+        (None, Some(o)) => o.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
+/// Apartado del PAC al que pertenece un ítem (disjuntos, sin duplicados).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeccionPac {
+    Regular,
+    Catalogo,
+    Infima,
 }
 
 /// ¿La entidad del proceso corresponde al ente pedido? La variante de
@@ -651,39 +742,95 @@ async fn barrer_paginas(
     Ok((salida, paginas_barridas))
 }
 
-/// Acumula un ítem en su entidad (la crea si no existe) y actualiza los
-/// totales de la entidad: única fuente de verdad de los montos.
+/// Acumula un ítem en su apartado de la entidad (la crea si no existe),
+/// compone su descripción como `<código visible> · <objeto>` y actualiza los
+/// totales: única fuente de verdad de los montos.
 fn acumular_item(
     mapa: &mut std::collections::HashMap<String, PacEjecutadoEntidad>,
     ente: &str,
     ruc: Option<String>,
-    item: PacItemEjecutado,
+    mut item: PacItemEjecutado,
     monto: f64,
-    infima: bool,
+    seccion: SeccionPac,
 ) {
+    let codigo_visible = item
+        .codigo_proceso
+        .as_deref()
+        .map(codigo_visible_pac)
+        .filter(|c| !c.is_empty());
+    let objeto = item
+        .objeto_proceso
+        .clone()
+        .filter(|o| !titulo_es_codigo(o, None))
+        .or_else(|| {
+            item.descripcion
+                .clone()
+                .filter(|d| !titulo_es_codigo(d, codigo_visible.as_deref()))
+        });
+    // No duplicar el código si la descripción ya fue compuesta (p. ej. NIC).
+    let ya_compuesta = codigo_visible.as_deref().is_some_and(|c| {
+        item.descripcion
+            .as_deref()
+            .is_some_and(|d| d.to_lowercase().starts_with(&c.to_lowercase()))
+    });
+    if !ya_compuesta {
+        item.descripcion = Some(descripcion_pac(codigo_visible.as_deref(), objeto.as_deref()));
+    }
+    if let Some(c) = codigo_visible {
+        item.codigo_proceso = Some(c);
+    }
+
+    let seccion = match seccion {
+        SeccionPac::Infima => SeccionPac::Infima,
+        SeccionPac::Catalogo => SeccionPac::Catalogo,
+        SeccionPac::Regular => {
+            let es_ce = item.catalogo_electronico
+                || item
+                    .codigo_proceso
+                    .as_deref()
+                    .is_some_and(|c| c.to_uppercase().starts_with("CE-"));
+            if es_ce {
+                SeccionPac::Catalogo
+            } else {
+                SeccionPac::Regular
+            }
+        }
+    };
+
     let e = mapa
         .entry(ente.to_string())
         .or_insert_with(|| PacEjecutadoEntidad {
             ente: ente.to_string(),
             ruc,
             items: Vec::new(),
+            items_catalogo: Vec::new(),
             items_infima_cuantia: Vec::new(),
             total_ejecutado: 0.0,
+            total_catalogo: 0.0,
             total_infima_cuantia: 0.0,
             total_items: 0,
+            total_items_catalogo: 0,
             total_items_infima: 0,
         });
-    if infima {
-        e.items_infima_cuantia.push(item);
-        e.total_infima_cuantia += monto;
-    } else {
-        e.items.push(item);
-        e.total_ejecutado += monto;
+    match seccion {
+        SeccionPac::Infima => {
+            e.items_infima_cuantia.push(item);
+            e.total_infima_cuantia += monto;
+        }
+        SeccionPac::Catalogo => {
+            e.items_catalogo.push(item);
+            e.total_catalogo += monto;
+        }
+        SeccionPac::Regular => {
+            e.items.push(item);
+            e.total_ejecutado += monto;
+        }
     }
 }
 
 /// Instantánea ordenada de las entidades (progreso parcial y resultado):
-/// asigna correlativos, ordena ítems por valor y entidades por total.
+/// asigna correlativos por apartado, ordena ítems por valor y entidades por
+/// total (regular + catálogo + ínfima).
 fn instantanea_entidades(
     mapa: &std::collections::HashMap<String, PacEjecutadoEntidad>,
 ) -> Vec<PacEjecutadoEntidad> {
@@ -692,17 +839,25 @@ fn instantanea_entidades(
             .unwrap_or(0.0)
             .partial_cmp(&a.valor_total.unwrap_or(0.0))
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.codigo_proceso.as_deref().unwrap_or("").cmp(b.codigo_proceso.as_deref().unwrap_or("")))
+            .then_with(|| a.descripcion.as_deref().unwrap_or("").cmp(b.descripcion.as_deref().unwrap_or("")))
     };
     let mut entidades: Vec<PacEjecutadoEntidad> = mapa
         .values()
         .cloned()
         .map(|mut e| {
             e.items.sort_by(por_valor);
+            e.items_catalogo.sort_by(por_valor);
             e.items_infima_cuantia.sort_by(por_valor);
             let mut nro = 1u32;
             for item in &mut e.items {
                 item.nro = nro;
                 nro += 1;
+            }
+            let mut nro_catalogo = 1u32;
+            for item in &mut e.items_catalogo {
+                item.nro = nro_catalogo;
+                nro_catalogo += 1;
             }
             let mut nro_infima = 1u32;
             for item in &mut e.items_infima_cuantia {
@@ -710,14 +865,17 @@ fn instantanea_entidades(
                 nro_infima += 1;
             }
             e.total_items = e.items.len() as u32;
+            e.total_items_catalogo = e.items_catalogo.len() as u32;
             e.total_items_infima = e.items_infima_cuantia.len() as u32;
             e
         })
         .collect();
     entidades.sort_by(|a, b| {
-        b.total_ejecutado
-            .partial_cmp(&a.total_ejecutado)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let ta = a.total_ejecutado + a.total_catalogo + a.total_infima_cuantia;
+        let tb = b.total_ejecutado + b.total_catalogo + b.total_infima_cuantia;
+        tb.partial_cmp(&ta).unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.ente.cmp(&b.ente))
+            .then_with(|| a.ruc.as_deref().unwrap_or("").cmp(b.ruc.as_deref().unwrap_or("")))
     });
     entidades
 }
@@ -754,6 +912,8 @@ fn terminos_ente(nombre: &str) -> Vec<String> {
 async fn barrer_ente(
     client: &SercopClient,
     terminos: &[String],
+    ente_consulta: &str,
+    ruc_consulta: Option<&str>,
     anio: u32,
     max_paginas: u32,
     on_pagina: &mut (dyn FnMut(u32, Option<u32>) + Send),
@@ -763,44 +923,57 @@ async fn barrer_ente(
     for termino in terminos {
         let mut encontrados_termino = 0usize;
         for por_buyer in [true, false] {
-            // La búsqueda libre es RESPALDO del comprador: si el comprador ya
-            // devolvió procesos para este término, no se repite (mitad de
-            // peticiones y tiempo cuando el nombre coincide).
+            // Si el modo comprador ya trajo resultados, no repetir en b?squeda libre.
             if !por_buyer && encontrados_termino > 0 {
-                continue;
+                break;
             }
-            match barrer_paginas(client, termino, anio, max_paginas, por_buyer, &mut *on_pagina)
-                .await
+            match barrer_paginas(client, termino, anio, max_paginas, por_buyer, &mut *on_pagina).await
             {
                 Ok((encontrados, paginas)) => {
                     metricas.paginas_barridas += paginas;
-                    encontrados_termino += encontrados.len();
-                    salida.extend(encontrados);
+                    // B?squeda libre puede traer otras entidades: filtrar.
+                    let filtrados: Vec<ProcesoResumen> = if por_buyer {
+                        encontrados
+                    } else {
+                        encontrados
+                            .into_iter()
+                            .filter(|p| {
+                                let nombre = p.entidad.as_deref().unwrap_or("");
+                                entidad_corresponde(nombre, ente_consulta, ruc_consulta, None)
+                            })
+                            .collect()
+                    };
+                    encontrados_termino += filtrados.len();
+                    salida.extend(filtrados);
                 }
                 Err(_) => {
-                    // Un fallo transitorio (429/red) reduciría el PAC en
-                    // silencio: se reintenta una vez tras una pausa corta.
-                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-                    match barrer_paginas(
-                        client,
-                        termino,
-                        anio,
-                        max_paginas,
-                        por_buyer,
-                        &mut *on_pagina,
-                    )
-                    .await
+                    // Reintento ?nico ante 429/red transitorio.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    match barrer_paginas(client, termino, anio, max_paginas, por_buyer, &mut *on_pagina).await
                     {
                         Ok((encontrados, paginas)) => {
                             metricas.paginas_barridas += paginas;
-                            encontrados_termino += encontrados.len();
-                            salida.extend(encontrados);
+                            let filtrados: Vec<ProcesoResumen> = if por_buyer {
+                                encontrados
+                            } else {
+                                encontrados
+                                    .into_iter()
+                                    .filter(|p| {
+                                        let nombre = p.entidad.as_deref().unwrap_or("");
+                                        entidad_corresponde(nombre, ente_consulta, ruc_consulta, None)
+                                    })
+                                    .collect()
+                            };
+                            encontrados_termino += filtrados.len();
+                            salida.extend(filtrados);
                         }
                         Err(e) => metricas.advertencias.push(e),
                     }
                 }
             }
         }
+        // No cortar aqui: un termino (p. ej. RUC) puede traer solo parte; se
+        // siguen probando variantes y se deduplica por ocid al final.
     }
 }
 
@@ -830,8 +1003,10 @@ pub async fn buscar_pac_ejecutado_por_ente(
         procesos_con_error: 0,
         contratos_leidos: 0,
         items_regulares: 0,
+        items_catalogo: 0,
         items_infima: 0,
         monto_regular: 0.0,
+        monto_catalogo: 0.0,
         monto_infima: 0.0,
         duracion_ms: 0,
         advertencias: Vec::new(),
@@ -882,7 +1057,20 @@ pub async fn buscar_pac_ejecutado_por_ente(
     // Términos del ente: con/sin espacios y con/sin tildes (el SERCOP es
     // inconsistente al respecto). El nombre corto queda solo como último
     // recurso para no mezclar procesos de otros entes.
-    let terminos = terminos_ente(&ente_consulta);
+    let mut terminos: Vec<String> = Vec::new();
+    if let Some(r) = consulta.ruc.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        terminos.push(r.to_string());
+    }
+    // Nombre: solo variantes clave (original + sin espacios) para no disparar
+    // N variantes x 2 modos x anios; la dedup por ocid cubre solapamientos.
+    let limpio = ente_consulta.trim();
+    if !limpio.is_empty() {
+        terminos.push(limpio.to_string());
+        let sin_espacios: String = limpio.split_whitespace().collect();
+        if !sin_espacios.eq_ignore_ascii_case(limpio) && !terminos.contains(&sin_espacios) {
+            terminos.push(sin_espacios);
+        }
+    }
     let termino_corto: Option<String> = {
         let palabras: Vec<&str> = ente_consulta.split_whitespace().collect();
         if palabras.len() > 4 {
@@ -909,6 +1097,8 @@ pub async fn buscar_pac_ejecutado_por_ente(
         barrer_ente(
             client,
             &terminos,
+            &ente_consulta,
+            consulta.ruc.as_deref(),
             anio,
             max_paginas,
             &mut on_pagina,
@@ -917,10 +1107,8 @@ pub async fn buscar_pac_ejecutado_por_ente(
         )
         .await;
     }
-    // Nombre corto SIEMPRE (no solo cuando no hubo nada): el nombre
-    // completo puede no coincidir como comprador (verificado en vivo:
-    // completo 0, libre 1, corto 93) y un resultado parcial desactivaba
-    // esta variante, perdiendo procesos.
+    // Nombre corto como complemento (algunos registros SERCOP solo coinciden
+    // por nombre corto). Se fusiona y se filtra por entidad_corresponde.
     let mut cortos: Vec<ProcesoResumen> = Vec::new();
     if let Some(corto) = termino_corto {
         for anio in anio_desde..=anio_hasta {
@@ -934,6 +1122,8 @@ pub async fn buscar_pac_ejecutado_por_ente(
             barrer_ente(
                 client,
                 &[corto.clone()],
+                &ente_consulta,
+                consulta.ruc.as_deref(),
                 anio,
                 max_paginas,
                 &mut on_pagina,
@@ -1040,10 +1230,12 @@ pub async fn buscar_pac_ejecutado_por_ente(
             if titulo.contains("certific") && titulo.contains("presupuest") {
                 if !certificaciones.iter().any(|c| c.url == d.url) {
                     certificaciones.push(CertificacionPac {
-                        proceso: detalle
-                            .codigo_proceso
-                            .clone()
-                            .unwrap_or_else(|| proceso.ocid.clone()),
+                        proceso: codigo_visible_pac(
+                            detalle
+                                .codigo_proceso
+                                .as_deref()
+                                .unwrap_or(proceso.ocid.as_str()),
+                        ),
                         titulo: d.titulo.clone(),
                         url: d.url.clone(),
                     });
@@ -1063,21 +1255,25 @@ pub async fn buscar_pac_ejecutado_por_ente(
         // Los procesos de la variante de nombre corto se aceptan solo si la
         // entidad (RUC o nombre) corresponde al ente pedido: el nombre corto
         // también trae otros entes con el mismo comienzo.
-        if cortos_ocids.contains(&proceso.ocid)
-            && !entidad_corresponde(
-                &ente,
-                &ente_consulta,
-                consulta.ruc.as_deref(),
-                ente_ruc.as_deref(),
-            )
-        {
-            continue;
-        }
+        // Nota: no se filtra por nombre aqu? porque el barrido por comprador
+        // ya delimita la entidad y el nombre en SERCOP puede variar. Los
+        // resultados de b?squeda libre se filtran en barrer_ente.
 
         // Clasificación por el tipo de proceso (texto oficial): un mismo
         // método `direct` no puede ser catálogo e Ínfima Cuantía a la vez.
         let tipo_lc = proceso.tipo_proceso.as_deref().unwrap_or("").to_lowercase();
         let es_infima = tipo_lc.contains("infima") || tipo_lc.contains("ínfima");
+        let es_catalogo = PacItemEjecutado::es_catalogo(
+            proceso.metodo.clone(),
+            proceso.tipo_proceso.clone(),
+        );
+        let seccion = if es_infima {
+            SeccionPac::Infima
+        } else if es_catalogo {
+            SeccionPac::Catalogo
+        } else {
+            SeccionPac::Regular
+        };
 
         // Ítems de los contratos del proceso.
         for contrato in &detalle.contratos {
@@ -1107,7 +1303,7 @@ pub async fn buscar_pac_ejecutado_por_ente(
                         proceso.tipo_proceso.clone(),
                     ),
                     objeto_proceso: objeto_de_proceso(
-                        &[detalle.titulo.as_deref(), proceso.titulo.as_deref()],
+                        &[detalle.titulo.as_deref(), proceso.titulo.as_deref(), item.descripcion.as_deref()],
                         detalle.codigo_proceso.as_deref().or(Some(proceso.ocid.as_str())),
                     ),
                     codigo_proceso: detalle
@@ -1135,7 +1331,7 @@ pub async fn buscar_pac_ejecutado_por_ente(
                     ente_ruc.clone(),
                     item_pac,
                     valor_total.unwrap_or(0.0),
-                    es_infima,
+                    seccion,
                 );
             }
 
@@ -1183,7 +1379,7 @@ pub async fn buscar_pac_ejecutado_por_ente(
                     ente_ruc.clone(),
                     item_pac,
                     monto,
-                    es_infima,
+                    seccion,
                 );
             }
         }
@@ -1213,7 +1409,7 @@ pub async fn buscar_pac_ejecutado_por_ente(
                             proceso.tipo_proceso.clone(),
                         ),
                         objeto_proceso: objeto_de_proceso(
-                        &[detalle.titulo.as_deref(), proceso.titulo.as_deref()],
+                        &[detalle.titulo.as_deref(), proceso.titulo.as_deref(), item.descripcion.as_deref()],
                         detalle.codigo_proceso.as_deref().or(Some(proceso.ocid.as_str())),
                     ),
                     codigo_proceso: detalle
@@ -1236,7 +1432,7 @@ pub async fn buscar_pac_ejecutado_por_ente(
                         ente_ruc.clone(),
                         item_pac,
                         valor_total.unwrap_or(0.0),
-                        es_infima,
+                        seccion,
                     );
                 }
             } else if let Some(monto) = detalle.monto_adjudicado {
@@ -1277,7 +1473,7 @@ pub async fn buscar_pac_ejecutado_por_ente(
                     ente_ruc.clone(),
                     item_pac,
                     monto,
-                    es_infima,
+                    seccion,
                 );
             }
         }
@@ -1288,6 +1484,7 @@ pub async fn buscar_pac_ejecutado_por_ente(
             procesos_consultados: metricas.procesos_consultados,
             procesos_con_error: metricas.procesos_con_error,
             monto_regular: entidades_map.values().map(|e| e.total_ejecutado).sum(),
+            monto_catalogo: entidades_map.values().map(|e| e.total_catalogo).sum(),
             monto_infima: entidades_map.values().map(|e| e.total_infima_cuantia).sum(),
             entidades: instantanea_entidades(&entidades_map),
         });
@@ -1316,7 +1513,14 @@ pub async fn buscar_pac_ejecutado_por_ente(
     let mut exitos_nic = 0usize;
     let mut necesidades: Vec<crate::soce::NecesidadSoce> = Vec::new();
     for consulta_nic in variantes_consulta_nic(ruc_ente.as_deref(), &ente_consulta) {
-        match crate::soce::buscar_necesidades(&consulta_nic).await {
+        let res_nic = match crate::soce::buscar_necesidades(&consulta_nic).await {
+            Ok(filas) => Ok(filas),
+            Err(_) => {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                crate::soce::buscar_necesidades(&consulta_nic).await
+            }
+        };
+        match res_nic {
             Ok(filas) => {
                 exitos_nic += 1;
                 for n in filas {
@@ -1341,6 +1545,12 @@ pub async fn buscar_pac_ejecutado_por_ente(
             Err(_) => error_nic = true,
         }
     }
+    // Orden estable para que la agrupaci?n/dedup no var?e entre corridas.
+    necesidades.sort_by(|a, b| {
+        a.codigo
+            .cmp(&b.codigo)
+            .then_with(|| a.descripcion.as_deref().unwrap_or("").cmp(b.descripcion.as_deref().unwrap_or("")))
+    });
     // Una necesidad vuelta a publicar queda repetida: se conserva solo la
     // que tiene orden de compra (verificado en el detalle), con tope de
     // consultas. Sin verificación no se afirma nada.
@@ -1432,7 +1642,7 @@ pub async fn buscar_pac_ejecutado_por_ente(
             ruc_ente.clone(),
             item,
             valor_oc.unwrap_or(0.0),
-            true,
+            SeccionPac::Infima,
         );
     }
     if error_nic && exitos_nic == 0 {
@@ -1442,18 +1652,82 @@ pub async fn buscar_pac_ejecutado_por_ente(
         );
     }
 
+    // 3.2) Catálogo Electrónico del portal: se completan las órdenes que el
+    // API del SERCOP no lista (con su objeto resumido), deduplicando por
+    // código CE. Mejor esfuerzo: un fallo del portal añade advertencia.
+    let mut catalogo_ordenes: Vec<crate::catalogo::OrdenCompraCe> = Vec::new();
+    for anio in anio_desde..=anio_hasta.min(anio_desde.saturating_add(7)) {
+        let codigos_api: Vec<String> = entidades_map
+            .values()
+            .flat_map(|e| e.items_catalogo.iter())
+            .filter_map(|i| i.codigo_proceso.clone())
+            .collect();
+        match crate::catalogo::ordenes_complementarias(
+            &ente_consulta,
+            ruc_ente.as_deref(),
+            anio as i32,
+            &codigos_api,
+        )
+        .await
+        {
+            Ok(complemento) => {
+                on_evento(EventoPac::Catalogo {
+                    anio,
+                    ordenes: complemento.ordenes.len() as u32,
+                });
+                for o in &complemento.ordenes {
+                    let item = PacItemEjecutado {
+                        nro: 0,
+                        partida_presupuestaria: None,
+                        cpc: None,
+                        tipo_compra: Some("direct".to_string()),
+                        tipo_regimen: None,
+                        fondo_bid: None,
+                        tipo_presupuesto: None,
+                        tipo_producto: Some(o.tipo_catalogo.clone()),
+                        catalogo_electronico: true,
+                        objeto_proceso: o.objeto.clone(),
+                        codigo_proceso: Some(o.codigo.clone()),
+                        procedimiento: Some(format!("Catálogo Electrónico · {}", o.tipo_catalogo)),
+                        descripcion: Some(descripcion_pac(Some(&o.codigo), o.objeto.as_deref())),
+                        cantidad: Some(1.0),
+                        unidad_medida: None,
+                        costo_unitario: o.monto,
+                        valor_total: o.monto,
+                        periodo: PacItemEjecutado::normalizar_fecha(Some(&o.fecha_emision)),
+                    };
+                    acumular_item(
+                        &mut entidades_map,
+                        &ente_consulta,
+                        ruc_ente.clone(),
+                        item,
+                        o.monto.unwrap_or(0.0),
+                        SeccionPac::Catalogo,
+                    );
+                }
+                catalogo_ordenes.extend(complemento.ordenes);
+            }
+            Err(e) => metricas
+                .advertencias
+                .push(format!("Catálogo Electrónico {anio}: {}", e.mensaje)),
+        }
+    }
+
     // 4) Asignar números correlativos y construir vectores finales.
     let entidades = instantanea_entidades(&entidades_map);
 
     // Totales derivados SOLO de las entidades: una única fuente de verdad
     // (sin sumar dos veces lo ya acumulado por ítem).
     let total_general: f64 = entidades.iter().map(|e| e.total_ejecutado).sum();
+    let total_catalogo: f64 = entidades.iter().map(|e| e.total_catalogo).sum();
     let total_infima: f64 = entidades.iter().map(|e| e.total_infima_cuantia).sum();
 
     // 5) Métricas finales y advertencias legibles.
     metricas.items_regulares = entidades.iter().map(|e| e.total_items).sum();
+    metricas.items_catalogo = entidades.iter().map(|e| e.total_items_catalogo).sum();
     metricas.items_infima = entidades.iter().map(|e| e.total_items_infima).sum();
     metricas.monto_regular = total_general;
+    metricas.monto_catalogo = total_catalogo;
     metricas.monto_infima = total_infima;
     if metricas.procesos_encontrados == 0 {
         metricas.advertencias.push(
@@ -1466,7 +1740,9 @@ pub async fn buscar_pac_ejecutado_por_ente(
             metricas.procesos_con_error
         ));
     }
-    if metricas.items_regulares + metricas.items_infima == 0 && metricas.procesos_consultados > 0 {
+    if metricas.items_regulares + metricas.items_catalogo + metricas.items_infima == 0
+        && metricas.procesos_consultados > 0
+    {
         metricas.advertencias.push(
             "Se consultaron procesos pero ninguno trajo ítems o montos legibles; revisa el rango de fechas o el RUC.".to_string(),
         );
@@ -1478,28 +1754,32 @@ pub async fn buscar_pac_ejecutado_por_ente(
     }
     metricas.duracion_ms = inicio.elapsed().as_millis() as u64;
 
-    // 6) Avance del PAC: ejecutado (regular + ínfima) vs. planificado.
+    // 6) Avance del PAC: ejecutado (regular + catálogo + ínfima) vs. planificado.
     let cumplimiento = consulta.monto_planificado.filter(|m| *m > 0.0).map(|planificado| {
-        let ejecutado = total_general + total_infima;
+        let ejecutado = total_general + total_catalogo + total_infima;
         CumplimientoPac {
             ente: consulta.ente.trim().to_string(),
             planificado: Some(planificado),
             ejecutado,
             porcentaje_cumplimiento: Some(ejecutado / planificado * 100.0),
             items_planificados: 0,
-            items_ejecutados: metricas.items_regulares + metricas.items_infima,
+            items_ejecutados: metricas.items_regulares
+                + metricas.items_catalogo
+                + metricas.items_infima,
         }
     });
 
     Ok(PacEjecutadoRespuesta {
         entidades,
         total_general,
+        total_catalogo,
         total_infima_cuantia: total_infima,
         fecha_desde: fecha_desde_efectiva.clone(),
         fecha_hasta: fecha_hasta_efectiva.clone(),
         metricas,
         cumplimiento,
         certificaciones,
+        catalogo: catalogo_ordenes,
     })
 }
 
@@ -1693,6 +1973,137 @@ mod tests {
         assert!(sin_ruc.iter().any(|c| c.entidad.as_deref() == Some("EMPRESAX")));
         // Sin RUC ni ente: nada que buscar (no toca la red).
         assert!(variantes_consulta_nic(None, "  ").is_empty());
+    }
+
+    #[test]
+    fn codigo_visible_quita_prefijo_y_sufijo_interno_sin_recortar_el_consecutivo() {
+        assert_eq!(
+            codigo_visible_pac("ocds-5wno2w-LICO-EMURPLAG-2026-00002-282237"),
+            "LICO-EMURPLAG-2026-00002"
+        );
+        // El consecutivo del proceso (`00002`, 5 dígitos) NO es sufijo interno.
+        assert_eq!(
+            codigo_visible_pac("ocds-5wno2w-LICO-EMURPLAG-2026-00002"),
+            "LICO-EMURPLAG-2026-00002"
+        );
+        assert_eq!(
+            codigo_visible_pac("SIE-GADCM-2025-005-21126"),
+            "SIE-GADCM-2025-005"
+        );
+        assert_eq!(
+            codigo_visible_pac("SIE-HPDA-2025-026-2728"),
+            "SIE-HPDA-2025-026"
+        );
+        // CE: solo `CE-<dígitos>`, sin sufijo de solicompra.
+        assert_eq!(
+            codigo_visible_pac("ocds-5wno2w-CE-20260003014667-282237"),
+            "CE-20260003014667"
+        );
+        assert_eq!(codigo_visible_pac("CE-20260002969199-2455"), "CE-20260002969199");
+        // NIC intacto.
+        assert_eq!(
+            codigo_visible_pac("NIC-1792094429001-2026-000001"),
+            "NIC-1792094429001-2026-000001"
+        );
+        // Código puramente numérico no se recorta.
+        assert_eq!(codigo_visible_pac("479937"), "479937");
+    }
+
+    #[test]
+    fn descripcion_del_item_compone_codigo_visible_y_objeto() {
+        assert_eq!(
+            descripcion_pac(
+                Some("ocds-5wno2w-LICO-EMURPLAG-2026-00002-282237"),
+                Some("Adquisición de equipos de cómputo")
+            ),
+            "LICO-EMURPLAG-2026-00002 · Adquisición de equipos de cómputo"
+        );
+        assert_eq!(
+            descripcion_pac(Some("ce-20260003014667-282237"), Some("Impresora láser")),
+            "CE-20260003014667 · Impresora láser"
+        );
+        assert_eq!(
+            descripcion_pac(Some("LICO-EMURPLAG-2026-00002"), None),
+            "LICO-EMURPLAG-2026-00002"
+        );
+        assert_eq!(descripcion_pac(None, Some("Solo objeto")), "Solo objeto");
+        assert_eq!(descripcion_pac(None, None), "");
+    }
+
+    #[test]
+    fn tres_secciones_del_pac_son_disjuntas_y_numeradas() {
+        let mut mapa = std::collections::HashMap::new();
+        let item = |codigo: &str, valor: f64| PacItemEjecutado {
+            nro: 0,
+            partida_presupuestaria: None,
+            cpc: None,
+            tipo_compra: None,
+            tipo_regimen: None,
+            fondo_bid: None,
+            tipo_presupuesto: None,
+            tipo_producto: None,
+            catalogo_electronico: false,
+            objeto_proceso: None,
+            codigo_proceso: Some(codigo.to_string()),
+            procedimiento: None,
+            descripcion: Some(descripcion_pac(Some(codigo), Some("Objeto"))),
+            cantidad: None,
+            unidad_medida: None,
+            costo_unitario: None,
+            valor_total: Some(valor),
+            periodo: None,
+        };
+        acumular_item(
+            &mut mapa,
+            "ENTE X",
+            None,
+            item("LICO-X-2026-001-282237", 100.0),
+            100.0,
+            SeccionPac::Regular,
+        );
+        acumular_item(
+            &mut mapa,
+            "ENTE X",
+            None,
+            item("CE-20260003014667", 50.0),
+            50.0,
+            SeccionPac::Regular,
+        );
+        acumular_item(
+            &mut mapa,
+            "ENTE X",
+            None,
+            item("NIC-123-2026-001", 25.0),
+            25.0,
+            SeccionPac::Infima,
+        );
+        let entidades = instantanea_entidades(&mapa);
+        let e = &entidades[0];
+        assert_eq!(e.total_items, 1);
+        assert_eq!(e.total_items_catalogo, 1);
+        assert_eq!(e.total_items_infima, 1);
+        assert_eq!(e.total_ejecutado, 100.0);
+        assert_eq!(e.total_catalogo, 50.0);
+        assert_eq!(e.total_infima_cuantia, 25.0);
+        assert_eq!(e.items[0].nro, 1);
+        assert_eq!(e.items_catalogo[0].nro, 1);
+        assert_eq!(e.items_infima_cuantia[0].nro, 1);
+        assert_eq!(
+            e.items[0].descripcion.as_deref(),
+            Some("LICO-X-2026-001 · Objeto")
+        );
+    }
+
+    #[test]
+    fn evento_catalogo_y_campo_catalogo_se_serializan() {
+        let ev = EventoPac::Catalogo {
+            anio: 2026,
+            ordenes: 7,
+        };
+        let json = serde_json::to_value(&ev).unwrap();
+        assert_eq!(json["tipo"], "catalogo");
+        assert_eq!(json["anio"], 2026);
+        assert_eq!(json["ordenes"], 7);
     }
 
     #[test]

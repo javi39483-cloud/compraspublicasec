@@ -26,20 +26,36 @@ const PREFIJO_OCID_SERCOP = "ocds-5wno2w-";
 export function codigoProcesoVisible(ocid: string): string {
   const recortado = ocid.trim();
   if (recortado === "") return "—";
-  const sinPrefijo = recortado.toLowerCase().startsWith(PREFIJO_OCID_SERCOP)
+  let sinPrefijo = recortado.toLowerCase().startsWith(PREFIJO_OCID_SERCOP)
     ? recortado.slice(PREFIJO_OCID_SERCOP.length)
     : recortado;
-  const esCatalogo = sinPrefijo.toLowerCase().startsWith("ce-");
+  sinPrefijo = sinPrefijo.trim();
   const partes = sinPrefijo.split("-");
-  const ultimo = partes[partes.length - 1] ?? "";
+
+  // CE-<dígitos>[-<sufijo interno>] → CE-<dígitos>
   if (
-    !esCatalogo &&
-    partes.length > 1 &&
-    ultimo.length >= 4 &&
-    /^\d+$/.test(ultimo)
+    partes.length >= 2 &&
+    partes[0].toLowerCase() === "ce" &&
+    /^\d{10,}$/.test(partes[1] ?? "")
   ) {
-    const sinSufijo = partes.slice(0, -1).join("-");
-    if (sinSufijo !== "") return sinSufijo;
+    return `CE-${partes[1]}`;
+  }
+  // NIC se conserva intacto.
+  if (sinPrefijo.toLowerCase().startsWith("nic-")) {
+    return sinPrefijo;
+  }
+
+  // Sufijo interno: último segmento numérico >= 1000 y existe un año (4 dígitos).
+  // El consecutivo del proceso (p. ej. 00002) NO se recorta.
+  const ultimo = partes[partes.length - 1] ?? "";
+  const hayAnio = partes.slice(0, -1).some((p) => /^\d{4}$/.test(p));
+  if (
+    partes.length >= 4 &&
+    /^\d+$/.test(ultimo) &&
+    Number(ultimo) >= 1000 &&
+    hayAnio
+  ) {
+    return partes.slice(0, -1).join("-");
   }
   return sinPrefijo;
 }
@@ -83,9 +99,12 @@ export function pareceCodigoProceso(texto: string): boolean {
 export function tituloProcesoVisible(
   titulo: string | null | undefined,
   ocid: string,
+  objeto?: string | null,
 ): string {
   const limpio = titulo?.trim() ?? "";
   if (limpio !== "" && !pareceCodigoProceso(limpio)) return titulo as string;
+  const obj = objeto?.trim() ?? "";
+  if (obj !== "" && !pareceCodigoProceso(obj)) return obj;
   return codigoProcesoVisible(limpio !== "" ? limpio : ocid);
 }
 

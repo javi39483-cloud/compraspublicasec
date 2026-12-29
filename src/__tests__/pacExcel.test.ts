@@ -29,14 +29,29 @@ const RESPUESTA: PacEjecutadoRespuesta = {
       ente: "ENTE & PRUEBA",
       ruc: "0160048390001",
       items: [ITEM],
+      items_catalogo: [
+        {
+          ...ITEM,
+          nro: 1,
+          codigo_proceso: "CE-20260003143378",
+          catalogo_electronico: true,
+          procedimiento: "Catálogo Electrónico",
+          objeto_proceso: "Impresora multifunción",
+          descripcion: "Impresora multifunción",
+          valor_total: 5,
+        },
+      ],
       items_infima_cuantia: [{ ...ITEM, nro: 2, procedimiento: "Ínfima Cuantía (SOCE NIC)" }],
       total_ejecutado: 21,
+      total_catalogo: 5,
       total_infima_cuantia: 21,
       total_items: 1,
+      total_items_catalogo: 1,
       total_items_infima: 1,
     },
   ],
-  total_general: 21,
+  total_general: 26,
+  total_catalogo: 5,
   total_infima_cuantia: 21,
   fecha_desde: "2026-01-01",
   fecha_hasta: "2026-12-31",
@@ -48,8 +63,10 @@ const RESPUESTA: PacEjecutadoRespuesta = {
     procesos_con_error: 0,
     contratos_leidos: 2,
     items_regulares: 1,
+    items_catalogo: 1,
     items_infima: 1,
     monto_regular: 21,
+    monto_catalogo: 5,
     monto_infima: 21,
     duracion_ms: 1500,
     advertencias: ["Aviso de prueba"],
@@ -103,6 +120,10 @@ describe("pacAExcelXml", () => {
     expect(libro).toContain("Adquisición de insumos");
     expect(libro).toContain("Ínfima Cuantía (SOCE NIC)");
     expect(libro).toMatch(/<Cell><Data ss:Type="String">Regular<\/Data><\/Cell>/);
+    expect(libro).toMatch(
+      /<Cell><Data ss:Type="String">Catálogo Electrónico<\/Data><\/Cell>/,
+    );
+    expect(libro).toContain("CE-20260003143378");
     expect(libro).toContain("https://ejemplo.ec/x");
   });
 

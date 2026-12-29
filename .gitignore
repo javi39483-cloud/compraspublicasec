@@ -30,3 +30,6 @@ dist/
 /COMPRASPUBLICASEC_*.apk
 # Respaldos locales del agente (.context/respaldo-agente-*): no se versionan
 .context/
+
+# Modelo OCR copiado junto al exe portable (vive en src-tauri/resources/ocr)
+/ocr/

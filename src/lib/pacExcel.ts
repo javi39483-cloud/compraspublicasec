@@ -67,11 +67,14 @@ export function pacAExcelXml(
     resumen.push(fila([`Ente: ${e.ente}`, ""]));
     resumen.push(fila(["RUC", e.ruc ?? ""]));
     resumen.push(fila(["Total ejecutado regular (USD)", e.total_ejecutado]));
+    resumen.push(fila(["Total Catálogo Electrónico (USD)", e.total_catalogo ?? 0]));
     resumen.push(fila(["Total Ínfima Cuantía (USD)", e.total_infima_cuantia]));
     resumen.push(fila(["Ítems regulares", e.total_items]));
+    resumen.push(fila(["Ítems Catálogo Electrónico", e.total_items_catalogo ?? 0]));
     resumen.push(fila(["Ítems Ínfima Cuantía", e.total_items_infima]));
   }
-  resumen.push(fila(["TOTAL regular (USD)", respuesta.total_general]));
+  resumen.push(fila(["TOTAL procesos + catálogo (USD)", respuesta.total_general]));
+  resumen.push(fila(["TOTAL Catálogo Electrónico (USD)", respuesta.total_catalogo ?? 0]));
   resumen.push(fila(["TOTAL Ínfima Cuantía (USD)", respuesta.total_infima_cuantia]));
   resumen.push(
     fila([
@@ -127,6 +130,9 @@ export function pacAExcelXml(
   ];
   for (const e of respuesta.entidades) {
     for (const item of e.items) items.push(filaItem(e.ente, "Regular", item));
+    for (const item of e.items_catalogo ?? []) {
+      items.push(filaItem(e.ente, "Catálogo Electrónico", item));
+    }
     for (const item of e.items_infima_cuantia) {
       items.push(filaItem(e.ente, "Ínfima Cuantía", item));
     }
@@ -151,6 +157,7 @@ export function pacAExcelXml(
   for (const e of respuesta.entidades) {
     const apartados: [string, PacItemEjecutado[]][] = [
       ["Regular", e.items],
+      ["Catálogo Electrónico", e.items_catalogo ?? []],
       ["Ínfima Cuantía", e.items_infima_cuantia],
     ];
     for (const [apartado, items] of apartados) {

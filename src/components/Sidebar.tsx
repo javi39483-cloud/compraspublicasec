@@ -7,7 +7,8 @@ export type Vista =
   | "alertas"
   | "pipeline"
   | "revisar"
-  | "ajustes";
+  | "ajustes"
+  | "aviso";
 
 interface SidebarProps {
   vista: Vista;
@@ -16,13 +17,14 @@ interface SidebarProps {
 
 const ITEMS: ReadonlyArray<{ id: Vista; label: string }> = [
   { id: "buscar", label: "Buscar" },
+  { id: "catalogos", label: "Catálogos" },
   { id: "infimas", label: "Ínfimas" },
   { id: "pac", label: "PAC ejecutado" },
-  { id: "catalogos", label: "Catálogos" },
   { id: "alertas", label: "Mis CPC y alertas" },
   { id: "pipeline", label: "Oportunidades" },
   { id: "revisar", label: "Documentos" },
   { id: "ajustes", label: "Ajustes" },
+  { id: "aviso", label: "Aviso legal" },
 ];
 
 /**
@@ -66,9 +68,10 @@ export function Sidebar({ vista, onSelect }: SidebarProps) {
         })}
       </nav>
 
-      <p className="mt-auto hidden px-5 py-4 text-xs leading-relaxed text-emerald-100/60 md:block">
-        Datos: API abierta del SERCOP · Tus datos quedan en tu PC
-      </p>
+      <div className="mt-auto hidden px-5 py-4 text-xs leading-relaxed text-emerald-100/60 md:block">
+        <p>Datos: API abierta del SERCOP ? Tus datos quedan en tu PC</p>
+        <p className="mt-2 text-emerald-100/50">Herramienta independiente. No afiliada al SERCOP. Verifica en la fuente oficial.</p>
+      </div>
     </aside>
   );
 }

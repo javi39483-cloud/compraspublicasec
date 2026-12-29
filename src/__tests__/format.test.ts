@@ -163,10 +163,10 @@ describe("codigoProcesoVisible", () => {
     expect(codigoProcesoVisible("SIE-X-2026-001-1234")).toBe("SIE-X-2026-001");
     // CE-… conserva siempre su orden completo, sin importar los dígitos.
     expect(codigoProcesoVisible("CE-20260002969199-2455")).toBe(
-      "CE-20260002969199-2455",
+      "CE-20260002969199",
     );
     expect(codigoProcesoVisible("ocds-5wno2w-CE-20260002969199-2455")).toBe(
-      "CE-20260002969199-2455",
+      "CE-20260002969199",
     );
     // 3 dígitos nunca se quita.
     expect(codigoProcesoVisible("SIE-CNT-005-2009-001")).toBe(

@@ -6,11 +6,12 @@ import {
   elegirRutaGuardadoPacExcel,
   guardarTextoArchivo,
 } from "../lib/api";
-import type { CommandError, PacEjecutadoRespuesta } from "../lib/types";
+import type { CommandError, PacEjecutadoRespuesta, OrdenCompraCe } from "../lib/types";
 import { formatearUSD, TIPOS_PROCESO } from "../lib/format";
 import { nombreExcelPac, pacAExcelXml } from "../lib/pacExcel";
 import { CLASE_BOTON_PRIMARIO, CLASE_BOTON_SECUNDARIO } from "./clases";
 import { StateBanner } from "./StateBanner";
+import { AutocompletarEntidad } from "./AutocompletarEntidad";
 
 /**
  * Vista PAC Ejecutado por ente.
@@ -20,15 +21,20 @@ import { StateBanner } from "./StateBanner";
  * tipo de producto, catálogo electrónico, procedimiento, descripción,
  * cantidad, unidad de medida, costo unitario, valor total y período.
  *
- * Muestra dos apartados:
- * 1. Ítems regulares (catálogo, SIE, licitación, procedimientos especiales,
- *    obras, bienes, servicios, etc.).
- * 2. Ítems de Ínfima Cuantía (apartado aparte).
+ * Muestra tres apartados:
+ * 1. Procesos (subastas, licitaciones, régimen especial, procedimientos, etc.).
+ * 2. Catálogo Electrónico (apartado propio, desde el portal CE).
+ * 3. Ítems de Ínfima Cuantía (apartado aparte).
  *
  * Incluye indicador de monto total ejecutado (cumplimiento real del PAC del
  * ente en el rango de fechas consultado).
  */
-export function PACView() {
+interface PACViewProps {
+  /** Abre en la vista Catálogos el detalle de una orden del catálogo CE. */
+  onAbrirCatalogo?: (ocId: string, tCatalogo: string) => void;
+}
+
+export function PACView({ onAbrirCatalogo }: PACViewProps) {
   const [ente, setEnte] = useState("");
   const [ruc, setRuc] = useState("");
   const [tipoProcedimiento, setTipoProcedimiento] = useState("");
@@ -40,6 +46,8 @@ export function PACView() {
   const seqRef = useRef(0);
   const [segundos, setSegundos] = useState(0);
   const [anio, setAnio] = useState(String(new Date().getFullYear()));
+  const [fechaDesde, setFechaDesde] = useState("");
+  const [fechaHasta, setFechaHasta] = useState("");
   const [montoPlanificado, setMontoPlanificado] = useState("");
   // Topes de lectura de órdenes de compra (vacío = valor por defecto del
   // backend: 60 detalles y 30 documentos de OC por corrida).
@@ -47,7 +55,7 @@ export function PACView() {
   const [topeValor, setTopeValor] = useState("");
   const [guardando, setGuardando] = useState(false);
   const [progreso, setProgreso] = useState<{
-    fase: "busqueda" | "detalle";
+    fase: "busqueda" | "detalle" | "catalogo";
     anio: number;
     pagina: number;
     paginasTotales: number | null;
@@ -68,6 +76,20 @@ export function PACView() {
     return () => window.clearInterval(t);
   }, [cargando]);
 
+  /** Orden del catálogo CE que corresponde a un ítem del PAC (mismo código
+   * CE), si el portal la devolvió en esta consulta. */
+  function ordenCatalogoDe(
+    codigo: string | null | undefined,
+  ): OrdenCompraCe | null {
+    if (!codigo || respuesta?.catalogo == null) return null;
+    const ce = codigo.toUpperCase().match(/CE-\d+/)?.[0];
+    if (ce === undefined) return null;
+    return (
+      respuesta.catalogo.find((o) => o.codigo.toUpperCase().startsWith(ce)) ??
+      null
+    );
+  }
+
   async function buscarPac(): Promise<void> {
     if (!ente.trim() || cargando) return;
     const seq = ++seqRef.current;
@@ -79,10 +101,17 @@ export function PACView() {
         {
           ente: ente.trim(),
           ruc: ruc.trim() || null,
-          fecha_desde: null,
-          fecha_hasta: null,
+          fecha_desde:
+            fechaDesde.trim() === "" ? null : fechaDesde.trim(),
+          fecha_hasta:
+            fechaHasta.trim() === "" ? null : fechaHasta.trim(),
           tipo_procedimiento: tipoProcedimiento.trim() || null,
-          anio: anio.trim() === "" ? null : Number(anio),
+          anio:
+            fechaDesde.trim() !== "" || fechaHasta.trim() !== ""
+              ? null
+              : anio.trim() === ""
+                ? null
+                : Number(anio),
           monto_planificado:
             montoPlanificado.trim() === "" ? null : Number(montoPlanificado),
           max_ordenes_compra: topeOc.trim() === "" ? null : Number(topeOc),
@@ -116,6 +145,19 @@ export function PACView() {
             }));
             return;
           }
+          if (ev.tipo === "catalogo") {
+            setProgreso((prev) => ({
+              fase: "catalogo",
+              anio: ev.anio,
+              pagina: prev?.pagina ?? 0,
+              paginasTotales: prev?.paginasTotales ?? null,
+              consultados: prev?.consultados ?? 0,
+              encontrados: prev?.encontrados ?? 0,
+              errores: prev?.errores ?? 0,
+              items: ev.ordenes,
+            }));
+            return;
+          }
           // Resultado parcial: se van mostrando los ítems encontrados.
           setProgreso((prev) => ({
             fase: "detalle",
@@ -126,7 +168,7 @@ export function PACView() {
             encontrados: ev.procesos_encontrados,
             errores: ev.procesos_con_error,
             items: ev.entidades.reduce(
-              (s, e) => s + e.total_items + e.total_items_infima,
+              (s, e) => s + e.total_items + (e.total_items_catalogo ?? 0) + e.total_items_infima,
               0,
             ),
           }));
@@ -164,13 +206,17 @@ export function PACView() {
               ? ` de ${progreso.paginasTotales}`
               : ""
           }${progreso.anio > 0 ? ` · año ${progreso.anio}` : ""}`
-        : `Consultando ${progreso.consultados}/${progreso.encontrados} procesos · ${progreso.items} ítems${
+        : progreso.fase === "catalogo"
+          ? `Consultando catálogo electrónico ${progreso.anio}… (${progreso.items} órdenes nuevas)`
+          : `Consultando ${progreso.consultados}/${progreso.encontrados} procesos · ${progreso.items} ítems${
             progreso.errores > 0 ? ` · ${progreso.errores} con error` : ""
           }`;
   const porcentajeProgreso =
     progreso === null
       ? null
-      : progreso.fase === "busqueda"
+      : progreso.fase === "catalogo"
+        ? null
+        : progreso.fase === "busqueda"
         ? progreso.paginasTotales !== null && progreso.paginasTotales > 0
           ? Math.min(1, progreso.pagina / progreso.paginasTotales)
           : null
@@ -214,18 +260,16 @@ export function PACView() {
             >
               <div className="flex flex-wrap items-end gap-2">
                 <div className="min-w-64 flex-1">
-                  <label htmlFor="pac-ente" className={claseEtiqueta}>
-                    Ente (nombre o RUC)
-                  </label>
-                  <input
+                  <AutocompletarEntidad
                     id="pac-ente"
-                    type="text"
-                    maxLength={200}
-                    placeholder="Ej.: MUNICIPIO DE QUITO o 1760002190001"
+                    label="Ente (nombre o RUC)"
                     value={ente}
+                    onChange={(v) => { setEnte(v); }}
+                    onSelect={(ent) => { setEnte(ent.rs_entidad); if (ent.ruc_entidad) setRuc(ent.ruc_entidad); }}
                     disabled={cargando}
-                    onChange={(e) => setEnte(e.currentTarget.value)}
-                    className={claseInput}
+                    inputClassName={claseInput}
+                    labelClassName={claseEtiqueta}
+                    placeholder="Nombre o RUC (filtra al escribir)"
                   />
                 </div>
                 <div className="w-48">
@@ -255,6 +299,32 @@ export function PACView() {
                     value={anio}
                     disabled={cargando}
                     onChange={(e) => setAnio(e.currentTarget.value)}
+                    className={claseInput}
+                  />
+                </div>
+                <div className="w-36">
+                  <label htmlFor="pac-desde" className={claseEtiqueta}>
+                    Desde (opcional)
+                  </label>
+                  <input
+                    id="pac-desde"
+                    type="date"
+                    value={fechaDesde}
+                    disabled={cargando}
+                    onChange={(e) => setFechaDesde(e.currentTarget.value)}
+                    className={claseInput}
+                  />
+                </div>
+                <div className="w-36">
+                  <label htmlFor="pac-hasta" className={claseEtiqueta}>
+                    Hasta (opcional)
+                  </label>
+                  <input
+                    id="pac-hasta"
+                    type="date"
+                    value={fechaHasta}
+                    disabled={cargando}
+                    onChange={(e) => setFechaHasta(e.currentTarget.value)}
                     className={claseInput}
                   />
                 </div>
@@ -449,18 +519,16 @@ export function PACView() {
             >
               <div className="flex flex-wrap items-end gap-2">
                 <div className="min-w-64 flex-1">
-                  <label htmlFor="pac-ente" className={claseEtiqueta}>
-                    Ente (nombre o RUC)
-                  </label>
-                  <input
-                    id="pac-ente"
-                    type="text"
-                    maxLength={200}
-                    placeholder="Ej.: MUNICIPIO DE QUITO o 1760002190001"
+                  <AutocompletarEntidad
+                    id="pac-ente-2"
+                    label="Ente (nombre o RUC)"
                     value={ente}
+                    onChange={(v) => { setEnte(v); }}
+                    onSelect={(ent) => { setEnte(ent.rs_entidad); if (ent.ruc_entidad) setRuc(ent.ruc_entidad); }}
                     disabled={cargando}
-                    onChange={(e) => setEnte(e.currentTarget.value)}
-                    className={claseInput}
+                    inputClassName={claseInput}
+                    labelClassName={claseEtiqueta}
+                    placeholder="Nombre o RUC (filtra al escribir)"
                   />
                 </div>
                 <div className="w-48">
@@ -490,6 +558,32 @@ export function PACView() {
                     value={anio}
                     disabled={cargando}
                     onChange={(e) => setAnio(e.currentTarget.value)}
+                    className={claseInput}
+                  />
+                </div>
+                <div className="w-36">
+                  <label htmlFor="pac-desde" className={claseEtiqueta}>
+                    Desde (opcional)
+                  </label>
+                  <input
+                    id="pac-desde"
+                    type="date"
+                    value={fechaDesde}
+                    disabled={cargando}
+                    onChange={(e) => setFechaDesde(e.currentTarget.value)}
+                    className={claseInput}
+                  />
+                </div>
+                <div className="w-36">
+                  <label htmlFor="pac-hasta" className={claseEtiqueta}>
+                    Hasta (opcional)
+                  </label>
+                  <input
+                    id="pac-hasta"
+                    type="date"
+                    value={fechaHasta}
+                    disabled={cargando}
+                    onChange={(e) => setFechaHasta(e.currentTarget.value)}
                     className={claseInput}
                   />
                 </div>
@@ -604,11 +698,15 @@ export function PACView() {
                 />
                 <Metrica
                   etiqueta="Ítems generados"
-                  valor={`${respuesta.metricas.items_regulares + respuesta.metricas.items_infima}`}
+                  valor={`${respuesta.metricas.items_regulares + (respuesta.metricas.items_catalogo ?? 0) + respuesta.metricas.items_infima}`}
                 />
                 <Metrica
-                  etiqueta="Monto regular"
+                  etiqueta="Monto procesos"
                   valor={formatearUSD(respuesta.metricas.monto_regular)}
+                />
+                <Metrica
+                  etiqueta="Monto Catálogo Electrónico"
+                  valor={formatearUSD(respuesta.metricas.monto_catalogo ?? 0)}
                 />
                 <Metrica
                   etiqueta="Monto Ínfima Cuantía"
@@ -727,6 +825,12 @@ export function PACView() {
               <div className="mt-1 flex flex-wrap gap-4 text-sm text-slate-600">
                 <span>Ejecutado: {formatearUSD(ent.total_ejecutado)}</span>
                 <span>Ítems: {ent.total_items}</span>
+                {(ent.total_items_catalogo ?? 0) > 0 && (
+                  <span>
+                    Catálogo Electrónico:
+                    {formatearUSD(ent.total_catalogo ?? 0)}
+                  </span>
+                )}
                 {ent.total_items_infima > 0 && (
                   <span>
                     Ínfima Cuantía:
@@ -739,7 +843,8 @@ export function PACView() {
               {ent.items.length > 0 ? (
                 <>
                   <h4 className="mt-4 mb-2 text-sm font-semibold text-slate-700">
-                    Procesos ejecutados (catálogo, SIE, licitación, etc.)
+                    Procesos ejecutados (subastas, licitaciones, régimen
+                    especial, procedimientos)
                   </h4>
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm">
@@ -823,7 +928,30 @@ export function PACView() {
                               {i.tipo_producto ?? "—"}
                             </td>
                             <td className="px-2 py-1 text-xs text-center text-slate-700">
-                              {i.catalogo_electronico ? "Sí" : "No"}
+                              {(() => {
+                                if (!i.catalogo_electronico) return "No";
+                                const orden = ordenCatalogoDe(i.codigo_proceso);
+                                if (
+                                  orden === null ||
+                                  onAbrirCatalogo === undefined ||
+                                  orden.oc_id == null ||
+                                  orden.t_catalogo == null
+                                ) {
+                                  return "Sí";
+                                }
+                                const ocId = orden.oc_id;
+                                const tCatalogo = orden.t_catalogo;
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => onAbrirCatalogo(ocId, tCatalogo)}
+                                    className="text-emerald-700 hover:underline"
+                                    title={`Abrir la orden ${orden.codigo} en Catálogos`}
+                                  >
+                                    Sí · Ver
+                                  </button>
+                                );
+                              })()}
                             </td>
                             <td className="px-2 py-1 text-xs text-slate-700">
                               {i.procedimiento ?? "—"}
@@ -868,6 +996,114 @@ export function PACView() {
                           <td className="px-2 py-1 text-right text-xs text-slate-700">
                             —
                           </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                </>
+              ) : null}
+
+              {/* Tabla Catálogo Electrónico */}
+              {(ent.items_catalogo ?? []).length > 0 ? (
+                <>
+                  <h4 className="mt-6 mb-2 text-sm font-semibold text-slate-700">
+                    Catálogo Electrónico ({ent.total_items_catalogo ?? 0}{" "}
+                    órdenes)
+                  </h4>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className="bg-emerald-50">
+                        <tr>
+                          <th className="px-2 py-1 text-left text-xs font-semibold text-slate-500">
+                            Nro.
+                          </th>
+                          <th className="px-2 py-1 text-left text-xs font-semibold text-slate-500">
+                            Código CE
+                          </th>
+                          <th className="px-2 py-1 text-left text-xs font-semibold text-slate-500">
+                            Objeto de contratación
+                          </th>
+                          <th className="px-2 py-1 text-left text-xs font-semibold text-slate-500">
+                            Proveedor
+                          </th>
+                          <th className="px-2 py-1 text-left text-xs font-semibold text-slate-500">
+                            Tipo de catálogo
+                          </th>
+                          <th className="px-2 py-1 text-left text-xs font-semibold text-slate-500">
+                            Estado
+                          </th>
+                          <th className="px-2 py-1 text-right text-xs font-semibold text-slate-500">
+                            Monto
+                          </th>
+                          <th className="px-2 py-1 text-left text-xs font-semibold text-slate-500">
+                            Emisión
+                          </th>
+                          <th className="px-2 py-1 text-left text-xs font-semibold text-slate-500" />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {(ent.items_catalogo ?? []).map((i) => {
+                          const orden = ordenCatalogoDe(i.codigo_proceso);
+                          return (
+                            <tr
+                              key={`${ent.ente}-ce-${i.nro}-${i.codigo_proceso ?? ""}`}
+                              className="border-b border-slate-100 hover:bg-slate-50"
+                            >
+                              <td className="px-2 py-1 text-xs text-slate-600 font-mono">
+                                {i.nro}
+                              </td>
+                              <td className="px-2 py-1 text-xs text-slate-700 font-mono">
+                                {orden?.codigo ?? i.codigo_proceso ?? "—"}
+                              </td>
+                              <td className="px-2 py-1 text-xs text-slate-700 max-w-[280px]">
+                                <div className="truncate" title={orden?.objeto ?? i.objeto_proceso ?? undefined}>
+                                  {orden?.objeto ?? i.objeto_proceso ?? i.descripcion ?? "—"}
+                                </div>
+                              </td>
+                              <td className="px-2 py-1 text-xs text-slate-700">
+                                {orden?.proveedor ?? "—"}
+                              </td>
+                              <td className="px-2 py-1 text-xs text-slate-700">
+                                {orden?.tipo_catalogo ?? i.tipo_producto ?? "—"}
+                              </td>
+                              <td className="px-2 py-1 text-xs text-slate-700">
+                                {orden?.estado ?? "—"}
+                              </td>
+                              <td className="px-2 py-1 text-right text-xs text-slate-700">
+                                {formatearUSD(i.valor_total ?? orden?.monto ?? null)}
+                              </td>
+                              <td className="px-2 py-1 text-xs text-slate-700 whitespace-nowrap">
+                                {orden?.fecha_emision ?? i.periodo ?? "—"}
+                              </td>
+                              <td className="px-2 py-1 text-xs">
+                                {orden != null &&
+                                onAbrirCatalogo !== undefined &&
+                                orden.oc_id != null &&
+                                orden.t_catalogo != null ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onAbrirCatalogo(orden.oc_id as string, orden.t_catalogo as string)
+                                    }
+                                    className="text-emerald-700 hover:underline"
+                                  >
+                                    Ver
+                                  </button>
+                                ) : null}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot>
+                        <tr className="bg-slate-50">
+                          <td colSpan={6} className="px-2 py-1 text-right text-xs font-semibold text-slate-700">
+                            Total Catálogo Electrónico
+                          </td>
+                          <td className="px-2 py-1 text-right text-xs font-semibold text-slate-700">
+                            {formatearUSD(ent.total_catalogo ?? 0)}
+                          </td>
+                          <td colSpan={2} />
                         </tr>
                       </tfoot>
                     </table>

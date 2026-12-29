@@ -145,6 +145,9 @@ pub struct ItemProceso {
     pub codigo_cpc: Option<String>,
     pub descripcion: Option<String>,
     pub cantidad: Option<f64>,
+    /// Unidad de medida OCDS (`unit.name`), si el ítem la trae.
+    #[serde(default)]
+    pub unidad: Option<String>,
     pub precio_unitario: Option<f64>,
 }
 
@@ -766,11 +769,17 @@ impl SercopClient {
         };
         let mut vistos: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut procesos: Vec<ProcesoResumen> = Vec::new();
-        let mut total_suma: u64 = 0;
+        let mut total_max: u64 = 0;
+        let mut paginas_max: Option<u32> = None;
         let mut todos_totales: Option<u64> = Some(0);
         for outcome in &exitosos {
             match outcome.pagina.total {
-                Some(t) => total_suma += t,
+                Some(t) => {
+                    total_max = total_max.max(t);
+                    if let Some(pgs) = outcome.pagina.paginas {
+                        paginas_max = Some(paginas_max.unwrap_or(0).max(pgs));
+                    }
+                }
                 None => todos_totales = None,
             }
             for proc in &outcome.pagina.procesos {
@@ -788,15 +797,11 @@ impl SercopClient {
             };
             if derivado > 0 { derivado } else { 10 }
         };
-        let total_fusionado = todos_totales.map(|_| {
-            let antes = exitosos
-                .iter()
-                .map(|o| o.pagina.procesos.len() as u64)
-                .sum::<u64>();
-            total_suma.saturating_sub(antes - procesos.len() as u64)
-        });
+        // Las variantes son la misma consulta con distinta acentuaci?n/espacios:
+        // el total real es el m?ximo (no la suma, que infla p?ginas).
+        let total_fusionado = todos_totales.map(|_| total_max);
         let paginas_fusionadas =
-            total_fusionado.map(|t| ((t + tamano_pagina as u64 - 1) / tamano_pagina as u64) as u32);
+            paginas_max.or_else(|| total_fusionado.map(|t| ((t + tamano_pagina as u64 - 1) / tamano_pagina as u64) as u32));
         let desde_cache = exitosos.iter().all(|o| o.desde_cache);
         Ok(SearchOutcome {
             pagina: ProcesoPagina {
@@ -1272,6 +1277,9 @@ fn item_desde(item: &Value) -> ItemProceso {
         codigo_cpc,
         descripcion: texto(item.get("description")).or_else(|| texto(item.get("descripcion"))),
         cantidad,
+        unidad: texto_en(item, &["unit", "name"])
+            .or_else(|| texto(item.get("unidad_medida")))
+            .or_else(|| texto(item.get("unidad"))),
         precio_unitario,
     }
 }
@@ -2677,6 +2685,15 @@ mod tests {
             "value": {"amount": 1000}
         }));
         assert_eq!(vb.precio_unitario, Some(33.5));
+        // Unidad OCDS (`unit.name`) y variantes locales.
+        let con_unidad = item_desde(&serde_json::json!({
+            "id": "5", "quantity": 3, "unit": {"name": "UNIDAD"}
+        }));
+        assert_eq!(con_unidad.unidad.as_deref(), Some("UNIDAD"));
+        let unidad_local = item_desde(&serde_json::json!({
+            "id": "6", "quantity": 2, "unidad_medida": "CAJA"
+        }));
+        assert_eq!(unidad_local.unidad.as_deref(), Some("CAJA"));
     }
 
     #[test]

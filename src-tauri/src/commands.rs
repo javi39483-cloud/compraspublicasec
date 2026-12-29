@@ -1232,6 +1232,56 @@ pub async fn buscar_ordenes_catalogo(
     crate::catalogo::buscar_ordenes_ce(&token, &captcha, &consulta).await
 }
 
+/// Busca órdenes de catálogo resolviendo el CAPTCHA con OCR local, sin
+/// intervención de la persona. Si el OCR no está disponible, la interfaz
+/// ofrece el modo manual.
+#[tauri::command]
+pub async fn buscar_ordenes_catalogo_auto(
+    consulta: crate::catalogo::BusquedaOrdenesCe,
+    max_intentos: Option<u32>,
+) -> Result<Vec<crate::catalogo::OrdenCompraCe>, CommandError> {
+    crate::catalogo::buscar_ordenes_ce_auto(&consulta, max_intentos.unwrap_or(5)).await
+}
+
+/// Busca entidades del catalogo electronico por nombre o RUC (autocompletado).
+/// Devuelve coincidencias del portal; requiere al menos 3 caracteres.
+#[tauri::command]
+pub async fn buscar_entidades_ce(
+    texto: String,
+) -> Result<Vec<crate::catalogo::EntidadCe>, CommandError> {
+    let limpio = texto.trim();
+    if limpio.chars().count() < 3 {
+        return Ok(Vec::new());
+    }
+    crate::catalogo::resolver_entidad_ce(limpio).await
+}
+
+/// Busca las órdenes de catálogo de una entidad en un año y devuelve solo las
+/// que no aparecen ya en los resultados del API de compras públicas
+/// (`codigos_api` = códigos CE listados por el API), con su objeto de
+/// contratación. El CAPTCHA del portal se resuelve con OCR local.
+#[tauri::command]
+pub async fn buscar_ordenes_catalogo_complementarias(
+    entidad: String,
+    anio: i32,
+    codigos_api: Vec<String>,
+) -> Result<crate::catalogo::ComplementoCatalogoCe, CommandError> {
+    let texto = entidad.trim();
+    let es_ruc = texto.len() == 13 && texto.chars().all(|c| c.is_ascii_digit());
+    let (ent, ruc) = if es_ruc { (String::new(), Some(texto.to_string())) } else { (texto.to_string(), None) };
+    let ent_ref = if ent.is_empty() { texto } else { &ent };
+    crate::catalogo::ordenes_complementarias(ent_ref, ruc.as_deref(), anio, &codigos_api).await
+}
+
+/// Detalle público de una orden de compra del catálogo (sin CAPTCHA).
+#[tauri::command]
+pub async fn detalle_orden_catalogo(
+    oc_id: String,
+    t_catalogo: String,
+) -> Result<crate::catalogo::DetalleOrdenCe, CommandError> {
+    crate::catalogo::detalle_orden(&oc_id, &t_catalogo).await
+}
+
 /// Tipos de documento del expediente que faltan entre los nombres dados
 /// (p. ej. los internos de un USHAY desempaquetado), según la misma lista
 /// que el checklist determinista del análisis.

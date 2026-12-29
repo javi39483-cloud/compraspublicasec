@@ -1,6 +1,7 @@
 pub mod alerts;
 pub mod analisis;
 pub mod backup;
+pub mod captcha_ocr;
 pub mod catalogo;
 pub mod commands;
 pub mod cpc;
@@ -34,6 +35,27 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // Modelo OCR del CAPTCHA del catálogo: en escritorio se lee de
+            // los recursos en disco; en Android los recursos viven dentro
+            // del APK y se leen con el resolvedor de assets (sin modelo
+            // queda el modo manual del CAPTCHA).
+            if let Ok(dir) = app.path().resource_dir() {
+                let dir = dir.join("ocr");
+                if dir.join("common.onnx").is_file() {
+                    crate::captcha_ocr::configurar_dir_modelo(dir);
+                } else {
+                    let resolver = app.asset_resolver();
+                    if let (Some(onnx), Some(charset)) = (
+                        resolver.get("ocr/common.onnx".to_string()),
+                        resolver.get("ocr/charset_beta.json".to_string()),
+                    ) {
+                        crate::captcha_ocr::configurar_modelo_en_memoria(
+                            onnx.bytes,
+                            charset.bytes,
+                        );
+                    }
+                }
+            }
             // La ruta de la BD se construye internamente: app_data_dir del SO
             // + nombre constante (ver commands::ruta_bd). Jamás proviene del
             // frontend ni de entrada remota.
@@ -118,6 +140,10 @@ pub fn run() {
             commands::checklist_ushay,
             commands::iniciar_captcha_catalogo,
             commands::buscar_ordenes_catalogo,
+            commands::buscar_ordenes_catalogo_auto,
+            commands::buscar_entidades_ce,
+            commands::buscar_ordenes_catalogo_complementarias,
+            commands::detalle_orden_catalogo,
             commands::explorar_archivo,
             commands::extraer_entrada_archivo,
             commands::documentos_necesidad,

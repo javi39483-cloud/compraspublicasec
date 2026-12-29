@@ -7055,6 +7055,7 @@ mod tests {
             codigo_cpc: None,
             descripcion: Some(descripcion.to_string()),
             cantidad: Some(cantidad),
+            unidad: None,
             precio_unitario: Some(precio),
         }
     }
